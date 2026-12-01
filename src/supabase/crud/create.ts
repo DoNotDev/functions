@@ -12,7 +12,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import * as v from 'valibot';
 
-import { filterVisibleFields, prepareCreate } from '@donotdev/core/server';
+import { filterVisibleFields, prepareCreate, REMOVED_STATUS } from '@donotdev/core/server';
 import type { UserRole, UniqueKeyDefinition } from '@donotdev/core/server';
 import { defaultFieldMapper } from '@donotdev/supabase/server';
 
@@ -89,6 +89,8 @@ async function checkUniqueKeys(
         normalizeValue(payload[field])
       );
     }
+    // A soft-deleted row is gone: it never holds a key (same rule as the generated unique index)
+    query = query.neq('status', REMOVED_STATUS);
 
     const { data: existing, error } = await query.limit(1);
 

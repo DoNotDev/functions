@@ -16,7 +16,7 @@ import type {
 } from 'firebase-functions/v2/https';
 import * as v from 'valibot';
 
-import { prepareUpdate } from '@donotdev/core/server';
+import { prepareUpdate, REMOVED_STATUS } from '@donotdev/core/server';
 import type { UserRole, UniqueKeyDefinition } from '@donotdev/core/server';
 import { getFirebaseAdminFirestore } from '@donotdev/firebase/server';
 
@@ -112,10 +112,13 @@ async function checkUniqueKeysForUpdate(
       query = query.where(field, '==', normalizeValue(mergedData[field]));
     }
 
-    const existing = await query.limit(2).get(); // Get 2 to check if another doc exists
+    const existing = await query.get();
 
-    // Check if any matching document is NOT the current document
-    const conflictingDoc = existing.docs.find((doc) => doc.id !== currentDocId);
+    // A conflict is another document that is not soft-deleted (a deleted document is gone;
+    // filtered here: a `!=` on status in the query would need a composite index)
+    const conflictingDoc = existing.docs.find(
+      (doc) => doc.id !== currentDocId && doc.get('status') !== REMOVED_STATUS
+    );
 
     if (conflictingDoc) {
       const fieldNames = uniqueKey.fields.join(' + ');

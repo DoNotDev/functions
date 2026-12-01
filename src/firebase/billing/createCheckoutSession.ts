@@ -26,6 +26,7 @@ import { getFirebaseAdminAuth } from '@donotdev/firebase/server';
 import { assertCheckoutSessionMetadata } from '../../shared/billing/checkoutValidation.js';
 import { createCheckoutAlgorithm } from '../../shared/billing/createCheckout.js';
 import type { StripeSessionProvider } from '../../shared/billing/createCheckout.js';
+import { createStripeCustomerSync } from '../../shared/billing/orderCustomer.js';
 import { initStripe, stripe, validateStripeEnvironment } from '../../shared/billing/stripeClient.js';
 import { createBaseFunction } from '../baseFunction.js';
 import { STRIPE_CONFIG } from '../config/constants.js';
@@ -73,6 +74,7 @@ async function createCheckoutSessionLogic(
       const rate = await stripe.taxRates.retrieve(id);
       return { id: rate.id, inclusive: rate.inclusive };
     },
+    customers: createStripeCustomerSync(stripe),
   };
 
   // Create auth provider

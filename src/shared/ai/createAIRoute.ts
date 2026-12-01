@@ -7,7 +7,7 @@
  * Streaming responses use the UI message stream protocol read by `@ai-sdk/react`
  * `useChat`; token usage travels as message metadata (`metadata.usage`, AIUsage).
  *
- * @version 0.2.0
+ * @version 0.3.0
  * @since 0.1.0
  * @author AMBROISE PARK Consulting
  */
@@ -18,14 +18,13 @@ import type { JSONSchema7, LanguageModel, LanguageModelUsage, Tool } from 'ai';
 
 import type {
   AIChatRequest,
-  AICostConfig,
   AICostRecord,
   AIRateLimitConfig,
   AIRouteConfig,
   AIToolDefinition,
   AIUsage,
 } from '@donotdev/core/server';
-import { AI_MODELS, validateAIChatRequest } from '@donotdev/core/server';
+import { validateAIChatRequest } from '@donotdev/core/server';
 
 import { calculateCost } from './costTracker.js';
 import { getDenoEnv } from '../denoEnv.js';
@@ -215,24 +214,29 @@ export async function handleAIRequest(
     );
   }
 
-  // Resolve provider + model
-  const provider = request.provider || config.provider || 'anthropic';
-  const providerModels = AI_MODELS[provider as keyof typeof AI_MODELS];
-  const model =
-    request.model ||
-    config.model ||
-    providerModels?.default ||
-    'claude-sonnet-4-20250514';
+  // Resolve provider + model: both come from the app's route config
+  const provider = config.provider;
+  if (request.provider !== undefined && request.provider !== provider) {
+    return jsonError(
+      `Provider '${request.provider}' is not served by this route (configured provider: '${provider}').`,
+      400
+    );
+  }
 
-  // Validate model against allowed list
-  if (providerModels) {
-    const allowed = providerModels.models as readonly string[];
-    if (!allowed.includes(model)) {
-      return jsonError(
-        `Model '${model}' is not allowed for provider '${provider}'. Allowed: ${allowed.join(', ')}`,
-        400
-      );
-    }
+  const model = request.model ?? config.model;
+  if (model !== config.model && !config.allowedModels?.includes(model)) {
+    return jsonError(
+      `Model '${model}' is not allowed on this route. Allowed: ${[config.model, ...(config.allowedModels ?? [])].join(', ')}. Set the route's 'model' / 'allowedModels' in the app config.`,
+      400
+    );
+  }
+
+  // Cost tracking needs a price for the resolved model: refuse before any provider call
+  if (config.cost && !config.cost.pricing[model]) {
+    return jsonError(
+      `No pricing for model '${model}'. Add it to the app's pricing config (route 'cost.pricing').`,
+      500
+    );
   }
 
   // Rate limit
@@ -292,10 +296,11 @@ export async function handleAIRequest(
 
   // Cost tracking helper
   const recordCost = async (usage: AIUsage) => {
-    if (!options.onCostRecord) return;
+    // Cost tracking is on when the route configures `cost` (pricing checked above)
+    if (!options.onCostRecord || !config.cost) return;
 
-    const markup = config.cost?.markup ?? 4.0;
-    const cost = calculateCost(usage, model, markup);
+    const { markup, pricing } = config.cost;
+    const cost = calculateCost(usage, model, pricing, markup);
 
     const record: AICostRecord = {
       userId: options.userId,
@@ -357,12 +362,11 @@ export async function handleAIRequest(
   await recordCost(usage);
 
   // Extract tool calls from result
-  const toolCalls =
-    result.toolCalls.map((tc) => ({
-      id: tc.toolCallId,
-      name: tc.toolName,
-      args: tc.input as Record<string, unknown>,
-    }));
+  const toolCalls = result.toolCalls.map((tc) => ({
+    id: tc.toolCallId,
+    name: tc.toolName,
+    args: tc.input as Record<string, unknown>,
+  }));
 
   return new Response(
     JSON.stringify({

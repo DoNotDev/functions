@@ -31,8 +31,12 @@ import { verifyToken } from '../../../shared/utils/internal/auth.js';
  *
  * export const POST = createAIChatRoute({
  *   provider: 'anthropic',
- *   model: 'claude-sonnet-4-20250514',
- *   cost: { markup: 4.0, monthlyBudgetTokens: 0, showCostToUsers: false, displayCurrency: 'eur' },
+ *   model: resolveModelForTier('standard', 'ai-chat'), // app config: env AI_TIER_STANDARD, never a framework default
+ *   cost: {
+ *     // Example only: the app keeps its models' prices current.
+ *     pricing: { 'my-model': { promptPer1M: 2, completionPer1M: 10, currency: 'usd' } },
+ *     markup: 4.0, monthlyBudgetTokens: 0, showCostToUsers: false, displayCurrency: 'eur',
+ *   },
  * });
  * ```
  */

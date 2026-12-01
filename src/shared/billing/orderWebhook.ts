@@ -26,6 +26,7 @@ import type {
 
 import { logger } from '../logger.js';
 import { STRIPE_API_VERSION_PIN } from './apiVersion.js';
+import { readOrderCustomerBinding } from './orderCustomer.js';
 
 /**
  * Checkout Session events that concern orders.
@@ -173,7 +174,8 @@ export async function listPaidLineItems(
 /**
  * Route one Checkout Session event of a StripeOrder item to the app hooks.
  *
- * - `completed` + `paid` / `no_payment_required` → `onOrderPaid`
+ * - `completed` + `paid` / `no_payment_required` → `onOrderPaid` (with
+ *   `ctx.customerBinding` when the checkout bound a destination or tax ID)
  * - `completed` + `unpaid` (async method, e.g. SEPA debit) → wait for the async event
  * - `async_payment_succeeded` → `onOrderPaid`
  * - `async_payment_failed` → `onOrderPaymentFailed`
@@ -229,7 +231,24 @@ export async function handleOrderSessionEvent(
 
   if (isPaidNow) {
     const lineItems = await listPaidLineItems(stripe, session.id);
-    await orderItem.onOrderPaid(snapshot, lineItems, ctx);
+    const customerBinding = await readOrderCustomerBinding(stripe, session);
+    if (
+      customerBinding &&
+      (customerBinding.shipping === 'mismatch' ||
+        customerBinding.taxId === 'mismatch')
+    ) {
+      logger.warn('[Webhook] Order paid with another customer binding', {
+        orderId,
+        billingConfigKey,
+        ...customerBinding,
+        operation: 'order_binding_mismatch',
+      });
+    }
+    await orderItem.onOrderPaid(
+      snapshot,
+      lineItems,
+      customerBinding ? { ...ctx, customerBinding } : ctx
+    );
     logger.info('[Webhook] Order paid', {
       orderId,
       billingConfigKey,

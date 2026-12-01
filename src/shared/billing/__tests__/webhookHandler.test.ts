@@ -91,6 +91,7 @@ vi.mock('../../logger.js', () => ({
 import { createInMemoryIdempotencyStore } from '../idempotency.js';
 import type { IdempotencyStore } from '../idempotency.js';
 import { processWebhook } from '../webhookHandler.js';
+import { orderDestinationFingerprint } from '../orderCustomer.js';
 import type { BillingAuthProvider, UpdateSubscriptionFn } from '@donotdev/core/server';
 
 // ---------------------------------------------------------------------------
@@ -1618,6 +1619,84 @@ describe('event routing — StripeOrder', () => {
 
     await expect(callProcessWebhook({ stripe, config })).rejects.toThrow();
     expect(config.shop_order.onOrderPaid).not.toHaveBeenCalled();
+  });
+
+  describe('customer binding (session.shipping / session.taxId)', () => {
+    const DESTINATION = {
+      name: 'Pro SARL',
+      address: { line1: '1 Hauptstrasse', postalCode: '10115', city: 'Berlin', country: 'DE' },
+    };
+    const STRIPE_SHIPPING = {
+      name: 'Pro SARL',
+      address: { line1: '1 Hauptstrasse', line2: null, postal_code: '10115', city: 'Berlin', state: null, country: 'DE' },
+    };
+
+    async function boundSession(overrides: Record<string, any> = {}) {
+      return makeOrderSession({
+        metadata: {
+          userId: 'u_order',
+          billingConfigKey: 'shop_order',
+          orderId: 'ord_42',
+          orderShipping: await orderDestinationFingerprint(DESTINATION),
+          orderTaxId: 'eu_vat:DE123456789',
+        },
+        ...overrides,
+      });
+    }
+
+    async function paidCtx(session: any, invoice: any, customer?: any) {
+      const config = makeOrderConfig();
+      const event = makeEvent('checkout.session.completed', session);
+      const stripe = makeOrderStripe(event);
+      stripe.invoices = { retrieve: vi.fn(async () => invoice) };
+      stripe.customers = { retrieve: vi.fn(async () => customer) };
+      await callProcessWebhook({ stripe, config });
+      const onOrderPaid = config.shop_order.onOrderPaid as any;
+      expect(onOrderPaid).toHaveBeenCalledOnce();
+      return { ctx: onOrderPaid.mock.calls[0][2], stripe };
+    }
+
+    it('invoice issued to the bound destination and tax ID → match', async () => {
+      const { ctx, stripe } = await paidCtx(await boundSession(), {
+        customer_shipping: STRIPE_SHIPPING,
+        customer_tax_ids: [{ type: 'eu_vat', value: 'DE123456789' }],
+      });
+      expect(stripe.invoices.retrieve).toHaveBeenCalledWith('in_order');
+      expect(ctx.customerBinding).toEqual({ shipping: 'match', taxId: 'match' });
+    });
+
+    it('another address or tax ID on the invoice → mismatch', async () => {
+      const { ctx } = await paidCtx(await boundSession(), {
+        customer_shipping: { ...STRIPE_SHIPPING, address: { ...STRIPE_SHIPPING.address, postal_code: '75001', country: 'FR' } },
+        customer_tax_ids: [{ type: 'eu_vat', value: 'DE999999999' }],
+      });
+      expect(ctx.customerBinding).toEqual({ shipping: 'mismatch', taxId: 'mismatch' });
+    });
+
+    it('bound "no tax ID" with none held matches; a held one mismatches', async () => {
+      const session = await boundSession();
+      session.metadata.orderTaxId = 'none';
+      delete session.metadata.orderShipping;
+      const none = await paidCtx(session, { customer_shipping: null, customer_tax_ids: [] });
+      expect(none.ctx.customerBinding).toEqual({ taxId: 'match' });
+      const held = await paidCtx(session, { customer_shipping: null, customer_tax_ids: [{ type: 'eu_vat', value: 'DE1' }] });
+      expect(held.ctx.customerBinding).toEqual({ taxId: 'mismatch' });
+    });
+
+    it('without an invoice the Customer is read', async () => {
+      const { ctx, stripe } = await paidCtx(await boundSession({ invoice: null }), null, {
+        shipping: STRIPE_SHIPPING,
+        tax_ids: { data: [{ type: 'eu_vat', value: 'DE123456789' }] },
+      });
+      expect(stripe.customers.retrieve).toHaveBeenCalledWith('cus_order', { expand: ['tax_ids'] });
+      expect(ctx.customerBinding).toEqual({ shipping: 'match', taxId: 'match' });
+    });
+
+    it('an unbound session reads nothing more from Stripe', async () => {
+      const { ctx, stripe } = await paidCtx(makeOrderSession(), null);
+      expect(stripe.invoices.retrieve).not.toHaveBeenCalled();
+      expect(ctx).not.toHaveProperty('customerBinding');
+    });
   });
 
   it('ignores async/expired events for non-order items', async () => {

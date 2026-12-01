@@ -17,7 +17,7 @@ import type {
 } from 'firebase-functions/v2/https';
 import * as v from 'valibot';
 
-import { prepareCreate } from '@donotdev/core/server';
+import { prepareCreate, REMOVED_STATUS } from '@donotdev/core/server';
 import type { UserRole, UniqueKeyDefinition } from '@donotdev/core/server';
 import { getFirebaseAdminFirestore } from '@donotdev/firebase/server';
 
@@ -113,10 +113,12 @@ async function checkUniqueKeys(
       query = query.where(field, '==', normalizeValue(payload[field]));
     }
 
-    const existing = await query.limit(1).get();
+    // A soft-deleted document is gone: it never holds a key (filtered here, not in the query:
+    // a `!=` on status next to the key's equalities would need a composite index)
+    const existing = await query.get();
+    const firstDoc = existing.docs.find((doc) => doc.get('status') !== REMOVED_STATUS);
 
-    if (!existing.empty) {
-      const firstDoc = existing.docs[0]!;
+    if (firstDoc) {
       const existingDoc = transformFirestoreData({
         id: firstDoc.id,
         ...firstDoc.data(),

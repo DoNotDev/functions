@@ -37,6 +37,12 @@ import {
   validateCheckoutUrl,
 } from './checkoutValidation.js';
 import {
+  orderBindingMetadata,
+  syncCustomerTaxId,
+  withoutBindingMetadata,
+} from './orderCustomer.js';
+import type { StripeCustomerSync } from './orderCustomer.js';
+import {
   ORDER_ID_METADATA_KEY,
   PRODUCT_ID_METADATA_KEY,
 } from './orderWebhook.js';
@@ -55,10 +61,11 @@ import {
  *     const rate = await stripe.taxRates.retrieve(id);
  *     return { id: rate.id, inclusive: rate.inclusive };
  *   },
+ *   customers: createStripeCustomerSync(stripe),
  * };
  * ```
  *
- * @version 0.2.0
+ * @version 0.2.4
  * @since 0.2.0
  * @author AMBROISE PARK Consulting
  */
@@ -68,6 +75,13 @@ export interface StripeSessionProvider {
   ): Promise<CheckoutSessionResult>;
   /** Used to reject inclusive Tax Rates on StripeOrder manual tax (cached per instance). */
   retrieveTaxRate(taxRateId: string): Promise<{ id: string; inclusive: boolean }>;
+  /**
+   * Customer writes run before the session when `resolveLineItems` returns
+   * `session.shipping` or `session.taxId`. Required by those options: checkout fails
+   * loud without it. Framework entry points use `createStripeCustomerSync(stripe)`.
+   * @since 0.2.4
+   */
+  customers?: StripeCustomerSync;
 }
 
 /**
@@ -107,6 +121,42 @@ function resolveRedirectUrl(url: string, path: string): string {
     throw new Error(`Missing ${path} redirect URL and FRONTEND_URL is not set`);
   }
   return `${frontendUrl}/billing/${path}`;
+}
+
+/**
+ * StripeOrder `session.shipping` / `session.taxId`: item-dependent checks. Returns the
+ * provider's Customer writes when one of them is set, null otherwise.
+ */
+function assertCustomerBindingOptions(
+  item: StripeOrderBackItem,
+  session: ResolvedOrder['session'],
+  provider: StripeSessionProvider,
+  configKey: string
+): StripeCustomerSync | null {
+  if (session?.shipping === undefined && session?.taxId === undefined) return null;
+  if (session.shipping !== undefined) {
+    if (item.tax.mode !== 'automatic') {
+      throw new Error(
+        `resolveLineItems for '${configKey}': session.shipping needs tax.mode 'automatic' (it is the Stripe Tax location)`
+      );
+    }
+    if (item.shipping) {
+      throw new Error(
+        `resolveLineItems for '${configKey}': session.shipping excludes the back config shipping collection (one destination: the app's)`
+      );
+    }
+  }
+  if (session.taxId !== undefined && item.taxIdCollection !== 'disabled') {
+    throw new Error(
+      `resolveLineItems for '${configKey}': session.taxId needs taxIdCollection 'disabled' (Checkout would write the buyer's own tax ID)`
+    );
+  }
+  if (!provider.customers) {
+    throw new Error(
+      `resolveLineItems for '${configKey}': session.shipping / session.taxId need StripeSessionProvider.customers (e.g. createStripeCustomerSync(stripe))`
+    );
+  }
+  return provider.customers;
 }
 
 /** Common session params for StripeOrder. */
@@ -247,11 +297,14 @@ type CheckoutArgs =
  * 3. `beforeCheckout` hook (block/allow)
  * 4. StripeOrder: reject inclusive manual Tax Rates, `resolveLineItems` prices every line
  *    and may set per-order session options (`ResolvedOrder.session`: tax rates,
- *    payment methods, expiry, invoice footer, existing Stripe customer)
- * 5. Validate metadata against Stripe limits, create the session through the provider
+ *    payment methods, expiry, invoice footer, existing Stripe customer, its delivery
+ *    destination and tax ID)
+ * 5. Validate metadata against Stripe limits; with `session.taxId` / `session.shipping`,
+ *    write them to the Customer (`provider.customers`) and bind them in the metadata;
+ *    create the session through the provider
  *
- * Server-owned metadata (`userId`, `billingConfigKey`, `orderId`) is written after
- * the client metadata and cannot be overwritten by it.
+ * Server-owned metadata (`userId`, `billingConfigKey`, `orderId`, `orderShipping`,
+ * `orderTaxId`) is written after the client metadata and cannot be overwritten by it.
  *
  * Two call shapes:
  * - `(request, userId, stripeProvider, authProvider, billingConfig)`: userId from
@@ -411,13 +464,39 @@ export async function createCheckoutAlgorithm(
         `resolveLineItems for '${billingConfigKey}': session.invoiceFooter needs invoiceCreation`
       );
     }
+    const customers = assertCustomerBindingOptions(
+      billingItem,
+      sessionOptions,
+      stripeProvider,
+      billingConfigKey
+    );
     const params = buildOrderSessionParams(billingItem, order, {
       successUrl,
       cancelUrl,
       customerEmail: request.customerEmail,
-      metadata,
+      // Server binding keys after the rest: client metadata cannot overwrite them
+      metadata: {
+        ...withoutBindingMetadata(metadata),
+        ...(sessionOptions && (await orderBindingMetadata(sessionOptions))),
+      },
     });
     assertCheckoutSessionMetadata(params);
+    if (customers && sessionOptions?.customerId) {
+      // The Customer carries the app's tax ID and destination when the session opens
+      if (sessionOptions.taxId !== undefined) {
+        await syncCustomerTaxId(
+          customers,
+          sessionOptions.customerId,
+          sessionOptions.taxId
+        );
+      }
+      if (sessionOptions.shipping) {
+        await customers.updateShipping(
+          sessionOptions.customerId,
+          sessionOptions.shipping
+        );
+      }
+    }
     session = await stripeProvider.createStripeSession(params);
   } else {
     const params: CheckoutSessionParams = {

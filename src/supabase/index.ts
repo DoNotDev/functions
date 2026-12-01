@@ -46,6 +46,15 @@ export type {
 // Custom StripeOrder entry points (app request shape, own StripeSessionProvider)
 export { createCheckoutAlgorithm } from '../shared/billing/createCheckout.js';
 export type { StripeSessionProvider } from '../shared/billing/createCheckout.js';
+/** Customer writes of `session.shipping` / `session.taxId` (StripeSessionProvider.customers). */
+export {
+  createStripeCustomerSync,
+  syncCustomerTaxId,
+} from '../shared/billing/orderCustomer.js';
+export type {
+  CustomerTaxId,
+  StripeCustomerSync,
+} from '../shared/billing/orderCustomer.js';
 /** Read-only verification for authenticated app handlers; fulfillment stays in webhooks. */
 export { verifyOrderCheckoutAlgorithm } from '../shared/billing/verifyOrderCheckout.js';
 /** Separate read dependencies; existing checkout providers need no new methods. */
@@ -78,6 +87,19 @@ export type {
   AIErrorCode,
   ClassifiedAIError,
 } from '../shared/ai/classifyAIError.js';
+// Jev (TypeSafe AI) client for Edge Functions
+export { callJev, JevError } from '../shared/ai/jev.js';
+export type { JevCallOptions, JevCallResult } from '../shared/ai/jev.js';
+// Chatbot typed-text router (framework function `chatbot-route`)
+export { createChatRouteFunction } from './ai/createChatRouteFunction.js';
+export type { ChatRouteFunctionOptions } from './ai/createChatRouteFunction.js';
+export {
+  ChatRouteRequestSchema,
+  buildChatRouteRequest,
+  chatRouteTarget,
+  routeChatText,
+} from '../shared/ai/chatRoute.js';
+export type { ChatRouteJev } from '../shared/ai/chatRoute.js';
 
 // Email
 export { createEmailFunction } from './email/createEmailFunction.js';

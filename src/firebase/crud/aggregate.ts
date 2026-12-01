@@ -13,7 +13,7 @@
 import type { CallableRequest } from 'firebase-functions/v2/https';
 import * as v from 'valibot';
 
-import { isFieldVisible, VISIBILITY } from '@donotdev/core/server';
+import { effectivePrice, isFieldVisible, VISIBILITY } from '@donotdev/core/server';
 import type { UserRole, Visibility } from '@donotdev/core/server';
 import { getFirebaseAdminFirestore } from '@donotdev/firebase/server';
 
@@ -116,19 +116,12 @@ function canAggregateField(
 }
 
 /**
- * Returns the effective (discounted) amount for a price field.
- * Matches display/formula: amount * (1 - discountPercent/100). Plain numbers unchanged.
+ * Returns the effective (discounted) amount for a price field (`effectivePrice`, core:
+ * the one rule the display, the list sort and this aggregate share). Plain numbers unchanged.
  */
 function getPriceOrNumberValue(raw: unknown): number {
   if (raw != null && typeof raw === 'object' && 'amount' in raw) {
-    const obj = raw as { amount?: unknown; discountPercent?: unknown };
-    const amount = Number(obj.amount);
-    if (!Number.isFinite(amount)) return NaN;
-    const discountPercent = Number(obj.discountPercent);
-    const pct = Number.isFinite(discountPercent)
-      ? Math.min(100, Math.max(0, discountPercent))
-      : 0;
-    return pct > 0 ? amount * (1 - pct / 100) : amount;
+    return effectivePrice(raw) ?? NaN;
   }
   const n = Number(raw);
   return Number.isFinite(n) ? n : NaN;

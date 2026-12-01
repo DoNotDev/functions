@@ -59,8 +59,7 @@ export type BulkRowSchema = v.BaseSchema<unknown, any, v.BaseIssue<unknown>>;
  * A prepared insert row passed to the caller-supplied `transact` callback.
  * When {@link ExecuteBulkParams.mintInsertId} is provided, `id` is the minted
  * value (a client id never addresses a stored document). Otherwise it is the
- * id the client supplied (a pre-minted id other rows reference, BULK_ACROSS.md
- * "Pre-Minted IDs"), also kept on `row.id`, or the empty string when the
+ * id the client supplied, also kept on `row.id`, or the empty string when the
  * storage layer mints its own.
  */
 export interface PreparedInsert {
