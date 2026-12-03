@@ -22,7 +22,6 @@ import { resolveBillingBackend } from './backend.js';
 import type { VercelBillingOptions } from './backend.js';
 import { createCheckoutAlgorithm } from '../../../shared/billing/createCheckout.js';
 import type { StripeSessionProvider } from '../../../shared/billing/createCheckout.js';
-import { createStripeCustomerSync } from '../../../shared/billing/orderCustomer.js';
 import { initStripe, stripe, validateStripeEnvironment } from '../../../shared/billing/stripeClient.js';
 import { createVercelBaseFunction } from '../../baseFunction.js';
 
@@ -49,7 +48,6 @@ async function createCheckoutSessionLogic(
       const rate = await stripe.taxRates.retrieve(id);
       return { id: rate.id, inclusive: rate.inclusive };
     },
-    customers: createStripeCustomerSync(stripe),
   };
 
   const { authProvider } = await resolveBillingBackend(options.backend);

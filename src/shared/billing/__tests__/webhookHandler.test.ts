@@ -91,7 +91,6 @@ vi.mock('../../logger.js', () => ({
 import { createInMemoryIdempotencyStore } from '../idempotency.js';
 import type { IdempotencyStore } from '../idempotency.js';
 import { processWebhook } from '../webhookHandler.js';
-import { orderDestinationFingerprint } from '../orderCustomer.js';
 import type { BillingAuthProvider, UpdateSubscriptionFn } from '@donotdev/core/server';
 
 // ---------------------------------------------------------------------------
@@ -1053,6 +1052,125 @@ describe('event routing — invoice.payment_failed', () => {
 
 // ---------------------------------------------------------------------------
 
+describe('event routing — charge.dispute.*', () => {
+  beforeEach(() => {
+    resetIdempotencyStore();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  const disputeObject = (overrides: Record<string, any> = {}) => ({
+    id: 'du_123',
+    object: 'dispute',
+    amount: 48000,
+    currency: 'eur',
+    charge: 'ch_1',
+    payment_intent: 'pi_1',
+    reason: 'fraudulent',
+    status: 'needs_response',
+    created: 1_796_000_000,
+    evidence_details: { due_by: 1_796_600_000, has_evidence: false },
+    ...overrides,
+  });
+
+  const orderItem = (onOrderDisputed?: (...args: any[]) => Promise<void>) => ({
+    type: 'StripeOrder' as const,
+    name: 'Order',
+    currency: 'eur',
+    tax: { mode: 'automatic' },
+    taxIdCollection: 'disabled',
+    billingAddressCollection: 'required',
+    customerCreation: 'always',
+    invoiceCreation: true,
+    resolveLineItems: vi.fn(),
+    onOrderPaid: vi.fn(),
+    ...(onOrderDisputed && { onOrderDisputed }),
+  });
+
+  const stripeWith = (event: any, metadata: Record<string, string>) => {
+    const stripe = makeStripe(event);
+    stripe.paymentIntents = { retrieve: vi.fn(async (id: string) => ({ id, metadata })) };
+    return stripe;
+  };
+  const orderMetadata = { billingConfigKey: 'shop_order', userId: 'user_1', orderId: 'order_1' };
+
+  it('calls onOrderDisputed of the order\'s item with the snapshot and the order context', async () => {
+    const onOrderDisputed = vi.fn(async () => {});
+    const event = makeEvent('charge.dispute.created', disputeObject());
+    const stripe = stripeWith(event, orderMetadata);
+
+    const result = await callProcessWebhook({
+      stripe,
+      config: { ...makeConfig(), shop_order: orderItem(onOrderDisputed) },
+    });
+
+    expect(result).toEqual({ success: true, message: 'Webhook processed' });
+    expect(stripe.paymentIntents.retrieve).toHaveBeenCalledWith('pi_1');
+    expect(onOrderDisputed).toHaveBeenCalledWith(
+      {
+        id: 'du_123',
+        eventType: 'charge.dispute.created',
+        eventCreatedAt: new Date(event.created * 1000).toISOString(),
+        status: 'needs_response',
+        reason: 'fraudulent',
+        amount: 48000,
+        currency: 'eur',
+        chargeId: 'ch_1',
+        paymentIntentId: 'pi_1',
+        evidenceDueBy: new Date(1_796_600_000 * 1000).toISOString(),
+        hasEvidenceSubmitted: false,
+        createdAt: new Date(1_796_000_000 * 1000).toISOString(),
+      },
+      { userId: 'user_1', orderId: 'order_1', billingConfigKey: 'shop_order', eventId: event.id }
+    );
+  });
+
+  it('routes every dispute event type; no deadline gives evidenceDueBy null', async () => {
+    for (const type of ['charge.dispute.updated', 'charge.dispute.closed', 'charge.dispute.funds_withdrawn', 'charge.dispute.funds_reinstated']) {
+      resetIdempotencyStore();
+      const onOrderDisputed = vi.fn(async () => {});
+      const event = makeEvent(type, disputeObject({ status: 'lost', evidence_details: null }));
+      await callProcessWebhook({
+        stripe: stripeWith(event, orderMetadata),
+        config: { ...makeConfig(), shop_order: orderItem(onOrderDisputed) },
+      });
+      expect((onOrderDisputed.mock.calls[0] as any[])[0]).toMatchObject({ eventType: type, status: 'lost', evidenceDueBy: null, hasEvidenceSubmitted: false });
+    }
+  });
+
+  it('ignores a dispute on a payment that is not an order, or an item without the hook', async () => {
+    const onOrderDisputed = vi.fn(async () => {});
+    const config = { ...makeConfig(), shop_order: orderItem(onOrderDisputed), other_order: orderItem() };
+    for (const metadata of [{}, { billingConfigKey: 'lifetime_purchase', userId: 'u' }, { ...orderMetadata, billingConfigKey: 'other_order' }]) {
+      resetIdempotencyStore();
+      const event = makeEvent('charge.dispute.created', disputeObject());
+      const result = await callProcessWebhook({ stripe: stripeWith(event, metadata), config });
+      expect(result).toEqual({ success: true, message: 'Webhook processed' });
+    }
+    expect(onOrderDisputed).not.toHaveBeenCalled();
+  });
+
+  it('ignores a dispute without a PaymentIntent (no Stripe call)', async () => {
+    const onOrderDisputed = vi.fn(async () => {});
+    const event = makeEvent('charge.dispute.created', disputeObject({ payment_intent: null }));
+    const stripe = stripeWith(event, orderMetadata);
+    const result = await callProcessWebhook({ stripe, config: { ...makeConfig(), shop_order: orderItem(onOrderDisputed) } });
+    expect(result).toEqual({ success: true, message: 'Webhook processed' });
+    expect(stripe.paymentIntents.retrieve).not.toHaveBeenCalled();
+    expect(onOrderDisputed).not.toHaveBeenCalled();
+  });
+
+  it('fails when the order\'s PaymentIntent misses its order id; a throwing hook fails the webhook', async () => {
+    const onOrderDisputed = vi.fn<(...args: any[]) => Promise<void>>().mockRejectedValueOnce(new Error('db down'));
+    const config = { ...makeConfig(), shop_order: orderItem(onOrderDisputed) };
+    const event = makeEvent('charge.dispute.created', disputeObject());
+    await expect(callProcessWebhook({ stripe: stripeWith(event, { billingConfigKey: 'shop_order', userId: 'u' }), config })).rejects.toThrow();
+    expect(onOrderDisputed).not.toHaveBeenCalled();
+    resetIdempotencyStore();
+    await expect(callProcessWebhook({ stripe: stripeWith(event, orderMetadata), config })).rejects.toThrow();
+    expect(onOrderDisputed).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('event routing — customer.tax_id.updated', () => {
   beforeEach(() => {
     resetIdempotencyStore();
@@ -1619,84 +1737,6 @@ describe('event routing — StripeOrder', () => {
 
     await expect(callProcessWebhook({ stripe, config })).rejects.toThrow();
     expect(config.shop_order.onOrderPaid).not.toHaveBeenCalled();
-  });
-
-  describe('customer binding (session.shipping / session.taxId)', () => {
-    const DESTINATION = {
-      name: 'Pro SARL',
-      address: { line1: '1 Hauptstrasse', postalCode: '10115', city: 'Berlin', country: 'DE' },
-    };
-    const STRIPE_SHIPPING = {
-      name: 'Pro SARL',
-      address: { line1: '1 Hauptstrasse', line2: null, postal_code: '10115', city: 'Berlin', state: null, country: 'DE' },
-    };
-
-    async function boundSession(overrides: Record<string, any> = {}) {
-      return makeOrderSession({
-        metadata: {
-          userId: 'u_order',
-          billingConfigKey: 'shop_order',
-          orderId: 'ord_42',
-          orderShipping: await orderDestinationFingerprint(DESTINATION),
-          orderTaxId: 'eu_vat:DE123456789',
-        },
-        ...overrides,
-      });
-    }
-
-    async function paidCtx(session: any, invoice: any, customer?: any) {
-      const config = makeOrderConfig();
-      const event = makeEvent('checkout.session.completed', session);
-      const stripe = makeOrderStripe(event);
-      stripe.invoices = { retrieve: vi.fn(async () => invoice) };
-      stripe.customers = { retrieve: vi.fn(async () => customer) };
-      await callProcessWebhook({ stripe, config });
-      const onOrderPaid = config.shop_order.onOrderPaid as any;
-      expect(onOrderPaid).toHaveBeenCalledOnce();
-      return { ctx: onOrderPaid.mock.calls[0][2], stripe };
-    }
-
-    it('invoice issued to the bound destination and tax ID → match', async () => {
-      const { ctx, stripe } = await paidCtx(await boundSession(), {
-        customer_shipping: STRIPE_SHIPPING,
-        customer_tax_ids: [{ type: 'eu_vat', value: 'DE123456789' }],
-      });
-      expect(stripe.invoices.retrieve).toHaveBeenCalledWith('in_order');
-      expect(ctx.customerBinding).toEqual({ shipping: 'match', taxId: 'match' });
-    });
-
-    it('another address or tax ID on the invoice → mismatch', async () => {
-      const { ctx } = await paidCtx(await boundSession(), {
-        customer_shipping: { ...STRIPE_SHIPPING, address: { ...STRIPE_SHIPPING.address, postal_code: '75001', country: 'FR' } },
-        customer_tax_ids: [{ type: 'eu_vat', value: 'DE999999999' }],
-      });
-      expect(ctx.customerBinding).toEqual({ shipping: 'mismatch', taxId: 'mismatch' });
-    });
-
-    it('bound "no tax ID" with none held matches; a held one mismatches', async () => {
-      const session = await boundSession();
-      session.metadata.orderTaxId = 'none';
-      delete session.metadata.orderShipping;
-      const none = await paidCtx(session, { customer_shipping: null, customer_tax_ids: [] });
-      expect(none.ctx.customerBinding).toEqual({ taxId: 'match' });
-      const held = await paidCtx(session, { customer_shipping: null, customer_tax_ids: [{ type: 'eu_vat', value: 'DE1' }] });
-      expect(held.ctx.customerBinding).toEqual({ taxId: 'mismatch' });
-    });
-
-    it('without an invoice the Customer is read', async () => {
-      const { ctx, stripe } = await paidCtx(await boundSession({ invoice: null }), null, {
-        shipping: STRIPE_SHIPPING,
-        tax_ids: { data: [{ type: 'eu_vat', value: 'DE123456789' }] },
-      });
-      expect(stripe.customers.retrieve).toHaveBeenCalledWith('cus_order', { expand: ['tax_ids'] });
-      expect(ctx.customerBinding).toEqual({ shipping: 'match', taxId: 'match' });
-    });
-
-    it('an unbound session reads nothing more from Stripe', async () => {
-      const { ctx, stripe } = await paidCtx(makeOrderSession(), null);
-      expect(stripe.invoices.retrieve).not.toHaveBeenCalled();
-      expect(ctx).not.toHaveProperty('customerBinding');
-    });
   });
 
   it('ignores async/expired events for non-order items', async () => {

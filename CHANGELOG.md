@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Minor Changes
+
+- StripeOrder: `ResolvedOrder.session.invoiceAccountTaxIds` (1 to 25 `txi_...`) sets the seller tax IDs on the post-payment invoice (`invoice_data.account_tax_ids`), whatever the Stripe account's default; needs `invoiceCreation`, validated before Stripe is called.
+- StripeOrder manual tax without `tax.taxRateIds`: the checkout fails (before the session) when `resolveLineItems` sets no `session.taxRateIds`.
+- StripeOrder: new optional hook `onOrderDisputed(dispute, ctx)` for `charge.dispute.created`, `.updated`, `.closed`, `.funds_withdrawn`, `.funds_reinstated`. The webhook reads the disputed PaymentIntent's server metadata (`billingConfigKey`, `userId`, `orderId`) to find the order; a dispute on any other payment, or an item without the hook, is logged and ignored; a PaymentIntent of the item missing its order id fails the event. Hook errors propagate (Stripe retries). Endpoints must subscribe to the dispute events (STRIPE.md).
+- Removed (unused) StripeOrder customer binding (owner decision D4 A, 2026-12-02): `session.shipping`, `session.taxId`, `StripeSessionProvider.customers`, `ctx.customerBinding`, `createStripeCustomerSync`, `syncCustomerTaxId`, `StripeCustomerSync`, `CustomerTaxId`, and the `orderShipping` / `orderTaxId` server metadata. StripeOrder goes back to `customerId` + `customer_update`.
+
 ### Patch Changes
 
 - Unique-key checks (`uniqueKeys`) of the CRUD create / update handlers, Supabase and Firestore, ignore soft-deleted rows (`REMOVED_STATUS`): a deleted row is gone and no longer blocks a new or changed row with the same key; every other status still counts. Same rule as the unique indexes `dn generate sql` now emits. Firestore filters the matches in code (a `!=` on status next to the key's equalities would need a composite index).

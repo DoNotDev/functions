@@ -20,7 +20,11 @@ import { handleError } from '../errorHandling.js';
 import { logger } from '../logger.js';
 import { ReservationLostError } from './idempotencyContract.js';
 import type { IdempotencyStore } from './idempotencyContract.js';
-import { handleOrderSessionEvent, handleTaxIdUpdated } from './orderWebhook.js';
+import {
+  handleDisputeEvent,
+  handleOrderSessionEvent,
+  handleTaxIdUpdated,
+} from './orderWebhook.js';
 import type { OrderSessionEventType } from './orderWebhook.js';
 import {
   handleInvoicePaymentSucceeded,
@@ -277,6 +281,21 @@ async function routeEvent(
 
     case 'customer.tax_id.updated':
       await handleTaxIdUpdated(event.id, event.data.object, config);
+      break;
+
+    case 'charge.dispute.created':
+    case 'charge.dispute.updated':
+    case 'charge.dispute.closed':
+    case 'charge.dispute.funds_withdrawn':
+    case 'charge.dispute.funds_reinstated':
+      await handleDisputeEvent(
+        event.id,
+        event.type,
+        event.created,
+        event.data.object,
+        config,
+        stripe
+      );
       break;
 
     default:

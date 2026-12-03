@@ -13,11 +13,7 @@
 
 import type Stripe from 'stripe';
 
-import type {
-  OrderDestination,
-  ResolvedOrder,
-  ResolvedOrderSession,
-} from '@donotdev/core/server';
+import type { ResolvedOrder, ResolvedOrderSession } from '@donotdev/core/server';
 
 /** Stripe `client_reference_id` maximum length (Checkout Session create API). */
 const MAX_CLIENT_REFERENCE_ID_LENGTH = 200;
@@ -201,6 +197,8 @@ export const CHECKOUT_EXPIRY_WINDOW = { minSeconds: 30 * 60, maxSeconds: 24 * 60
 
 /** Stripe invoice footer maximum length. */
 const MAX_INVOICE_FOOTER_LENGTH = 5000;
+/** Stripe: at most 25 account tax IDs on an invoice. */
+const MAX_INVOICE_ACCOUNT_TAX_IDS = 25;
 
 const ORDER_PAYMENT_METHOD_TYPES = ['card', 'sepa_debit'] as const;
 
@@ -209,45 +207,6 @@ const STRIPE_CUSTOMER_ID = /^cus_[A-Za-z0-9]+$/;
 
 /** Stripe tax code shape (https://docs.stripe.com/tax/tax-codes), e.g. `txcd_92010001`. */
 const STRIPE_TAX_CODE = /^txcd_\d{8}$/;
-
-/** Stripe tax ID type shape, e.g. `eu_vat`, `li_uid`, `ca_gst_hst`. */
-const STRIPE_TAX_ID_TYPE = /^[a-z]{2}(_[a-z]+)+$/;
-
-const COUNTRY_CODE = /^[A-Z]{2}$/;
-
-/** Stripe address field maximum length. */
-const MAX_ADDRESS_FIELD_LENGTH = 200;
-
-/** Non-empty string of at most `MAX_ADDRESS_FIELD_LENGTH` characters. */
-const isAddressField = (value: unknown): value is string =>
-  typeof value === 'string' &&
-  value.trim().length > 0 &&
-  value.length <= MAX_ADDRESS_FIELD_LENGTH;
-
-/** `session.shipping`: recipient name, line1, postal code, city, uppercase country; optional line2 / state. */
-function assertOrderDestination(
-  destination: OrderDestination,
-  configKey: string
-): void {
-  const { name, address } = destination;
-  const optionalOk = (value: unknown) =>
-    value === undefined || isAddressField(value);
-  if (
-    !isAddressField(name) ||
-    !address ||
-    !isAddressField(address.line1) ||
-    !optionalOk(address.line2) ||
-    !isAddressField(address.postalCode) ||
-    !isAddressField(address.city) ||
-    !optionalOk(address.state) ||
-    typeof address.country !== 'string' ||
-    !COUNTRY_CODE.test(address.country)
-  ) {
-    throw new Error(
-      `resolveLineItems for '${configKey}': session.shipping needs name, address.line1, address.postalCode, address.city (1 to ${MAX_ADDRESS_FIELD_LENGTH} characters; line2 / state optional) and an uppercase ISO 3166-1 alpha-2 address.country`
-    );
-  }
-}
 
 /**
  * Validate per-order session options returned by `resolveLineItems`.
@@ -266,44 +225,12 @@ export function assertResolvedOrderSession(
   configKey: string,
   nowSeconds: number = Math.floor(Date.now() / 1000)
 ): void {
-  const {
-    taxRateIds,
-    paymentMethodTypes,
-    expiresAt,
-    invoiceFooter,
-    customerId,
-    shipping,
-    taxId,
-  } = session;
+  const { taxRateIds, paymentMethodTypes, expiresAt, invoiceFooter, invoiceAccountTaxIds, customerId } =
+    session;
   if (customerId !== undefined && !STRIPE_CUSTOMER_ID.test(customerId)) {
     throw new Error(
       `resolveLineItems for '${configKey}': session.customerId must be a Stripe Customer ID (cus_...), got '${customerId}'`
     );
-  }
-  if (shipping !== undefined) {
-    if (customerId === undefined) {
-      throw new Error(
-        `resolveLineItems for '${configKey}': session.shipping needs session.customerId (it is written to the Customer)`
-      );
-    }
-    assertOrderDestination(shipping, configKey);
-  }
-  if (taxId !== undefined) {
-    if (customerId === undefined) {
-      throw new Error(
-        `resolveLineItems for '${configKey}': session.taxId needs session.customerId (it is written to the Customer)`
-      );
-    }
-    if (
-      taxId !== null &&
-      (!STRIPE_TAX_ID_TYPE.test(taxId.type) ||
-        typeof taxId.value !== 'string' ||
-        taxId.value.trim().length === 0)
-    ) {
-      throw new Error(
-        `resolveLineItems for '${configKey}': session.taxId must be null or { type: Stripe tax ID type (e.g. eu_vat), value: non-empty }`
-      );
-    }
   }
   if (taxRateIds && taxRateIds.some((id) => typeof id !== 'string' || id.length === 0)) {
     throw new Error(
@@ -342,6 +269,16 @@ export function assertResolvedOrderSession(
   ) {
     throw new Error(
       `resolveLineItems for '${configKey}': session.invoiceFooter must be 1 to ${MAX_INVOICE_FOOTER_LENGTH} characters`
+    );
+  }
+  if (
+    invoiceAccountTaxIds !== undefined &&
+    (invoiceAccountTaxIds.length === 0 ||
+      invoiceAccountTaxIds.length > MAX_INVOICE_ACCOUNT_TAX_IDS ||
+      invoiceAccountTaxIds.some((id) => typeof id !== 'string' || !id.startsWith('txi_')))
+  ) {
+    throw new Error(
+      `resolveLineItems for '${configKey}': session.invoiceAccountTaxIds must be 1 to ${MAX_INVOICE_ACCOUNT_TAX_IDS} Stripe tax IDs (txi_...)`
     );
   }
 }

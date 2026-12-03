@@ -3,8 +3,9 @@
 /**
  * @fileoverview StripeOrder webhook handling
  * @description Maps Checkout Session events of one-time, multi-line orders to the
- * app's order hooks (`onOrderPaid`, `onOrderPaymentFailed`, `onOrderExpired`), and
- * `customer.tax_id.updated` to `onTaxIdUpdated`.
+ * app's order hooks (`onOrderPaid`, `onOrderPaymentFailed`, `onOrderExpired`),
+ * `customer.tax_id.updated` to `onTaxIdUpdated`, and `charge.dispute.*` on an order's
+ * payment to `onOrderDisputed`.
  * Hook errors propagate: the webhook answers non-2xx and Stripe retries.
  *
  * @version 0.2.0
@@ -17,6 +18,7 @@ import type Stripe from 'stripe';
 import type {
   CheckoutAddress,
   CheckoutSessionSnapshot,
+  DisputeSnapshot,
   OrderHookContext,
   PaidLineItem,
   StripeBackConfig,
@@ -26,7 +28,6 @@ import type {
 
 import { logger } from '../logger.js';
 import { STRIPE_API_VERSION_PIN } from './apiVersion.js';
-import { readOrderCustomerBinding } from './orderCustomer.js';
 
 /**
  * Checkout Session events that concern orders.
@@ -174,8 +175,7 @@ export async function listPaidLineItems(
 /**
  * Route one Checkout Session event of a StripeOrder item to the app hooks.
  *
- * - `completed` + `paid` / `no_payment_required` → `onOrderPaid` (with
- *   `ctx.customerBinding` when the checkout bound a destination or tax ID)
+ * - `completed` + `paid` / `no_payment_required` → `onOrderPaid`
  * - `completed` + `unpaid` (async method, e.g. SEPA debit) → wait for the async event
  * - `async_payment_succeeded` → `onOrderPaid`
  * - `async_payment_failed` → `onOrderPaymentFailed`
@@ -231,24 +231,7 @@ export async function handleOrderSessionEvent(
 
   if (isPaidNow) {
     const lineItems = await listPaidLineItems(stripe, session.id);
-    const customerBinding = await readOrderCustomerBinding(stripe, session);
-    if (
-      customerBinding &&
-      (customerBinding.shipping === 'mismatch' ||
-        customerBinding.taxId === 'mismatch')
-    ) {
-      logger.warn('[Webhook] Order paid with another customer binding', {
-        orderId,
-        billingConfigKey,
-        ...customerBinding,
-        operation: 'order_binding_mismatch',
-      });
-    }
-    await orderItem.onOrderPaid(
-      snapshot,
-      lineItems,
-      customerBinding ? { ...ctx, customerBinding } : ctx
-    );
+    await orderItem.onOrderPaid(snapshot, lineItems, ctx);
     logger.info('[Webhook] Order paid', {
       orderId,
       billingConfigKey,
@@ -353,4 +336,130 @@ export async function handleTaxIdUpdated(
       eventId,
     });
   }
+}
+
+/**
+ * Dispute events routed to `onOrderDisputed`.
+ *
+ * @version 0.2.0
+ * @since 0.3.7
+ * @author AMBROISE PARK Consulting
+ */
+export const DISPUTE_EVENT_TYPES = [
+  'charge.dispute.created',
+  'charge.dispute.updated',
+  'charge.dispute.closed',
+  'charge.dispute.funds_withdrawn',
+  'charge.dispute.funds_reinstated',
+] as const;
+
+/**
+ * Dispute event type routed to `onOrderDisputed`.
+ *
+ * @version 0.2.0
+ * @since 0.3.7
+ * @author AMBROISE PARK Consulting
+ */
+export type DisputeEventType = (typeof DISPUTE_EVENT_TYPES)[number];
+
+const isoOf = (seconds: number) => new Date(seconds * 1000).toISOString();
+
+/**
+ * Map a Stripe Dispute to the provider-neutral snapshot given to `onOrderDisputed`.
+ *
+ * @param dispute - Dispute from a `charge.dispute.*` event
+ * @param eventType - The event type
+ * @param eventCreated - The event's `created` (seconds)
+ * @returns The snapshot, or null when the dispute has no PaymentIntent (not a Checkout payment)
+ *
+ * @version 0.2.0
+ * @since 0.3.7
+ * @author AMBROISE PARK Consulting
+ */
+export function toDisputeSnapshot(
+  dispute: Stripe.Dispute,
+  eventType: DisputeEventType,
+  eventCreated: number
+): DisputeSnapshot | null {
+  const paymentIntentId = idOf(dispute.payment_intent);
+  const chargeId = idOf(dispute.charge);
+  if (!paymentIntentId || !chargeId) return null;
+  const dueBy = dispute.evidence_details?.due_by ?? null;
+  return {
+    id: dispute.id,
+    eventType,
+    eventCreatedAt: isoOf(eventCreated),
+    status: dispute.status,
+    reason: dispute.reason,
+    amount: dispute.amount,
+    currency: dispute.currency,
+    chargeId,
+    paymentIntentId,
+    evidenceDueBy: dueBy === null ? null : isoOf(dueBy),
+    hasEvidenceSubmitted: dispute.evidence_details?.has_evidence === true,
+    createdAt: isoOf(dispute.created),
+  };
+}
+
+/**
+ * Handle `charge.dispute.*`: find the order from the PaymentIntent's server metadata
+ * (written by the StripeOrder checkout: `billingConfigKey`, `userId`, `orderId`) and run
+ * that item's `onOrderDisputed`. A dispute on a payment that is not a StripeOrder
+ * checkout, or an item without the hook, is logged and ignored. Hook errors propagate.
+ *
+ * @param eventId - Stripe event ID
+ * @param eventType - The dispute event type
+ * @param eventCreated - The event's `created` (seconds)
+ * @param dispute - Dispute from the event
+ * @param config - Back config
+ * @param stripe - Stripe client (reads the PaymentIntent)
+ *
+ * @version 0.2.0
+ * @since 0.3.7
+ * @author AMBROISE PARK Consulting
+ */
+export async function handleDisputeEvent(
+  eventId: string,
+  eventType: DisputeEventType,
+  eventCreated: number,
+  dispute: Stripe.Dispute,
+  config: StripeBackConfig,
+  stripe: Stripe
+): Promise<void> {
+  const snapshot = toDisputeSnapshot(dispute, eventType, eventCreated);
+  if (!snapshot) {
+    logger.warn('[Webhook] Dispute without PaymentIntent or charge, ignored', {
+      eventId,
+      disputeId: dispute.id,
+    });
+    return;
+  }
+  const intent = await stripe.paymentIntents.retrieve(snapshot.paymentIntentId);
+  const metadata = intent.metadata ?? {};
+  const billingConfigKey = metadata.billingConfigKey;
+  const item = billingConfigKey ? config[billingConfigKey] : undefined;
+  if (!billingConfigKey || item?.type !== 'StripeOrder' || !item.onOrderDisputed) {
+    logger.info('[Webhook] Dispute not on an order with onOrderDisputed, ignored', {
+      eventId,
+      disputeId: snapshot.id,
+      billingConfigKey: billingConfigKey ?? null,
+    });
+    return;
+  }
+  const userId = metadata.userId;
+  const orderId = metadata[ORDER_ID_METADATA_KEY];
+  if (!userId || !orderId) {
+    throw new Error(
+      `PaymentIntent ${intent.id} of dispute ${snapshot.id} is missing metadata: userId=${userId}, orderId=${orderId}`
+    );
+  }
+  await item.onOrderDisputed(snapshot, { userId, orderId, billingConfigKey, eventId });
+  logger.info('[Webhook] Order disputed', {
+    eventId,
+    disputeId: snapshot.id,
+    status: snapshot.status,
+    orderId,
+    billingConfigKey,
+    operation: 'order_disputed',
+  });
 }

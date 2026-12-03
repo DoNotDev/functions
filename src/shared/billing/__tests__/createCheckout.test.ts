@@ -20,7 +20,6 @@ import type {
 } from '@donotdev/core/server';
 
 import { createCheckoutAlgorithm } from '../createCheckout.js';
-import { orderDestinationFingerprint, syncCustomerTaxId } from '../orderCustomer.js';
 import type {
   StripeSessionProvider,
   AuthCheckoutProvider,
@@ -378,6 +377,15 @@ describe('createCheckoutAlgorithm — StripeOrder session options', () => {
     expect(none.params!.line_items![0]!.tax_rates).toBeUndefined();
   });
 
+  it('manual tax without configured rates: each order gives its own, an order without fails', async () => {
+    const perOrder = { tax: { mode: 'manual' as const } };
+    const set = await run(ORDER_REQUEST, makeConfig(withSession({ taxRateIds: ['txr_fr_20'] }, perOrder)));
+    expect(set.params!.line_items![0]!.tax_rates).toEqual(['txr_fr_20']);
+    const none = await run(ORDER_REQUEST, makeConfig(withSession({ taxRateIds: [] }, perOrder)));
+    expect(none.params!.line_items![0]!.tax_rates).toBeUndefined();
+    await expect(run(ORDER_REQUEST, makeConfig(withSession({}, perOrder)))).rejects.toThrow(/needs session.taxRateIds/);
+  });
+
   it('rejects an inclusive per-order tax rate and per-order rates under automatic tax', async () => {
     await expect(
       run(ORDER_REQUEST, makeConfig(withSession({ taxRateIds: ['txr_incl_override'] })))
@@ -399,6 +407,13 @@ describe('createCheckoutAlgorithm — StripeOrder session options', () => {
     expect(params!.invoice_creation!.invoice_data!.footer).toBe('Autoliquidation');
   });
 
+  it('the seller tax IDs printed on the invoice: account_tax_ids, whatever the account default', async () => {
+    const { params } = await run(ORDER_REQUEST, makeConfig(withSession({ invoiceAccountTaxIds: ['txi_seller'] })));
+    expect(params!.invoice_creation!.invoice_data!.account_tax_ids).toEqual(['txi_seller']);
+    const { params: none } = await run(ORDER_REQUEST, makeConfig(withSession({})));
+    expect(none!.invoice_creation!.invoice_data!.account_tax_ids).toBeUndefined();
+  });
+
   it('without session options the back config applies unchanged', async () => {
     const { params } = await run(ORDER_REQUEST, makeConfig(withSession({})));
     expect(params!.payment_method_configuration).toBe('pmc_default');
@@ -415,6 +430,11 @@ describe('createCheckoutAlgorithm — StripeOrder session options', () => {
     await expect(
       run(ORDER_REQUEST, makeConfig(withSession({ invoiceFooter: 'x' }, { invoiceCreation: false })))
     ).rejects.toThrow(/invoiceCreation/);
+    await expect(
+      run(ORDER_REQUEST, makeConfig(withSession({ invoiceAccountTaxIds: ['txi_seller'] }, { invoiceCreation: false })))
+    ).rejects.toThrow(/invoiceCreation/);
+    await expect(run(ORDER_REQUEST, makeConfig(withSession({ invoiceAccountTaxIds: [] })))).rejects.toThrow(/invoiceAccountTaxIds/);
+    await expect(run(ORDER_REQUEST, makeConfig(withSession({ invoiceAccountTaxIds: ['FR00538228164'] })))).rejects.toThrow(/invoiceAccountTaxIds/);
   });
 
   it('existing customer under automatic tax: customer + customer_update, no customer_email / customer_creation', async () => {
@@ -509,167 +529,6 @@ describe('createCheckoutAlgorithm — StripeOrder session options', () => {
         )
       )
     ).rejects.toThrow(/tax.mode 'automatic'/);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// StripeOrder Customer binding (session.shipping / session.taxId)
-// ---------------------------------------------------------------------------
-
-describe('createCheckoutAlgorithm — StripeOrder customer binding', () => {
-  const line = { productId: 'p', name: 'P', unitAmount: 1000, quantity: 1 };
-  const DESTINATION = {
-    name: 'Pro SARL',
-    address: { line1: '1 Hauptstrasse', postalCode: '10115', city: 'Berlin', country: 'DE' },
-  };
-  const VAT = { type: 'eu_vat', value: 'DE123456789' };
-
-  /** Provider whose Customer holds `held`; every call is logged in order. */
-  function makeBindingProvider(held: Array<{ id: string; type: string; value: string }> = []) {
-    const calls: string[] = [];
-    const base = makeStripeProvider();
-    base.createStripeSession.mockImplementation(async () => {
-      calls.push('createStripeSession');
-      return { id: 'cs_bound', url: 'https://checkout.stripe.com/pay/cs_bound' };
-    });
-    const customers = {
-      updateShipping: vi.fn(async (_id: string, _shipping: unknown) => {
-        calls.push('updateShipping');
-      }),
-      listTaxIds: vi.fn(async () => {
-        calls.push('listTaxIds');
-        return held;
-      }),
-      createTaxId: vi.fn(async () => {
-        calls.push('createTaxId');
-        return { id: 'txi_new' };
-      }),
-      deleteTaxId: vi.fn(async (_customerId: string, id: string) => {
-        calls.push(`deleteTaxId:${id}`);
-      }),
-    };
-    return { ...base, customers, calls };
-  }
-
-  const bound = (session: object, overrides: Partial<StripeOrderBackItem> = {}) =>
-    makeConfig(
-      makeOrderItem({
-        tax: { mode: 'automatic' },
-        taxIdCollection: 'disabled',
-        resolveLineItems: vi.fn(async () => ({
-          orderId: 'ord_1',
-          lineItems: [line],
-          session: { customerId: 'cus_Pro123', ...session },
-        })),
-        ...overrides,
-      })
-    );
-
-  it('writes the tax ID then the destination to the Customer before the session, and binds both in metadata', async () => {
-    const stripe = makeBindingProvider([
-      { id: 'txi_old', type: 'eu_vat', value: 'DE999999999' },
-    ]);
-    const { params } = await run(ORDER_REQUEST, bound({ shipping: DESTINATION, taxId: VAT }), stripe);
-    expect(stripe.calls).toEqual([
-      'listTaxIds',
-      'deleteTaxId:txi_old',
-      'createTaxId',
-      'updateShipping',
-      'createStripeSession',
-    ]);
-    expect(stripe.customers.createTaxId).toHaveBeenCalledWith('cus_Pro123', VAT);
-    expect(stripe.customers.updateShipping).toHaveBeenCalledWith('cus_Pro123', DESTINATION);
-    expect(params!.metadata!.orderShipping).toBe(await orderDestinationFingerprint(DESTINATION));
-    expect(params!.metadata!.orderShipping).toMatch(/^[0-9a-f]{64}$/);
-    expect(params!.metadata!.orderTaxId).toBe('eu_vat:DE123456789');
-    expect(params!.payment_intent_data!.metadata).toEqual(params!.metadata);
-    // No collection: Stripe Tax reads the Customer's shipping
-    expect(params).not.toHaveProperty('shipping_address_collection');
-  });
-
-  it('keeps a matching tax ID, deletes the extra ones; null removes them all', async () => {
-    const held = [
-      { id: 'txi_same', type: 'eu_vat', value: 'DE123456789' },
-      { id: 'txi_extra', type: 'eu_vat', value: 'FR00123456789' },
-    ];
-    const kept = makeBindingProvider(held);
-    await run(ORDER_REQUEST, bound({ taxId: VAT }), kept);
-    expect(kept.customers.createTaxId).not.toHaveBeenCalled();
-    expect(kept.calls).toEqual(['listTaxIds', 'deleteTaxId:txi_extra', 'createStripeSession']);
-
-    const none = makeBindingProvider(held);
-    const { params } = await run(ORDER_REQUEST, bound({ taxId: null }), none);
-    expect(none.calls).toEqual(['listTaxIds', 'deleteTaxId:txi_same', 'deleteTaxId:txi_extra', 'createStripeSession']);
-    expect(params!.metadata!.orderTaxId).toBe('none');
-    expect(params!.metadata).not.toHaveProperty('orderShipping');
-  });
-
-  it('client metadata cannot fake a binding', async () => {
-    const stripe = makeBindingProvider();
-    const unbound = makeConfig(
-      makeOrderItem({ resolveLineItems: vi.fn(async () => ({ orderId: 'ord_1', lineItems: [line] })) })
-    );
-    const { params } = await run(
-      { ...ORDER_REQUEST, metadata: { orderShipping: 'forged', orderTaxId: 'none', ref: 'r1' } },
-      unbound,
-      stripe
-    );
-    expect(params!.metadata).not.toHaveProperty('orderShipping');
-    expect(params!.metadata).not.toHaveProperty('orderTaxId');
-    expect(params!.metadata!.ref).toBe('r1');
-    expect(stripe.calls).toEqual(['createStripeSession']);
-  });
-
-  it('fails loud before any Customer write on an invalid binding', async () => {
-    const cases: Array<[object, Partial<StripeOrderBackItem>, RegExp]> = [
-      [{ shipping: DESTINATION }, { tax: { mode: 'manual', taxRateIds: ['txr_fr_20'] } }, /tax.mode 'automatic'/],
-      [{ shipping: DESTINATION }, { shipping: { allowedCountries: ['DE'] } }, /excludes the back config shipping/],
-      [{ taxId: VAT }, { taxIdCollection: 'optional' }, /taxIdCollection 'disabled'/],
-      [{ shipping: { ...DESTINATION, address: { ...DESTINATION.address, country: 'de' } } }, {}, /session.shipping needs name/],
-      [{ shipping: { ...DESTINATION, name: ' ' } }, {}, /session.shipping needs name/],
-      [{ taxId: { type: 'VAT', value: 'DE1' } }, {}, /session.taxId must be null/],
-      [{ taxId: { type: 'eu_vat', value: '' } }, {}, /session.taxId must be null/],
-    ];
-    for (const [session, overrides, error] of cases) {
-      const stripe = makeBindingProvider();
-      await expect(run(ORDER_REQUEST, bound(session, overrides), stripe)).rejects.toThrow(error);
-      expect(stripe.calls).toEqual([]);
-    }
-  });
-
-  it('needs customerId and provider.customers', async () => {
-    const noCustomer = makeConfig(
-      makeOrderItem({
-        tax: { mode: 'automatic' },
-        taxIdCollection: 'disabled',
-        resolveLineItems: vi.fn(async () => ({ orderId: 'ord_1', lineItems: [line], session: { shipping: DESTINATION } })),
-      })
-    );
-    await expect(run(ORDER_REQUEST, noCustomer, makeBindingProvider())).rejects.toThrow(/needs session.customerId/);
-    const plain = makeStripeProvider();
-    await expect(run(ORDER_REQUEST, bound({ taxId: VAT }), plain)).rejects.toThrow(/StripeSessionProvider.customers/);
-    expect(plain.createStripeSession).not.toHaveBeenCalled();
-  });
-
-  it('a failed Customer write creates no session', async () => {
-    const stripe = makeBindingProvider();
-    stripe.customers.updateShipping.mockRejectedValueOnce(new Error('customer_locked'));
-    await expect(run(ORDER_REQUEST, bound({ shipping: DESTINATION }), stripe)).rejects.toThrow('customer_locked');
-    expect(stripe.createStripeSession).not.toHaveBeenCalled();
-  });
-});
-
-describe('syncCustomerTaxId', () => {
-  it('creates the wanted tax ID when the Customer has none, returns null for none', async () => {
-    const customers = {
-      updateShipping: vi.fn(),
-      listTaxIds: vi.fn(async () => []),
-      createTaxId: vi.fn(async () => ({ id: 'txi_1' })),
-      deleteTaxId: vi.fn(),
-    };
-    expect(await syncCustomerTaxId(customers, 'cus_1', { type: 'eu_vat', value: 'DE1' })).toEqual({ id: 'txi_1' });
-    expect(await syncCustomerTaxId(customers, 'cus_1', null)).toBeNull();
-    expect(customers.deleteTaxId).not.toHaveBeenCalled();
   });
 });
 

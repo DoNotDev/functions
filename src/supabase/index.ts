@@ -46,15 +46,6 @@ export type {
 // Custom StripeOrder entry points (app request shape, own StripeSessionProvider)
 export { createCheckoutAlgorithm } from '../shared/billing/createCheckout.js';
 export type { StripeSessionProvider } from '../shared/billing/createCheckout.js';
-/** Customer writes of `session.shipping` / `session.taxId` (StripeSessionProvider.customers). */
-export {
-  createStripeCustomerSync,
-  syncCustomerTaxId,
-} from '../shared/billing/orderCustomer.js';
-export type {
-  CustomerTaxId,
-  StripeCustomerSync,
-} from '../shared/billing/orderCustomer.js';
 /** Read-only verification for authenticated app handlers; fulfillment stays in webhooks. */
 export { verifyOrderCheckoutAlgorithm } from '../shared/billing/verifyOrderCheckout.js';
 /** Separate read dependencies; existing checkout providers need no new methods. */
