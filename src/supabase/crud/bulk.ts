@@ -28,11 +28,13 @@ import {
 import type {
   BulkRequest,
   BulkResponse,
+  Entity,
   EntityAccessConfig,
   UserRole,
 } from '@donotdev/core/server';
 import { defaultFieldMapper } from '@donotdev/supabase/server';
 
+import { writeDescriptorOf } from '../../shared/crud/access.js';
 import { executeBulk } from '../../shared/crud/bulkCore.js';
 import { createMetadata, updateMetadata } from '../../shared/metadata.js';
 import { createSupabaseHandler } from '../baseFunction.js';
@@ -121,11 +123,21 @@ function preparePatch(
  * The factory returns a handler that is auto-registered as `bulk_${collection}`
  * by {@link createSupabaseCrudFunctions}.
  *
+ * Write check (`assertCanWrite` rules, core/schemas crud/access; the service role bypasses the
+ * database rules, so this is the only enforcement): every row is checked (insert as create,
+ * update as update against its stored row, delete as delete against its stored row below
+ * admin). The bulk is atomic and its response carries ids only, so the first refused row
+ * rejects the whole request, nothing written: `permission-denied`,
+ * `details { collection, op, reason, field?, rule? }`, message prefixed by the row
+ * (`inserts[i]`, `updates[i]`, `deletes[i]`).
+ *
  * @param collection - Postgres table name for the entity.
  * @param createSchema - Valibot schema validating each `inserts[]` row.
  * @param updateSchema - Valibot schema validating each `updates[].patch` object.
  * @param access - Entity access config; per-bucket role check runs before writes.
+ * @param entity - Entity whose access and editable rules are checked; else the one registered for the collection (none: throws at creation)
  * @returns A `(req: Request) => Promise<Response>` handler for `Deno.serve`.
+ * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
  * @throws BulkCollisionError — via the thrown DoNotDevError when an id appears in two buckets.
  *
  * @example
@@ -159,8 +171,10 @@ export function createSupabaseBulkEntity(
   draftCreateSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
   updateSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
-  access: EntityAccessConfig
+  access: EntityAccessConfig,
+  entity?: Entity
 ): (req: Request) => Promise<Response> {
+  const descriptor = writeDescriptorOf(collection, entity);
   // The wrapper role is the strictest across the three buckets. Entities that
   // only configure a subset (e.g. read-only) collapse to 'user' so mixed-ACL
   // misalignments still reach the handler where `executeBulk` catches them
@@ -191,6 +205,7 @@ export function createSupabaseBulkEntity(
           draftCreateSchema,
           updateSchema,
           access,
+          descriptor,
           uid,
           userRole,
           // Supabase's `crud_bulk` RPC mints ids server-side — skip the

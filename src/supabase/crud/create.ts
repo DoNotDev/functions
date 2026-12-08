@@ -12,10 +12,16 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import * as v from 'valibot';
 
-import { filterVisibleFields, prepareCreate, REMOVED_STATUS } from '@donotdev/core/server';
-import type { UserRole, UniqueKeyDefinition } from '@donotdev/core/server';
+import {
+  assertCanWrite,
+  filterVisibleFields,
+  prepareCreate,
+  REMOVED_STATUS,
+} from '@donotdev/core/server';
+import type { Entity, UserRole, UniqueKeyDefinition } from '@donotdev/core/server';
 import { defaultFieldMapper } from '@donotdev/supabase/server';
 
+import { callerUid, writeDescriptorOf } from '../../shared/crud/access.js';
 import { createMetadata } from '../../shared/metadata.js';
 import { writtenOf } from '../../shared/crud/written.js';
 import { DoNotDevError } from '../../shared/utils.js';
@@ -128,11 +134,19 @@ async function checkUniqueKeys(
  * Status rule: a create without status gets `DEFAULT_STATUS_VALUE`; the CRUD rules
  * picks the draft or create schema; the parse output is inserted, never the raw payload.
  *
+ * Write check (`assertCanWrite`, core/schemas crud/access; the service role bypasses the
+ * database rules, so this is the only enforcement): the caller's role reaches
+ * `access.create`, and every sent field follows its `editable` rule on create (an unset
+ * value passes). Refused with `permission-denied`,
+ * `details { collection, op, reason, field?, rule? }`.
+ *
  * @param collection - The Supabase table name
  * @param createDocumentSchema - The create schema (`createSchemas(entity).create`)
  * @param draftDocumentSchema - The draft schema (`createSchemas(entity).draft`)
  * @param requiredRole - Minimum role required for this operation
+ * @param entity - Entity whose access and editable rules are checked; else the one registered for the collection (none: throws at creation)
  * @returns A `(req: Request) => Promise<Response>` handler for Deno.serve
+ * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
  */
 export function createSupabaseCreateEntity(
   collection: string,
@@ -140,8 +154,10 @@ export function createSupabaseCreateEntity(
   createDocumentSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
   draftDocumentSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
-  requiredRole: UserRole
+  requiredRole: UserRole,
+  entity?: Entity
 ) {
+  const descriptor = writeDescriptorOf(collection, entity);
   const requestSchema = v.object({
     payload: v.record(v.string(), v.unknown()),
     idempotencyKey: v.optional(v.string()),
@@ -153,6 +169,13 @@ export function createSupabaseCreateEntity(
     async (data: CreateEntityRequest, ctx) => {
       const { payload, idempotencyKey } = data;
       const { uid, userRole, supabaseAdmin } = ctx;
+
+      assertCanWrite(descriptor, {
+        op: 'create',
+        role: userRole,
+        uid: callerUid(ctx),
+        values: payload,
+      });
 
       // Idempotency check if key provided
       if (idempotencyKey) {

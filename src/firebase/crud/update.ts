@@ -16,8 +16,8 @@ import type {
 } from 'firebase-functions/v2/https';
 import * as v from 'valibot';
 
-import { prepareUpdate, REMOVED_STATUS } from '@donotdev/core/server';
-import type { UserRole, UniqueKeyDefinition } from '@donotdev/core/server';
+import { assertCanWrite, prepareUpdate, REMOVED_STATUS } from '@donotdev/core/server';
+import type { Entity, UserRole, UniqueKeyDefinition } from '@donotdev/core/server';
 import { getFirebaseAdminFirestore } from '@donotdev/firebase/server';
 
 import {
@@ -25,6 +25,7 @@ import {
   transformFirestoreData,
 } from '../../shared/index.js';
 import { updateMetadata } from '../../shared/index.js';
+import { callerUid, writeDescriptorOf } from '../../shared/crud/access.js';
 import { writtenOf } from '../../shared/crud/written.js';
 import { DoNotDevError } from '../../shared/utils.js';
 import { createBaseFunction } from '../baseFunction.js';
@@ -145,10 +146,18 @@ async function checkUniqueKeysForUpdate(
  * whole: the merged document against the update schema (`validateWholeDocument`). The
  * parse output of the sent keys is written, never the raw payload.
  *
+ * Write check (`assertCanWrite`, core/schemas crud/access; the admin SDK bypasses the
+ * database rules, so this is the only enforcement): the caller's role reaches
+ * `access.update`; below admin the caller owns the stored row (`access.owners`); every sent
+ * field that changes follows its `editable` rule on update. Refused with
+ * `permission-denied`, `details { collection, op, reason, field?, rule? }`.
+ *
  * @param collection - The Firestore collection name
  * @param documentSchema - The update schema: validates `{ ...payload, id }` of a non-draft update (the whole merged document when it enters a visible status)
  * @param draftDocumentSchema - The draft schema: validates the merged document of a draft
+ * @param entity - Entity whose access and editable rules are checked; else the one registered for the collection (none: throws at creation)
  * @returns The callable logic (exported for unit tests)
+ * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
  *
  * @version 0.2.0
  * @since 0.0.1
@@ -157,8 +166,10 @@ async function checkUniqueKeysForUpdate(
 export function updateEntityLogicFactory(
   collection: string,
   documentSchema: v.GenericSchema,
-  draftDocumentSchema: v.GenericSchema
+  draftDocumentSchema: v.GenericSchema,
+  entity?: Entity
 ) {
+  const descriptor = writeDescriptorOf(collection, entity);
   return async function updateEntityLogic(
     data: UpdateEntityRequest,
     context: {
@@ -168,7 +179,7 @@ export function updateEntityLogicFactory(
     }
   ) {
     const { id, payload, idempotencyKey } = data;
-    const { uid } = context;
+    const { uid, userRole } = context;
 
     // W17: Validate idempotency key length and content.
     if (idempotencyKey !== undefined) {
@@ -233,6 +244,14 @@ export function updateEntityLogicFactory(
     // Note: simple spread merge — concurrent partial updates use last-write-wins, no conflict detection.
     const currentData = transformFirestoreData(storedData);
     const mergedData = { ...currentData, ...payload };
+
+    assertCanWrite(descriptor, {
+      op: 'update',
+      role: userRole,
+      uid: callerUid(context),
+      values: payload,
+      stored: currentData,
+    });
 
     // CRUD update rules (core/schemas crud/update) on the stored row, as on the client.
     const prepared = prepareUpdate(
@@ -309,7 +328,9 @@ export function updateEntityLogicFactory(
  * @param draftDocumentSchema - The draft schema (`createSchemas(entity).draft`): validates the resulting document of a draft
  * @param requiredRole - Minimum role required for this operation
  * @param customSchema - Optional custom request schema
+ * @param entity - Entity whose access and editable rules are checked; else the one registered for the collection (none: throws at creation)
  * @returns Firebase callable function
+ * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
  */
 export const updateEntity = (
   collection: string,
@@ -319,7 +340,8 @@ export const updateEntity = (
   draftDocumentSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
   requiredRole: UserRole,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  customSchema?: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>
+  customSchema?: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
+  entity?: Entity
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
 ): CallableFunction<UpdateEntityRequest, Promise<any>> => {
   const requestSchema =
@@ -334,7 +356,12 @@ export const updateEntity = (
     CRUD_CONFIG,
     requestSchema,
     'update_entity',
-    updateEntityLogicFactory(collection, documentSchema, draftDocumentSchema),
+    updateEntityLogicFactory(
+      collection,
+      documentSchema,
+      draftDocumentSchema,
+      entity
+    ),
     requiredRole
   );
 };

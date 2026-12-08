@@ -16,19 +16,22 @@ import * as v from 'valibot';
 import {
   filterVisibleFields,
   hasRoleAccess,
-  hiddenStatusesFor,
+  readFilterOf,
 } from '@donotdev/core/server';
 import type {
+  Entity,
   EntityOwnershipConfig,
   EntityOwnershipPublicCondition,
   UserRole,
 } from '@donotdev/core/server';
 import {
+  applyWhereClause,
   createEntityAwareMapper,
   defaultFieldMapper,
   getEntityFieldNames,
 } from '@donotdev/supabase/server';
 
+import { callerUid, writeDescriptorOf } from '../../shared/crud/access.js';
 import { DoNotDevError } from '../../shared/utils.js';
 import { createSupabaseHandler } from '../baseFunction.js';
 import type { Filterable } from './entityStore.js';
@@ -96,7 +99,7 @@ function decodeCursor(cursor: string): {
 // G66: Validate field names — allow alphanumeric, underscore only. Reject prototype pollution vectors.
 const SAFE_FIELD_NAME = /^[a-zA-Z][a-zA-Z0-9_]*$/;
 
-/** Apply operator; column must already be backend (snake_case) name. */
+/** Apply a where clause; column must already be backend (snake_case) name. */
 function applyOperator<Q extends Filterable>(
   query: Q,
   column: string,
@@ -109,30 +112,7 @@ function applyOperator<Q extends Filterable>(
       'invalid-argument'
     );
   }
-  switch (operator) {
-    case '==':
-      return query.eq(column, value);
-    case '!=':
-      return query.neq(column, value);
-    case '>':
-      return query.gt(column, value);
-    case '>=':
-      return query.gte(column, value);
-    case '<':
-      return query.lt(column, value);
-    case '<=':
-      return query.lte(column, value);
-    case 'in':
-      return query.in(column, Array.isArray(value) ? value : [value]);
-    case 'not-in':
-      return query.not(column, 'in', Array.isArray(value) ? value : [value]);
-    case 'array-contains':
-      return query.contains(column, [value]);
-    case 'array-contains-any':
-      return query.contains(column, Array.isArray(value) ? value : [value]);
-    default:
-      return query.eq(column, value);
-  }
+  return applyWhereClause(query, column, operator, value);
 }
 
 function applyPublicCondition<Q extends Filterable>(
@@ -155,7 +135,9 @@ function applyPublicCondition<Q extends Filterable>(
  * @param listFields - Optional array of field names to include (plus id)
  * @param ownership - Optional ownership config for list constraints and visibility: 'owner' masking
  * @param isListCard - When true and ownership is set, applies public condition; when false, applies "mine" filter
+ * @param entity - Entity whose read rule (hidden statuses, `access.readWhen`) filters the list; else the one registered for the collection (none: throws at creation)
  * @returns A `(req: Request) => Promise<Response>` handler for Deno.serve
+ * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
  */
 export function createSupabaseListEntities(
   collection: string,
@@ -164,8 +146,10 @@ export function createSupabaseListEntities(
   requiredRole: UserRole,
   listFields?: string[],
   ownership?: EntityOwnershipConfig,
-  isListCard?: boolean
+  isListCard?: boolean,
+  entity?: Entity
 ) {
+  const descriptor = writeDescriptorOf(collection, entity);
   const requestSchema = v.object({
     where: v.optional(v.array(v.tuple([v.string(), v.unknown(), v.unknown()]))),
     orderBy: v.optional(
@@ -217,10 +201,10 @@ export function createSupabaseListEntities(
         .from(collection)
         .select(selectFields, { count: 'exact' });
 
-      // CRUD rule 4 (core/schemas crud/read): hidden statuses never reach non-admins
-      const hidden = hiddenStatusesFor(userRole);
-      if (hidden.length > 0) {
-        query = query.not('status', 'in', [...hidden]);
+      // The read rule (core/schemas crud/read): below admin, no hidden status, every read
+      // condition (access.readWhen) holding now; the service role skips the database's policy
+      for (const clause of readFilterOf(descriptor, { role: userRole, uid: callerUid(ctx) }, new Date())) {
+        query = applyOperator(query, toBackendColumn(clause.field), clause.operator, clause.value);
       }
 
       // Ownership: when set and not admin, listCard = public condition, list = mine filter

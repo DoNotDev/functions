@@ -14,8 +14,19 @@ import { createClient } from '@supabase/supabase-js';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import * as v from 'valibot';
 
-import { hasRoleAccess } from '@donotdev/core/server';
-import type { UserRole, SecurityContext } from '@donotdev/core/server';
+import {
+  GUEST_UID,
+  getBearerToken,
+  getClientIp,
+  hasRoleAccess,
+  isUserAccessToken,
+  rateLimitKey,
+} from '@donotdev/core/server';
+import type {
+  RequestCaller,
+  UserRole,
+  SecurityContext,
+} from '@donotdev/core/server';
 
 import { recordOperationMetrics } from './utils/monitoring.js';
 import {
@@ -35,12 +46,49 @@ import type { RateLimitConfig } from './utils/rateLimiter.js';
  * @since 0.5.0
  */
 export interface SupabaseHandlerContext {
-  /** Authenticated user ID (from JWT verification) */
+  /** Authenticated user ID (from JWT verification); `GUEST_UID` for a guest (`options.guests`) */
   uid: string;
-  /** User role extracted from app_metadata.role */
+  /** User role extracted from app_metadata.role; `'guest'` for a guest (`options.guests`) */
   userRole: UserRole;
+  /** True when the caller has no user session (a guest, only with `options.guests`) */
+  guest: boolean;
+  /**
+   * Who called: the signed-in account (`uid`), or a guest's client IP (`getClientIp`). Key a
+   * per-caller counter with it (`rateLimitKey(operation, caller)`).
+   */
+  caller: RequestCaller;
   /** Supabase admin client (service role — full access) */
   supabaseAdmin: SupabaseClient;
+  /**
+   * A Supabase client with the caller's own access, so row-level security decides what it reads:
+   * the caller's token for a signed-in caller, the project's anon key (`SUPABASE_ANON_KEY`) for a
+   * guest. Created on call.
+   */
+  supabaseCaller: () => SupabaseClient;
+}
+
+/**
+ * Options of {@link createSupabaseHandler}.
+ *
+ * @version 0.1.0
+ * @since 0.5.0
+ */
+export interface SupabaseHandlerOptions {
+  /**
+   * Let callers with no user session in, as guests (needs `requiredRole` `'guest'`). A caller has
+   * no user session when it sends no bearer token, or a bearer that is not a user access token
+   * (`isUserAccessToken`: the project's anon or publishable key, what supabase-js sends when
+   * nobody is signed in). A guest gets no account check, `uid` `GUEST_UID`, `userRole` `'guest'`,
+   * and is rate-limited per client IP (`getClientIp`) with `rateLimit`. A user token is still
+   * verified: an invalid or expired one is refused (401), never downgraded to a guest. Absent
+   * (default): every caller needs a user session.
+   */
+  guests?: { rateLimit: RateLimitConfig };
+  /**
+   * Limit of a signed-in caller's calls, per account. Absent (default): the operation's entry of
+   * `DEFAULT_RATE_LIMITS`, else its `api` limit.
+   */
+  rateLimit?: RateLimitConfig;
 }
 
 // =============================================================================
@@ -53,8 +101,13 @@ export interface SupabaseHandlerContext {
  * @param operationName - Operation name for logging
  * @param schema - Valibot schema for request body validation
  * @param handler - Business logic function
- * @param requiredRole - Minimum role required (default: 'user')
+ * @param requiredRole - Minimum role required (default: 'user'). `'guest'` alone still needs a
+ *   user session (any role); with `options.guests` callers without one get in too
+ * @param security - Security context (audit of rate-limit refusals)
+ * @param options - Guest access (`guests`), a signed-in caller's limit (`rateLimit`); see
+ *   {@link SupabaseHandlerOptions}
  * @returns A `(req: Request) => Promise<Response>` handler for Deno.serve
+ * @throws {Error} At creation, when `options.guests` is set and `requiredRole` is not `'guest'`
  *
  * @example
  * ```typescript
@@ -77,8 +130,15 @@ export function createSupabaseHandler<TReq, TRes>(
   schema: v.BaseSchema<unknown, TReq, v.BaseIssue<unknown>>,
   handler: (data: TReq, context: SupabaseHandlerContext) => Promise<TRes>,
   requiredRole: UserRole = 'user',
-  security?: SecurityContext
+  security?: SecurityContext,
+  options?: SupabaseHandlerOptions
 ): (req: Request) => Promise<Response> {
+  const guests = options?.guests;
+  if (guests && requiredRole !== 'guest') {
+    throw new Error(
+      `${operationName}: options.guests needs requiredRole 'guest' (got '${requiredRole}')`
+    );
+  }
   return async (req: Request): Promise<Response> => {
     try {
       // CORS preflight
@@ -114,15 +174,17 @@ export function createSupabaseHandler<TReq, TRes>(
         return respond({ error: 'Method not allowed' }, 405);
       }
 
-      // Extract and verify auth token
-      const authHeader = req.headers.get('authorization');
-      if (!authHeader?.startsWith('Bearer ')) {
+      // Extract the auth token. With guests allowed, a caller with no user session (no bearer,
+      // or the project's anon / publishable key) is a guest; a user token is always verified.
+      const token = getBearerToken(req.headers);
+      const guestCall =
+        guests !== undefined && (token === null || !isUserAccessToken(token));
+      if (!guestCall && token === null) {
         return respond(
           { error: 'Missing or invalid authorization header' },
           401
         );
       }
-      const token = authHeader.slice(7);
 
       // Create admin client
       const supabaseUrl = getEnvOrThrow('SUPABASE_URL');
@@ -138,25 +200,35 @@ export function createSupabaseHandler<TReq, TRes>(
         auth: { autoRefreshToken: false, persistSession: false },
       });
 
-      // Verify JWT and extract user
-      const {
-        data: { user },
-        error: authError,
-      } = await supabaseAdmin.auth.getUser(token);
-      if (authError || !user) {
-        return respond({ error: 'Invalid or expired token' }, 401);
-      }
-
-      // Extract user role from app_metadata (Supabase stores custom claims here)
-      const appMetadata = (user.app_metadata ?? {}) as Record<string, unknown>;
-      const userRole: UserRole = (appMetadata.role as UserRole) || 'user';
-
-      // Role-based access control
-      if (requiredRole === 'guest') {
-        // Guest access: no additional check needed
+      let caller: RequestCaller;
+      let userRole: UserRole;
+      if (guestCall || token === null) {
+        // Guest (`guests` set; a missing token without it was refused above): keyed by client IP
+        caller = { kind: 'guest', ip: getClientIp(req.headers) };
+        userRole = 'guest';
       } else {
-        // Non-guest access: verify user has required role level
-        if (!hasRoleAccess(userRole, requiredRole)) {
+        // Verify JWT and extract user
+        const {
+          data: { user },
+          error: authError,
+        } = await supabaseAdmin.auth.getUser(token);
+        if (authError || !user) {
+          return respond({ error: 'Invalid or expired token' }, 401);
+        }
+        caller = { kind: 'user', uid: user.id };
+
+        // Extract user role from app_metadata (Supabase stores custom claims here)
+        const appMetadata = (user.app_metadata ?? {}) as Record<
+          string,
+          unknown
+        >;
+        userRole = (appMetadata.role as UserRole) || 'user';
+
+        // Role-based access control ('guest': any signed-in role passes)
+        if (
+          requiredRole !== 'guest' &&
+          !hasRoleAccess(userRole, requiredRole)
+        ) {
           return respond(
             {
               error: `Access denied. Required role: ${requiredRole}, your role: ${userRole}`,
@@ -165,31 +237,32 @@ export function createSupabaseHandler<TReq, TRes>(
           );
         }
       }
+      const uid = caller.kind === 'user' ? caller.uid : GUEST_UID;
 
       // Rate limiting (on by default, set DISABLE_RATE_LIMITING=true to opt out)
       const disableRateLimiting = getEnv('DISABLE_RATE_LIMITING') === 'true';
       if (!disableRateLimiting) {
-        // Use IP-based key for guest operations, UID-based for authenticated
-        const rateLimitIdentifier =
-          requiredRole === 'guest' && user.id === 'guest'
-            ? `ip_${getClientIp(req)}`
-            : `uid_${user.id}`;
-        const rateLimitKey = `${operationName}_${rateLimitIdentifier}`;
+        // Per account for a signed-in caller, per client IP (the guest limit) for a guest
         const rateLimitConfig: RateLimitConfig =
-          (DEFAULT_RATE_LIMITS as Record<string, RateLimitConfig>)[
-            operationName
-          ] || DEFAULT_RATE_LIMITS.api;
+          caller.kind === 'guest' && guests
+            ? guests.rateLimit
+            : (options?.rateLimit ??
+              (DEFAULT_RATE_LIMITS as Record<string, RateLimitConfig>)[
+                operationName
+              ] ??
+              DEFAULT_RATE_LIMITS.api);
 
         const rateLimitResult = await checkRateLimitWithPostgres(
           supabaseAdmin,
-          rateLimitKey,
+          rateLimitKey(operationName, caller),
           rateLimitConfig
         );
 
         if (!rateLimitResult.allowed) {
           security?.audit({
             type: 'rate_limit.exceeded',
-            userId: user.id,
+            userId: uid,
+            ...(caller.kind === 'guest' ? { ip: caller.ip } : {}),
             metadata: { operation: operationName, remaining: 0 },
           });
           return respond(
@@ -230,9 +303,18 @@ export function createSupabaseHandler<TReq, TRes>(
       let error: Error | null = null;
       try {
         result = await handler(validationResult.output, {
-          uid: user.id,
+          uid,
           userRole,
+          guest: caller.kind === 'guest',
+          caller,
           supabaseAdmin,
+          supabaseCaller: () =>
+            createClient(supabaseUrl, getEnvOrThrow('SUPABASE_ANON_KEY'), {
+              auth: { autoRefreshToken: false, persistSession: false },
+              ...(caller.kind === 'user' && token !== null
+                ? { global: { headers: { Authorization: `Bearer ${token}` } } }
+                : {}),
+            }),
         });
       } catch (handlerError) {
         error =
@@ -246,7 +328,7 @@ export function createSupabaseHandler<TReq, TRes>(
           const durationMs = Date.now() - startTime;
           await recordOperationMetrics(supabaseAdmin, {
             operation: operationName,
-            userId: user.id,
+            userId: uid,
             status: error ? 'failed' : 'success',
             durationMs,
             metadata: {
@@ -327,36 +409,6 @@ function getEnv(key: string, defaultValue: string = ''): string {
       | string
       | undefined) || defaultValue
   );
-}
-
-// G65: Basic IP format validation (IPv4 or IPv6 pattern)
-const IP_PATTERN = /^(?:\d{1,3}\.){3}\d{1,3}$|^[0-9a-fA-F:]{2,45}$/;
-
-function isValidIp(ip: string): boolean {
-  return IP_PATTERN.test(ip);
-}
-
-function getClientIp(req: Request): string {
-  // Try X-Forwarded-For first (common for proxied requests)
-  const forwardedFor = req.headers.get('x-forwarded-for');
-  if (forwardedFor) {
-    // W19: Take the rightmost (last) IP — the leftmost entry is client-supplied
-    // and trivially spoofable. The last entry is appended by the nearest trusted
-    // reverse proxy and is the most reliable.
-    const ips = forwardedFor
-      .split(',')
-      .map((ip) => ip.trim())
-      .filter(Boolean);
-    const lastIp = ips[ips.length - 1];
-    // G65: Validate IP format before using it
-    if (lastIp && isValidIp(lastIp)) return lastIp;
-  }
-
-  // Fallback to CF-Connecting-IP (Cloudflare) or other headers
-  const cfIp = req.headers.get('cf-connecting-ip');
-  if (cfIp && isValidIp(cfIp)) return cfIp;
-
-  return 'unknown';
 }
 
 function getErrorCode(message: string): string {

@@ -67,7 +67,9 @@ export function createCrudFunctions(
       col,
       schemas.create,
       schemas.draft,
-      access.create
+      access.create,
+      undefined,
+      entity
     );
     functions[`${prefix}get_${col}`] = getEntity(
       col,
@@ -101,9 +103,16 @@ export function createCrudFunctions(
       col,
       schemas.update,
       schemas.draft,
-      access.update
+      access.update,
+      undefined,
+      entity
     );
-    functions[`${prefix}delete_${col}`] = deleteEntity(col, access.delete);
+    functions[`${prefix}delete_${col}`] = deleteEntity(
+      col,
+      access.delete,
+      undefined,
+      entity
+    );
     functions[`${prefix}bulk_${col}`] = bulkEntity(
       col,
       schemas.create,
@@ -113,7 +122,8 @@ export function createCrudFunctions(
         create: access.create,
         update: access.update,
         delete: access.delete,
-      }
+      },
+      entity
     );
   }
 

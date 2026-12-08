@@ -100,7 +100,7 @@ BEGIN
       WHEN rate_limits.window_start + v_window_interval <= v_now
         THEN NULL
       -- Threshold just exceeded — apply block
-      WHEN rate_limits.attempts + 1 >= p_max_attempts
+      WHEN rate_limits.attempts + 1 > p_max_attempts
         THEN v_now + v_block_interval
       ELSE NULL
     END,
@@ -236,4 +236,36 @@ export async function checkRateLimitWithPostgres(
     );
     return failClosed();
   }
+}
+
+/**
+ * Whether a key is blocked right now (its `rate_limits` row has a `block_until` in the future),
+ * without counting a call: read before an operation that only counts some outcomes (e.g. the
+ * chatbot's abuse counter, `createChatRouteFunction`). No row: not blocked.
+ *
+ * **Fail behaviour:** throws on a read error (fail loud: the caller's request fails and can be
+ * retried), never reports a block it could not read.
+ *
+ * @param supabaseAdmin - Supabase admin client (service role key — never expose to clients)
+ * @param key           - Rate limit key, e.g. `rateLimitKey('chatbot-abuse', caller)`
+ * @returns True while the key is blocked
+ * @throws {Error} The `rate_limits` read failed
+ *
+ * @version 0.1.0
+ * @since 0.3.9
+ */
+export async function isRateLimitBlocked(
+  supabaseAdmin: SupabaseClient,
+  key: string
+): Promise<boolean> {
+  const { data, error } = await supabaseAdmin
+    .from('rate_limits')
+    .select('block_until')
+    .eq('key', key)
+    .maybeSingle();
+  if (error) {
+    throw new Error(`[rateLimit] reading the block of "${key}" failed: ${error.message}`);
+  }
+  const until = (data as { block_until: string | null } | null)?.block_until;
+  return typeof until === 'string' && Date.parse(until) > Date.now();
 }

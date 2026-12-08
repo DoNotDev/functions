@@ -6,9 +6,10 @@
  * a Supabase client (usually the service role) reads and writes through this store
  * instead of raw `.from()` queries: entity field names in and out (snake_case
  * columns stay behind the field mapper), unknown fields rejected, and the
- * publication filter applied by default (draft / deleted rows hidden, as the
- * database policy hides them from non-admin users; the service role bypasses that
- * policy, so the store re-applies it on reads).
+ * publication filter applied by default (the read rule of non-admin users:
+ * draft / deleted rows and rows outside the read conditions `access.readWhen`
+ * hidden, as the database policy hides them; the service role bypasses that
+ * policy, so the store re-applies it on reads, `readFilterOf`).
  *
  * No role or visibility masking: the caller is trusted server code. Writes are
  * still validated: each insert row / patch against the schema of its resulting
@@ -28,10 +29,11 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 
 import {
   createSchemas,
-  HIDDEN_STATUSES,
+  describeEntity,
   prepareCreate,
   prepareRemove,
   prepareUpdate,
+  readFilterOf,
 } from '@donotdev/core/server';
 import type {
   AnyEntity,
@@ -40,7 +42,7 @@ import type {
   InferEntityRow,
   UpdatePatch,
 } from '@donotdev/core/server';
-import { createEntityAwareMapper } from '@donotdev/supabase/server';
+import { applyWhereClause, createEntityAwareMapper } from '@donotdev/supabase/server';
 
 import { writtenOf } from '../../shared/crud/written.js';
 import { DoNotDevError } from '../../shared/utils.js';
@@ -68,7 +70,7 @@ export interface EntityStoreQuery {
   select?: readonly string[];
   orderBy?: readonly (readonly [string, 'asc' | 'desc'])[];
   limit?: number;
-  /** Also return draft / deleted rows (default false). */
+  /** Also return the rows the read rule hides from non-admins: draft / deleted, outside the read conditions (`access.readWhen`) (default false). */
   includeHidden?: boolean;
 }
 
@@ -161,38 +163,6 @@ interface Table {
   update(values: Record<string, unknown>): Query;
 }
 
-/** PostgREST list literal for `not.in`: ("a","b"). */
-function postgrestList(values: readonly unknown[]): string {
-  return `(${values.map((v) => JSON.stringify(String(v))).join(',')})`;
-}
-
-function applyCondition<Q extends Filterable>(query: Q, column: string, operator: EntityStoreOperator, value: unknown): Q {
-  const list = Array.isArray(value) ? value : [value];
-  switch (operator) {
-    case '==':
-      return query.eq(column, value);
-    case '!=':
-      return query.neq(column, value);
-    case '>':
-      return query.gt(column, value);
-    case '>=':
-      return query.gte(column, value);
-    case '<':
-      return query.lt(column, value);
-    case '<=':
-      return query.lte(column, value);
-    case 'in':
-      return query.in(column, list);
-    case 'not-in':
-      return query.not(column, 'in', postgrestList(list));
-    case 'array-contains':
-      return query.contains(column, [value]);
-    case 'array-contains-any':
-      // Postgres array columns only: PostgREST has no overlap operator for jsonb.
-      return query.overlaps(column, list);
-  }
-}
-
 /**
  * Creates an entity-aware CRUD store for server code.
  *
@@ -224,7 +194,7 @@ export function createEntityStore<E extends AnyEntity>(
   const known = new Set(fieldNames);
   const mapper = createEntityAwareMapper(fieldNames);
   const table = entity.collection;
-  const hasStatus = known.has('status');
+  const descriptor = describeEntity(entity);
   const from = (): Table => client.from(table) as unknown as Table;
 
   const column = (field: string): string => {
@@ -265,8 +235,13 @@ export function createEntityStore<E extends AnyEntity>(
 
   const filtered = (query: Query, where: readonly EntityStoreCondition[], includeHidden: boolean | undefined): Query => {
     let q = query;
-    for (const [field, operator, value] of where) q = applyCondition(q, column(field), operator, value);
-    if (hasStatus && !includeHidden) q = q.not('status', 'in', postgrestList(HIDDEN_STATUSES));
+    for (const [field, operator, value] of where) q = applyWhereClause(q, column(field), operator, value);
+    // The read rule below admin (core/schemas crud/read): hidden statuses, read conditions now
+    if (!includeHidden) {
+      for (const clause of readFilterOf(descriptor, { role: 'user', uid: null }, new Date())) {
+        q = applyWhereClause(q, mapper.toBackendField(clause.field), clause.operator, clause.value);
+      }
+    }
     return q;
   };
 

@@ -7,7 +7,7 @@ import { describe, it, expect, vi } from 'vitest';
 
 
 import { createEntityStore } from '../crud/entityStore.js';
-import { weightedProductEntity as entity } from '@dndev/test-entities';
+import { readProductEntity, weightedProductEntity as entity } from '@dndev/test-entities';
 
 type Call = [string, ...unknown[]];
 
@@ -59,6 +59,15 @@ describe('createEntityStore', () => {
       ['in', 'brand_id', ['b1']],
       ['not', 'status', 'in', '("draft","deleted")'],
       ['order', 'name', { ascending: true }],
+    ]);
+  });
+
+  it('read conditions join the publication filter (access.readWhen: products of available brands)', async () => {
+    const { client, calls } = fakeClient({ data: [], error: null });
+    await createEntityStore(client, readProductEntity).list();
+    expect(calls.slice(2)).toEqual([
+      ['not', 'status', 'in', '("draft","deleted")'],
+      ['eq', 'brand_status', 'available'],
     ]);
   });
 

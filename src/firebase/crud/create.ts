@@ -17,8 +17,8 @@ import type {
 } from 'firebase-functions/v2/https';
 import * as v from 'valibot';
 
-import { prepareCreate, REMOVED_STATUS } from '@donotdev/core/server';
-import type { UserRole, UniqueKeyDefinition } from '@donotdev/core/server';
+import { assertCanWrite, prepareCreate, REMOVED_STATUS } from '@donotdev/core/server';
+import type { Entity, UserRole, UniqueKeyDefinition } from '@donotdev/core/server';
 import { getFirebaseAdminFirestore } from '@donotdev/firebase/server';
 
 import {
@@ -26,6 +26,7 @@ import {
   transformFirestoreData,
 } from '../../shared/index.js';
 import { createMetadata } from '../../shared/index.js';
+import { callerUid, writeDescriptorOf } from '../../shared/crud/access.js';
 import { writtenOf } from '../../shared/crud/written.js';
 import { DoNotDevError } from '../../shared/utils.js';
 import { createBaseFunction } from '../baseFunction.js';
@@ -154,10 +155,18 @@ async function checkUniqueKeys(
  * Status rule: a create without status gets `DEFAULT_STATUS_VALUE`; the CRUD rules
  * picks the draft or create schema; the parse output is written, never the raw payload.
  *
+ * Write check (`assertCanWrite`, core/schemas crud/access; the admin SDK bypasses the
+ * database rules, so this is the only enforcement): the caller's role reaches
+ * `access.create`, and every sent field follows its `editable` rule on create (an unset
+ * value passes). Refused with
+ * `permission-denied`, `details { collection, op, reason, field?, rule? }`.
+ *
  * @param collection - The Firestore collection name
  * @param createDocumentSchema - The create schema (`createSchemas(entity).create`)
  * @param draftDocumentSchema - The draft schema (`createSchemas(entity).draft`)
+ * @param entity - Entity whose access and editable rules are checked; else the one registered for the collection (none: throws at creation)
  * @returns The callable logic (exported for unit tests)
+ * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
  *
  * @version 0.2.0
  * @since 0.0.1
@@ -166,8 +175,10 @@ async function checkUniqueKeys(
 export function createEntityLogicFactory(
   collection: string,
   createDocumentSchema: v.GenericSchema,
-  draftDocumentSchema: v.GenericSchema
+  draftDocumentSchema: v.GenericSchema,
+  entity?: Entity
 ) {
+  const descriptor = writeDescriptorOf(collection, entity);
   return async function createEntityLogic(
     data: CreateEntityRequest,
     context: {
@@ -177,7 +188,14 @@ export function createEntityLogicFactory(
     }
   ) {
     const { payload, idempotencyKey } = data;
-    const { uid } = context;
+    const { uid, userRole } = context;
+
+    assertCanWrite(descriptor, {
+      op: 'create',
+      role: userRole,
+      uid: callerUid(context),
+      values: payload,
+    });
 
     // W17: Validate idempotency key length and content.
     if (idempotencyKey !== undefined) {
@@ -312,7 +330,9 @@ export function createEntityLogicFactory(
  * @param documentSchema - The Valibot schema for document validation
  * @param requiredRole - Minimum role required for this operation
  * @param customSchema - Optional custom request schema
+ * @param entity - Entity whose access and editable rules are checked; else the one registered for the collection (none: throws at creation)
  * @returns Firebase callable function
+ * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
  */
 export const createEntity = (
   collection: string,
@@ -322,7 +342,8 @@ export const createEntity = (
   draftDocumentSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
   requiredRole: UserRole,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  customSchema?: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>
+  customSchema?: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
+  entity?: Entity
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
 ): CallableFunction<CreateEntityRequest, Promise<any>> => {
   const requestSchema =
@@ -339,7 +360,8 @@ export const createEntity = (
     createEntityLogicFactory(
       collection,
       createDocumentSchema,
-      draftDocumentSchema
+      draftDocumentSchema,
+      entity
     ),
     requiredRole
   );

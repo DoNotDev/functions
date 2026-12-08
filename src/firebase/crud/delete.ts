@@ -16,9 +16,12 @@ import type {
 } from 'firebase-functions/v2/https';
 import * as v from 'valibot';
 
-import type { UserRole } from '@donotdev/core/server';
+import { assertCanWrite, hasRoleAccess } from '@donotdev/core/server';
+import type { Entity, UserRole } from '@donotdev/core/server';
 import { getFirebaseAdminFirestore } from '@donotdev/firebase/server';
 
+import { callerUid, writeDescriptorOf } from '../../shared/crud/access.js';
+import { transformFirestoreData } from '../../shared/index.js';
 import { DoNotDevError } from '../../shared/utils.js';
 import { createBaseFunction } from '../baseFunction.js';
 import { CRUD_CONFIG } from '../config/constants.js';
@@ -85,11 +88,22 @@ async function findReferences(
  * Generic business logic for deleting entities
  * Base function handles: validation, auth, rate limiting, monitoring
  *
- * @version 0.1.0
+ * Write check (`assertCanWrite`, core/schemas crud/access; the admin SDK bypasses the
+ * database rules, so this is the only enforcement): the caller's role reaches
+ * `access.delete`; below admin the caller owns the stored row (`access.owners`; the document
+ * is read first, `not-found` when missing; admins skip that read). Refused with
+ * `permission-denied`, `details { collection, op, reason, field?, rule? }`.
+ *
+ * @param collection - The Firestore collection name
+ * @param entity - Entity whose access and editable rules are checked; else the one registered for the collection (none: throws at creation)
+ * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
+ *
+ * @version 0.2.0
  * @since 0.0.1
  * @author AMBROISE PARK Consulting
  */
-function deleteEntityLogicFactory(collection: string) {
+export function deleteEntityLogicFactory(collection: string, entity?: Entity) {
+  const descriptor = writeDescriptorOf(collection, entity);
   return async function deleteEntityLogic(
     data: DeleteEntityRequest,
     context: {
@@ -99,6 +113,25 @@ function deleteEntityLogicFactory(collection: string) {
     }
   ) {
     const { id } = data;
+    const { userRole } = context;
+    const db = getFirebaseAdminFirestore();
+
+    // Below admin the row's owner decides: read the stored document first. Admins skip the read.
+    let stored: Record<string, unknown> | undefined;
+    if (!hasRoleAccess(userRole, 'admin')) {
+      const doc = await db.collection(collection).doc(id).get();
+      const storedData = doc.data();
+      if (!doc.exists || storedData === undefined) {
+        throw new DoNotDevError('Entity not found', 'not-found');
+      }
+      stored = transformFirestoreData(storedData);
+    }
+    assertCanWrite(descriptor, {
+      op: 'delete',
+      role: userRole,
+      uid: callerUid(context),
+      stored,
+    });
 
     // Check for references to this document
     const references = await findReferences(collection, id);
@@ -113,7 +146,6 @@ function deleteEntityLogicFactory(collection: string) {
     }
 
     // Delete the document
-    const db = getFirebaseAdminFirestore();
     await db.collection(collection).doc(id).delete();
 
     return { success: true };
@@ -125,7 +157,9 @@ function deleteEntityLogicFactory(collection: string) {
  * @param collection - The Firestore collection name
  * @param requiredRole - Minimum role required for this operation
  * @param customSchema - Optional custom request schema
+ * @param entity - Entity whose access and editable rules are checked; else the one registered for the collection (none: throws at creation)
  * @returns Firebase callable function
+ * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
  *
  * @version 0.1.0
  * @since 0.0.1
@@ -135,7 +169,8 @@ export const deleteEntity = (
   collection: string,
   requiredRole: UserRole,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  customSchema?: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>
+  customSchema?: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
+  entity?: Entity
 ): CallableFunction<DeleteEntityRequest, Promise<{ success: boolean }>> => {
   const requestSchema =
     customSchema ||
@@ -147,7 +182,7 @@ export const deleteEntity = (
     CRUD_CONFIG,
     requestSchema,
     'delete_entity',
-    deleteEntityLogicFactory(collection),
+    deleteEntityLogicFactory(collection, entity),
     requiredRole
   );
 };

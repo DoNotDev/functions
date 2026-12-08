@@ -59,7 +59,7 @@ VERCEL_ORG_ID=your_team_id
 | `VERCEL_PROJECT_ID` | Vercel Dashboard > Your Project > Settings > General > **Project ID** | `apps/<app>/.env` | Always |
 | `VERCEL_ORG_ID` | Vercel Dashboard > Settings > General > **Team ID** | `apps/<app>/.env` | Team/Pro only |
 
-That's it. No `vercel login`, no `vercel link`, no interactive prompts. Run `dndev setup` to validate everything.
+That's it. No interactive prompts. Run `dndev setup` to validate everything.
 
 ---
 

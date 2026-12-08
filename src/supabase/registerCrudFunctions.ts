@@ -63,13 +63,15 @@ export function createSupabaseCrudFunctions(
       col,
       schemas.create,
       schemas.draft,
-      access.create
+      access.create,
+      entity
     );
     handlers[`get_${col}`] = createSupabaseGetEntity(
       col,
       schemas.get,
       access.read,
-      entity.ownership
+      entity.ownership,
+      entity
     );
     handlers[`list_${col}`] = createSupabaseListEntities(
       col,
@@ -77,7 +79,8 @@ export function createSupabaseCrudFunctions(
       access.read,
       entity.listFields,
       entity.ownership,
-      false
+      false,
+      entity
     );
     handlers[`listCard_${col}`] = createSupabaseListEntities(
       col,
@@ -85,13 +88,15 @@ export function createSupabaseCrudFunctions(
       access.read,
       getListCardFieldNames(entity),
       entity.ownership,
-      true
+      true,
+      entity
     );
     handlers[`update_${col}`] = createSupabaseUpdateEntity(
       col,
       schemas.update,
       schemas.draft,
-      access.update
+      access.update,
+      entity
     );
 
     // Extract reference metadata from entity if available
@@ -116,19 +121,22 @@ export function createSupabaseCrudFunctions(
     handlers[`delete_${col}`] = createSupabaseDeleteEntity(
       col,
       access.delete,
-      referenceMetadata
+      referenceMetadata,
+      entity
     );
     handlers[`aggregate_${col}`] = createSupabaseAggregateEntities(
       col,
       schemas.get,
-      access.read
+      access.read,
+      entity
     );
     handlers[`bulk_${col}`] = createSupabaseBulkEntity(
       col,
       schemas.create,
       schemas.draft,
       schemas.update,
-      access
+      access,
+      entity
     );
   }
 

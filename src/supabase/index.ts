@@ -11,7 +11,10 @@
 
 // Base
 export { createSupabaseHandler } from './baseFunction.js';
-export type { SupabaseHandlerContext } from './baseFunction.js';
+export type {
+  SupabaseHandlerContext,
+  SupabaseHandlerOptions,
+} from './baseFunction.js';
 export { createEdgeFunction } from './edgeFunction.js';
 export type {
   EdgeFunctionContext,
@@ -68,7 +71,6 @@ export {
 } from './oauth/index.js';
 
 // AI
-export { createAIFunction } from './ai/createAIFunction.js';
 export { resolveModelForTier } from '../shared/ai/resolveModelTier.js';
 export {
   classifyAIError,
@@ -81,16 +83,75 @@ export type {
 // Jev (TypeSafe AI) client for Edge Functions
 export { callJev, JevError } from '../shared/ai/jev.js';
 export type { JevCallOptions, JevCallResult } from '../shared/ai/jev.js';
+// Chatbot sign-in claim (framework function `chatbot-claim`)
+export {
+  ChatClaimRequestSchema,
+  createChatClaimFunction,
+} from './ai/createChatClaimFunction.js';
 // Chatbot typed-text router (framework function `chatbot-route`)
 export { createChatRouteFunction } from './ai/createChatRouteFunction.js';
 export type { ChatRouteFunctionOptions } from './ai/createChatRouteFunction.js';
 export {
   ChatRouteRequestSchema,
   buildChatRouteRequest,
-  chatRouteTarget,
+  chatRouting,
   routeChatText,
 } from '../shared/ai/chatRoute.js';
 export type { ChatRouteJev } from '../shared/ai/chatRoute.js';
+// Chatbot freestyle replies (framework function `chatbot-generate`)
+export { createChatGenerateFunction } from './ai/createChatGenerateFunction.js';
+export type { ChatGenerateFunctionOptions } from './ai/createChatGenerateFunction.js';
+export {
+  ChatGenerateRequestSchema,
+  buildChatGenerateCheck,
+  buildChatGenerateSystem,
+  generateChatReply,
+  renderChatGenerateStep,
+} from '../shared/ai/chatGenerate.js';
+export type {
+  ChatGenerateDeps,
+  ChatGenerateLLM,
+  ChatGenerateLLMReply,
+  ChatGenerateLLMRequest,
+  ChatGeneratePrompt,
+} from '../shared/ai/chatGenerate.js';
+// Chatbot knowledge base: answers (`chatbot-faq`), the app's feeder (`chatbot-knowledge`), the crawler (`chatbot-crawl`)
+export { createChatFaqFunction } from './ai/createChatFaqFunction.js';
+export type { ChatFaqFunctionOptions } from './ai/createChatFaqFunction.js';
+export { createChatKnowledgeFunction } from './ai/createChatKnowledgeFunction.js';
+export type { ChatKnowledgeFunctionOptions } from './ai/createChatKnowledgeFunction.js';
+export { createChatCrawlFunction, crawlChatFaq } from './ai/createChatCrawlFunction.js';
+export type { ChatCrawlFunctionOptions } from './ai/createChatCrawlFunction.js';
+export {
+  ChatFaqRequestSchema,
+  buildChatFaqRequest,
+  chatFaqEntries,
+  chatFaqMatch,
+  matchChatFaq,
+} from '../shared/ai/chatFaq.js';
+export {
+  chatKnowledgeHash,
+  parseChatFaqPage,
+  parseSitemap,
+  syncChatKnowledge,
+} from '../shared/ai/chatKnowledge.js';
+export type { ChatKnowledgeFeeder, ChatKnowledgeSourced } from '../shared/ai/chatKnowledge.js';
+// Chatbot scored proposals (framework function `chatbot-propose`)
+export { createChatProposeFunction } from './ai/createChatProposeFunction.js';
+export type { ChatProposeFunctionOptions } from './ai/createChatProposeFunction.js';
+export {
+  ChatProposeRefusedError,
+  ChatProposeRequestSchema,
+  buildChatProposeRequest,
+  chatProposeGroup,
+  proposeChatItems,
+  rankChatProposeItems,
+} from '../shared/ai/chatPropose.js';
+export type {
+  ChatProposeJev,
+  ChatProposeJevRequest,
+  ChatProposeScored,
+} from '../shared/ai/chatPropose.js';
 
 // Email
 export { createEmailFunction } from './email/createEmailFunction.js';
@@ -135,6 +196,7 @@ export {
 } from './utils/idempotency.js';
 export {
   checkRateLimitWithPostgres,
+  isRateLimitBlocked,
   DEFAULT_RATE_LIMITS,
 } from './utils/rateLimiter.js';
 export type { RateLimitConfig, RateLimitResult } from './utils/rateLimiter.js';

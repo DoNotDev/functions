@@ -12,10 +12,16 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import * as v from 'valibot';
 
-import type { UserRole } from '@donotdev/core/server';
+import { assertCanWrite, hasRoleAccess } from '@donotdev/core/server';
+import type { Entity, UserRole } from '@donotdev/core/server';
 
+import { defaultFieldMapper } from '@donotdev/supabase/server';
+
+import { callerUid, writeDescriptorOf } from '../../shared/crud/access.js';
 import { DoNotDevError } from '../../shared/utils.js';
 import { createSupabaseHandler } from '../baseFunction.js';
+
+const mapper = defaultFieldMapper;
 
 /** Request payload for deleting a single entity by ID. */
 export type DeleteEntityRequest = { id: string };
@@ -94,16 +100,26 @@ async function findReferences(
 /**
  * Create a Supabase Edge Function handler for deleting an entity.
  *
+ * Write check (`assertCanWrite`, core/schemas crud/access; the service role bypasses the
+ * database rules, so this is the only enforcement): the caller's role reaches
+ * `access.delete`; below admin the caller owns the stored row (`access.owners`; the row is
+ * read first, `not-found` when missing; admins skip that read). Refused with
+ * `permission-denied`, `details { collection, op, reason, field?, rule? }`.
+ *
  * @param collection - The Supabase table name
  * @param requiredRole - Minimum role required for this operation
  * @param referenceMetadata - Optional reference metadata for deletion checking
+ * @param entity - Entity whose access and editable rules are checked; else the one registered for the collection (none: throws at creation)
  * @returns A `(req: Request) => Promise<Response>` handler for Deno.serve
+ * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
  */
 export function createSupabaseDeleteEntity(
   collection: string,
   requiredRole: UserRole,
-  referenceMetadata?: ReferenceMetadata
+  referenceMetadata?: ReferenceMetadata,
+  entity?: Entity
 ) {
+  const descriptor = writeDescriptorOf(collection, entity);
   const requestSchema = v.object({
     id: v.pipe(v.string(), v.minLength(1)),
   });
@@ -113,7 +129,27 @@ export function createSupabaseDeleteEntity(
     requestSchema,
     async (data: DeleteEntityRequest, ctx) => {
       const { id } = data;
-      const { supabaseAdmin } = ctx;
+      const { userRole, supabaseAdmin } = ctx;
+
+      // Below admin the row's owner decides: read the stored row first. Admins skip the read.
+      let stored: Record<string, unknown> | undefined;
+      if (!hasRoleAccess(userRole, 'admin')) {
+        const { data: existing, error: fetchError } = await supabaseAdmin
+          .from(collection)
+          .select('*')
+          .eq('id', id)
+          .single();
+        if (fetchError || !existing) {
+          throw new DoNotDevError('Entity not found', 'not-found');
+        }
+        stored = mapper.fromBackendRow(existing) as Record<string, unknown>;
+      }
+      assertCanWrite(descriptor, {
+        op: 'delete',
+        role: userRole,
+        uid: callerUid(ctx),
+        stored,
+      });
 
       // G68: Warn when referenceMetadata.incoming is not configured
       if (referenceMetadata && !referenceMetadata.incoming) {

@@ -11,14 +11,15 @@
 
 import * as v from 'valibot';
 
-import { filterVisibleFields, isReadableBy } from '@donotdev/core/server';
-import type { EntityOwnershipConfig, UserRole } from '@donotdev/core/server';
+import { assertCanRead, filterVisibleFields } from '@donotdev/core/server';
+import type { Entity, EntityOwnershipConfig, UserRole } from '@donotdev/core/server';
 import {
   createEntityAwareMapper,
   defaultFieldMapper,
   getEntityFieldNames,
 } from '@donotdev/supabase/server';
 
+import { callerUid, writeDescriptorOf } from '../../shared/crud/access.js';
 import { DoNotDevError } from '../../shared/utils.js';
 import { createSupabaseHandler } from '../baseFunction.js';
 
@@ -32,15 +33,19 @@ export type GetEntityRequest = { id: string };
  * @param documentSchema - The Valibot schema for document validation
  * @param requiredRole - Minimum role required for this operation
  * @param ownership - Optional ownership config for visibility: 'owner' field masking
+ * @param entity - Entity whose read rule (hidden statuses, `access.readWhen`, owners) decides; else the one registered for the collection (none: throws at creation)
  * @returns A `(req: Request) => Promise<Response>` handler for Deno.serve
+ * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
  */
 export function createSupabaseGetEntity(
   collection: string,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
   documentSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
   requiredRole: UserRole,
-  ownership?: EntityOwnershipConfig
+  ownership?: EntityOwnershipConfig,
+  entity?: Entity
 ) {
+  const descriptor = writeDescriptorOf(collection, entity);
   const requestSchema = v.object({
     id: v.pipe(v.string(), v.minLength(1)),
   });
@@ -63,11 +68,6 @@ export function createSupabaseGetEntity(
         throw new DoNotDevError('Entity not found', 'not-found');
       }
 
-      // CRUD rule 4 (core/schemas crud/read): hidden statuses never reach non-admins
-      if (!isReadableBy(row, userRole)) {
-        throw new DoNotDevError('Entity not found', 'not-found');
-      }
-
       // Normalize DB row to entity field names before filtering.
       const entityFieldNames = getEntityFieldNames(documentSchema);
       const entityMapper =
@@ -78,6 +78,10 @@ export function createSupabaseGetEntity(
         string,
         unknown
       >;
+
+      // The read rule (core/schemas crud/read): owners read theirs; below admin, no hidden
+      // status and every read condition holding now (not-found otherwise)
+      assertCanRead(descriptor, { role: userRole, uid: callerUid(ctx), row: normalized, at: new Date() });
 
       const visibilityOptions =
         ownership && uid

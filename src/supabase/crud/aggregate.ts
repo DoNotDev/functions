@@ -11,9 +11,11 @@
 
 import * as v from 'valibot';
 
-import type { UserRole } from '@donotdev/core/server';
-import { defaultFieldMapper } from '@donotdev/supabase/server';
+import { readFilterOf } from '@donotdev/core/server';
+import type { Entity, UserRole } from '@donotdev/core/server';
+import { applyWhereClause, defaultFieldMapper } from '@donotdev/supabase/server';
 
+import { callerUid, writeDescriptorOf } from '../../shared/crud/access.js';
 import { DoNotDevError } from '../../shared/utils.js';
 import { createSupabaseHandler } from '../baseFunction.js';
 import type { Filterable } from './entityStore.js';
@@ -30,36 +32,6 @@ export type AggregateEntityRequest = {
   };
   groupBy?: string[];
 };
-
-function applyOperator<Q extends Filterable>(
-  query: Q,
-  column: string,
-  operator: string,
-  value: unknown
-): Q {
-  switch (operator) {
-    case '==':
-      return query.eq(column, value);
-    case '!=':
-      return query.neq(column, value);
-    case '>':
-      return query.gt(column, value);
-    case '>=':
-      return query.gte(column, value);
-    case '<':
-      return query.lt(column, value);
-    case '<=':
-      return query.lte(column, value);
-    case 'in':
-      return query.in(column, Array.isArray(value) ? value : [value]);
-    case 'not-in':
-      return query.not(column, 'in', Array.isArray(value) ? value : [value]);
-    case 'array-contains':
-      return query.contains(column, [value]);
-    default:
-      return query.eq(column, value);
-  }
-}
 
 /**
  * Aggregate one column over rows. `count` counts rows; the numeric operations
@@ -96,14 +68,18 @@ function reduceRows(
  * @param collection - The Supabase table name
  * @param documentSchema - The Valibot schema for document validation
  * @param requiredRole - Minimum role required for this operation
+ * @param entity - Entity whose read rule (hidden statuses, `access.readWhen`) filters the rows; else the one registered for the collection (none: throws at creation)
  * @returns A `(req: Request) => Promise<Response>` handler for Deno.serve
+ * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
  */
 export function createSupabaseAggregateEntities(
   collection: string,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
   documentSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
-  requiredRole: UserRole
+  requiredRole: UserRole,
+  entity?: Entity
 ) {
+  const descriptor = writeDescriptorOf(collection, entity);
   const requestSchema = v.object({
     where: v.optional(v.array(v.tuple([v.string(), v.unknown(), v.unknown()]))),
     aggregate: v.object({
@@ -118,7 +94,7 @@ export function createSupabaseAggregateEntities(
     requestSchema,
     async (data: AggregateEntityRequest, ctx) => {
       const { where = [], aggregate, groupBy } = data;
-      const { supabaseAdmin } = ctx;
+      const { supabaseAdmin, userRole } = ctx;
 
       const aggregateColumn = mapper.toBackendField(aggregate.field);
       const groupColumns = (groupBy ?? []).map((f) => mapper.toBackendField(f));
@@ -142,8 +118,12 @@ export function createSupabaseAggregateEntities(
             .select(selectColumns, { count: 'exact', head: true })
         : supabaseAdmin.from(collection).select(selectColumns);
 
+      // The read rule (core/schemas crud/read): below admin, the rows a list would return
+      for (const clause of readFilterOf(descriptor, { role: userRole, uid: callerUid(ctx) }, new Date())) {
+        query = applyWhereClause(query, mapper.toBackendField(clause.field), clause.operator, clause.value);
+      }
       for (const [field, operator, value] of where) {
-        query = applyOperator(
+        query = applyWhereClause(
           query,
           mapper.toBackendField(field),
           operator,

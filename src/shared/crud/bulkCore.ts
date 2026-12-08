@@ -33,14 +33,17 @@ import {
   prepareUpdate,
   statusCan,
   updateCheck,
+  writeAccessRefusal,
 } from '@donotdev/core/server';
 import type {
   BulkRequest,
   BulkResponse,
   EntityAccessConfig,
+  EntityDescriptor,
   UserRole,
 } from '@donotdev/core/server';
 
+import { callerUid } from './access.js';
 import { writtenOf } from './written.js';
 
 // =============================================================================
@@ -111,7 +114,8 @@ export interface ExecuteBulkParams<TRow = unknown> {
   updateSchema: BulkRowSchema;
   /**
    * Reads the stored rows of the updated ids (application field names, keyed by id).
-   * Called once, before validation, when the bulk carries updates: the stored row
+   * Called once, before validation, when the bulk carries updates (with the deleted ids too
+   * when `descriptor` is given and the caller is below admin): the stored row
    * gives each patch its status and a published draft its whole record
    * (`prepareUpdate`, as on the client). An updated id missing
    * from the result is rejected (`not-found`). Required as soon as the bulk carries
@@ -125,6 +129,16 @@ export interface ExecuteBulkParams<TRow = unknown> {
   ) => Promise<ReadonlyMap<string, Record<string, unknown>>>;
   /** Per-bucket required roles. Missing entries are treated as "no bucket allowed". */
   access: EntityAccessConfig;
+  /**
+   * `writeDescriptorOf(collection, entity)`: when given, every row runs the shared write check
+   * (`writeAccessRefusal`, core/schemas crud/access): inserts as creates, updates as updates
+   * against their stored row, deletes as deletes (stored row read with `readStored` below
+   * admin; without `readStored` such a delete is rejected, `internal`). The bulk is atomic,
+   * so the first refused row rejects the whole request (`permission-denied`, nothing
+   * written). Omitted: only the per-bucket role check runs (the server aids that check
+   * rows themselves).
+   */
+  descriptor?: EntityDescriptor;
   /** Authenticated caller id (for metadata + audit). */
   uid: string;
   /** Caller's role (for per-bucket ACL). */
@@ -215,7 +229,11 @@ const EMPTY_BULK_RESPONSE: BulkResponse = Object.freeze({
  *    without it → `internal`; an updated id with no stored row → `not-found`).
  *    The first failure throws `validation-failed` (wire: `invalid-argument`)
  *    naming `inserts[i]` / `updates[i]`. Unknown fields are logged, not written.
- *    What is stored is the rules' `written`, never the raw row.
+ *    What is stored is the rules' `written`, never the raw row. With `descriptor`, each
+ *    row first passes the shared write check (insert as create, update as update with its
+ *    stored row, delete as delete with its stored row below admin): the first refused row
+ *    throws `permission-denied` for the whole request (the bulk is atomic: its response
+ *    carries ids only, no per-row failures).
  * 6. Id minting — if `mintInsertId` is supplied, every insert gets a fresh
  *    id stamped onto its {@link PreparedInsert}. Otherwise a client-supplied
  *    `id` is kept (on the row and as `PreparedInsert.id`; the create schema
@@ -301,6 +319,7 @@ export async function executeBulk<TRow = unknown>(
     draftCreateSchema,
     updateSchema,
     access,
+    descriptor,
     uid,
     userRole,
     transact,
@@ -410,9 +429,30 @@ export async function executeBulk<TRow = unknown>(
     draft: draftCreateSchema ?? createSchema,
     update: updateSchema,
   };
+  // Write check (core/schemas crud/access) per row. The bulk is atomic: one refused row
+  // rejects the whole request, naming its bucket index.
+  const writer = { role: userRole, uid: callerUid({ uid, userRole }) };
+  const assertRowWrite = (
+    locator: string,
+    check: Omit<Parameters<typeof writeAccessRefusal>[1], 'role' | 'uid'>
+  ): void => {
+    if (!descriptor) return;
+    const refusal = writeAccessRefusal(descriptor, { ...writer, ...check });
+    if (!refusal) return;
+    throw new DoNotDevError(`${locator}: ${refusal.message}`, 'permission-denied', {
+      details: {
+        collection: descriptor.collection,
+        op: check.op,
+        reason: refusal.reason,
+        ...(refusal.field !== undefined && { field: refusal.field }),
+        ...(refusal.rule !== undefined && { rule: refusal.rule }),
+      },
+    });
+  };
   const insertRows: { row: Record<string, unknown>; id: string | null }[] = [];
   for (let i = 0; i < inserts.length; i++) {
     const rowObj = inserts[i]! as unknown as Record<string, unknown>;
+    assertRowWrite(`inserts[${i}]`, { op: 'create', values: rowObj });
     if (!draftCreateSchema && statusCan(createStatus(rowObj), 'saveIncomplete')) noDraftSchema(`inserts[${i}]`);
     const row = writtenOf(prepareCreate(schemas, rowObj), collection, `inserts[${i}]`);
     // A client id is a pre-minted id other rows reference: the rules never write
@@ -426,9 +466,18 @@ export async function executeBulk<TRow = unknown>(
       'internal'
     );
   }
+  // Below admin the stored row of a deleted id decides the owner check (read with the updates').
+  const deleteReads = descriptor && deletes.length > 0 && !hasRoleAccess(userRole, 'admin');
+  if (deleteReads && !readStored) {
+    throw new DoNotDevError(
+      `Bulk delete requested on ${collection} but no readStored is configured: the stored row decides the owner check`,
+      'internal'
+    );
+  }
+  const readIds = [...updates.map((u) => u.id), ...(deleteReads ? deletes : [])];
   const stored =
-    updates.length > 0 && readStored
-      ? await readStored(updates.map((u) => u.id))
+    readIds.length > 0 && readStored
+      ? await readStored(readIds)
       : new Map<string, Record<string, unknown>>();
   const updatePatches: Record<string, unknown>[] = [];
   for (let i = 0; i < updates.length; i++) {
@@ -441,6 +490,11 @@ export async function executeBulk<TRow = unknown>(
         'not-found'
       );
     }
+    assertRowWrite(locator, {
+      op: 'update',
+      values: patch as Record<string, unknown>,
+      stored: storedRow,
+    });
     if (!draftCreateSchema && updateCheck(patch as Record<string, unknown>, storedRow).schemaKey === 'draft') {
       noDraftSchema(locator);
     }
@@ -451,6 +505,19 @@ export async function executeBulk<TRow = unknown>(
         locator
       )
     );
+  }
+
+  for (let i = 0; i < deletes.length; i++) {
+    const id = deletes[i]!;
+    const locator = `deletes[${i}]`;
+    const storedRow = deleteReads ? stored.get(id) : undefined;
+    if (deleteReads && !storedRow) {
+      throw new DoNotDevError(
+        `Document not found on ${locator}: ${collection}/${id}`,
+        'not-found'
+      );
+    }
+    assertRowWrite(locator, { op: 'delete', stored: storedRow });
   }
 
   // 6. Id minting (if provided). Minting at this layer means `transact`

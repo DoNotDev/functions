@@ -85,7 +85,7 @@ vi.mock('@donotdev/firebase/server', () => ({
 }));
 
 // Import AFTER mocks are in place.
-import { BulkCollisionError, createSchemas } from '@donotdev/core/server';
+import { BulkCollisionError, createSchemas, defineEntity } from '@donotdev/core/server';
 
 import { bulkEntityLogicFactory } from '../bulk';
 
@@ -111,11 +111,22 @@ const access = {
 
 const ctx = {
   uid: 'tester-uid',
-  userRole: 'user' as const,
+  userRole: 'admin' as const,
   request: {} as any,
 };
 
 const COLLECTION = 'cars';
+
+/** Entity of the tests' collection: the write check resolves its rules (these tests are not about ownership). */
+const bulkEntity = defineEntity({
+  name: 'BulkCar',
+  collection: 'bulk_cars',
+  access: { create: 'user', read: 'user', update: 'user', delete: 'user' },
+  ownership: { ownerFields: ['createdById'] },
+  fields: {
+    name: { name: 'name', label: 'Name', type: 'text', visibility: 'user' },
+  },
+});
 
 function resetState() {
   txCalls.length = 0;
@@ -144,7 +155,8 @@ describe('bulkEntityLogicFactory', () => {
       createSchema,
       createSchema,
       updateSchema,
-      access
+      access,
+      bulkEntity
     );
 
     const result = await logic(
@@ -194,7 +206,8 @@ describe('bulkEntityLogicFactory', () => {
       createSchema,
       createSchema,
       updateSchema,
-      access
+      access,
+      bulkEntity
     );
 
     const result = await logic({}, ctx);
@@ -214,7 +227,8 @@ describe('bulkEntityLogicFactory', () => {
       createSchema,
       createSchema,
       updateSchema,
-      access
+      access,
+      bulkEntity
     );
 
     const first = await logic({}, ctx);
@@ -230,7 +244,8 @@ describe('bulkEntityLogicFactory', () => {
       createSchema,
       createSchema,
       updateSchema,
-      access
+      access,
+      bulkEntity
     );
 
     await expect(
@@ -254,7 +269,8 @@ describe('bulkEntityLogicFactory', () => {
       createSchema,
       createSchema,
       updateSchema,
-      access
+      access,
+      bulkEntity
     );
 
     await expect(
@@ -282,7 +298,8 @@ describe('bulkEntityLogicFactory', () => {
       createSchema,
       createSchema,
       updateSchema,
-      strictAccess
+      strictAccess,
+      bulkEntity
     );
 
     await expect(
@@ -291,7 +308,7 @@ describe('bulkEntityLogicFactory', () => {
           inserts: [{ name: 'OK' }],
           deletes: ['d1'],
         },
-        ctx // userRole: 'user' — cannot delete.
+        { ...ctx, userRole: 'user' as const } // cannot delete.
       )
     ).rejects.toThrow(/Access denied for bulk delete/);
 
@@ -310,7 +327,8 @@ describe('bulkEntityLogicFactory', () => {
       createSchema,
       createSchema,
       updateSchema,
-      strictAccess
+      strictAccess,
+      bulkEntity
     );
 
     const result = await logic({ inserts: [{ name: 'Alpha' }] }, ctx);
@@ -326,7 +344,8 @@ describe('bulkEntityLogicFactory', () => {
       createSchema,
       createSchema,
       updateSchema,
-      access
+      access,
+      bulkEntity
     );
 
     simulateRollback = new Error('Firestore transaction aborted');
@@ -348,7 +367,7 @@ describe('bulkEntityLogicFactory', () => {
 describe('bulkEntityLogicFactory — status rule on the stored row', () => {
   const schemas = createSchemas(contactEntity);
   const logic = () =>
-    bulkEntityLogicFactory(COLLECTION, schemas.create as never, schemas.draft as never, schemas.update as never, access);
+    bulkEntityLogicFactory(COLLECTION, schemas.create as never, schemas.draft as never, schemas.update as never, access, bulkEntity);
 
   beforeEach(() => {
     resetState();

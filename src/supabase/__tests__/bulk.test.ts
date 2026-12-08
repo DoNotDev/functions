@@ -41,6 +41,8 @@ vi.mock('@donotdev/supabase/server', () => ({
 }));
 
 // Import after mocks so the bulk module picks them up.
+import { defineEntity } from '@donotdev/core/server';
+
 import { createSupabaseBulkEntity } from '../crud/bulk.js';
 
 // ---------------------------------------------------------------------------
@@ -52,6 +54,17 @@ const CreateSchema = v.object({
 });
 const UpdateSchema = v.object({
   name: v.optional(v.string()),
+});
+
+/** Entity of the tests' collection: the write check resolves its rules (callers are admins: these tests are not about ownership). */
+const eventEntity = defineEntity({
+  name: 'Event',
+  collection: 'events',
+  access: { create: 'user', read: 'user', update: 'user', delete: 'user' },
+  ownership: { ownerFields: ['createdById'] },
+  fields: {
+    name: { name: 'name', label: 'Name', type: 'text', visibility: 'user' },
+  },
 });
 
 const access = {
@@ -90,7 +103,8 @@ function setup(opts?: {
     CreateSchema,
     CreateSchema,
     UpdateSchema,
-    access
+    access,
+    eventEntity
   ) as unknown as (data: any, ctx: any) => Promise<any>;
 
   return {
@@ -99,7 +113,7 @@ function setup(opts?: {
     inSpy,
     ctx: {
       uid: 'user-1',
-      userRole: 'user' as const,
+      userRole: 'admin' as const,
       supabaseAdmin,
     },
   };
@@ -241,7 +255,8 @@ describe('createSupabaseBulkEntity', () => {
       CreateSchema,
       CreateSchema,
       UpdateSchema,
-      { ...access, delete: 'admin' }
+      { ...access, delete: 'admin' },
+      eventEntity
     ) as unknown as (data: any, ctx: any) => Promise<any>;
 
     await expect(
@@ -346,7 +361,7 @@ describe('createSupabaseBulkEntity', () => {
       rpcResult: { insertedIds: ['line-1'], updatedIds: [], deletedIds: [] },
     });
     const IdLess = v.object({ name: v.pipe(v.string(), v.minLength(1)) });
-    const inner = createSupabaseBulkEntity('events', IdLess, IdLess, UpdateSchema, access) as unknown as (data: any, c: any) => Promise<any>;
+    const inner = createSupabaseBulkEntity('events', IdLess, IdLess, UpdateSchema, access, eventEntity) as unknown as (data: any, c: any) => Promise<any>;
     await inner({ inserts: [{ id: 'line-1', name: 'A' }] }, ctx);
     expect(handler).toBeDefined();
     const args = rpcSpy.mock.calls[0]![1] as { p_inserts: Record<string, unknown>[] };

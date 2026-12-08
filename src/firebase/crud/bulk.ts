@@ -25,6 +25,7 @@ import { BulkRequestSchema } from '@donotdev/core/server';
 import type {
   BulkRequest,
   BulkResponse,
+  Entity,
   UserRole,
 } from '@donotdev/core/server';
 import { getFirebaseAdminFirestore } from '@donotdev/firebase/server';
@@ -36,6 +37,7 @@ import {
   transformFirestoreData,
   updateMetadata,
 } from '../../shared/index.js';
+import { writeDescriptorOf } from '../../shared/crud/access.js';
 import { createBaseFunction } from '../baseFunction.js';
 import { CRUD_CONFIG } from '../config/constants.js';
 
@@ -70,6 +72,14 @@ interface BulkAccess {
  * Firestore-specific code lives inside the `transact` closure which issues
  * `tx.set / tx.update / tx.delete` on pre-minted `doc()` references.
  *
+ * Write check (`assertCanWrite` rules, core/schemas crud/access; the admin SDK bypasses the
+ * database rules, so this is the only enforcement): every row is checked (insert as create,
+ * update as update against its stored row, delete as delete against its stored row below
+ * admin). The bulk is atomic and its response carries ids only, so the first refused row
+ * rejects the whole request, nothing written: `permission-denied`,
+ * `details { collection, op, reason, field?, rule? }`, message prefixed by the row
+ * (`inserts[i]`, `updates[i]`, `deletes[i]`).
+ *
  * @internal
  *
  * @example
@@ -91,8 +101,10 @@ export function bulkEntityLogicFactory(
   draftCreateSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
   updateSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
-  access: BulkAccess
+  access: BulkAccess,
+  entity?: Entity
 ) {
+  const descriptor = writeDescriptorOf(collection, entity);
   return async function bulkEntityLogic(
     data: BulkEntityRequest,
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: request data is validated by the bulk schema before use; the callable payload type is erased here
@@ -121,6 +133,7 @@ export function bulkEntityLogicFactory(
       draftCreateSchema,
       updateSchema,
       access,
+      descriptor,
       uid,
       userRole,
       // Mint ids via Firestore's `doc()` — gives us stable ids across retry
@@ -207,7 +220,9 @@ export function bulkEntityLogicFactory(
  * @param createSchema - Valibot schema to validate each insert payload.
  * @param updateSchema - Valibot schema to validate each update patch.
  * @param access - Required roles split per op kind.
+ * @param entity - Entity whose access and editable rules are checked; else the one registered for the collection (none: throws at creation)
  * @returns Firebase callable function returning a `BulkResponse`.
+ * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
  *
  * @throws {BulkCollisionError} When the same id appears in `updates`+`deletes`
  *   or `inserts`+`updates`. No writes are attempted.
@@ -252,7 +267,8 @@ export const bulkEntity = (
   draftCreateSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
   updateSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
-  access: BulkAccess
+  access: BulkAccess,
+  entity?: Entity
 ): CallableFunction<BulkEntityRequest, Promise<BulkResponse>> => {
   // The weakest role across the three ops is the function-level gate — a
   // caller who can insert but not delete should still reach the handler so we
@@ -268,7 +284,8 @@ export const bulkEntity = (
       createSchema,
       draftCreateSchema,
       updateSchema,
-      access
+      access,
+      entity
     ),
     requiredRole
   );

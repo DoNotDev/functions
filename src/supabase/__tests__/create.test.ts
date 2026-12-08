@@ -53,7 +53,7 @@ const handler = createSupabaseCreateEntity(
   'user'
 ) as unknown as (data: unknown, ctx: unknown) => Promise<unknown>;
 const run = (payload: Record<string, unknown>) =>
-  handler({ payload }, { uid: 'u1', userRole: 'user', supabaseAdmin });
+  handler({ payload }, { uid: 'u1', userRole: 'admin', supabaseAdmin });
 const inserted = (): Record<string, unknown> =>
   insertSpy.mock.calls.at(-1)![0] as Record<string, unknown>;
 

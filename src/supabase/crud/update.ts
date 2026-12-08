@@ -12,10 +12,11 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import * as v from 'valibot';
 
-import { prepareUpdate, REMOVED_STATUS } from '@donotdev/core/server';
-import type { UserRole, UniqueKeyDefinition } from '@donotdev/core/server';
+import { assertCanWrite, prepareUpdate, REMOVED_STATUS } from '@donotdev/core/server';
+import type { Entity, UserRole, UniqueKeyDefinition } from '@donotdev/core/server';
 import { defaultFieldMapper } from '@donotdev/supabase/server';
 
+import { callerUid, writeDescriptorOf } from '../../shared/crud/access.js';
 import { updateMetadata } from '../../shared/metadata.js';
 import { writtenOf } from '../../shared/crud/written.js';
 import { DoNotDevError } from '../../shared/utils.js';
@@ -103,11 +104,19 @@ async function checkUniqueKeys(
  * stored row gives the patch its status and a published draft its whole record. The
  * rules' `written` (parsed sent keys) is stored, never the raw payload.
  *
+ * Write check (`assertCanWrite`, core/schemas crud/access; the service role bypasses the
+ * database rules, so this is the only enforcement): the caller's role reaches
+ * `access.update`; below admin the caller owns the stored row (`access.owners`); every sent
+ * field that changes follows its `editable` rule on update. Refused with
+ * `permission-denied`, `details { collection, op, reason, field?, rule? }`.
+ *
  * @param collection - The Supabase table name
  * @param documentSchema - The update schema (`createSchemas(entity).update`): validates what a non-draft update writes (the whole merged row when it enters a visible status)
  * @param draftDocumentSchema - The draft schema (`createSchemas(entity).draft`): validates the resulting row of a draft
  * @param requiredRole - Minimum role required for this operation
+ * @param entity - Entity whose access and editable rules are checked; else the one registered for the collection (none: throws at creation)
  * @returns A `(req: Request) => Promise<Response>` handler for Deno.serve
+ * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
  */
 export function createSupabaseUpdateEntity(
   collection: string,
@@ -115,8 +124,10 @@ export function createSupabaseUpdateEntity(
   documentSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
   draftDocumentSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
-  requiredRole: UserRole
+  requiredRole: UserRole,
+  entity?: Entity
 ) {
+  const descriptor = writeDescriptorOf(collection, entity);
   const requestSchema = v.object({
     id: v.pipe(v.string(), v.minLength(1)),
     payload: v.record(v.string(), v.unknown()),
@@ -128,7 +139,7 @@ export function createSupabaseUpdateEntity(
     requestSchema,
     async (data: UpdateEntityRequest, ctx) => {
       const { id, payload, idempotencyKey } = data;
-      const { uid, supabaseAdmin } = ctx;
+      const { uid, userRole, supabaseAdmin } = ctx;
 
       // Idempotency check if key provided
       if (idempotencyKey) {
@@ -162,6 +173,13 @@ export function createSupabaseUpdateEntity(
       };
       // CRUD update rules (core/schemas crud/update) on the stored row.
       const stored = mapper.fromBackendRow(existing) as Record<string, unknown>;
+      assertCanWrite(descriptor, {
+        op: 'update',
+        role: userRole,
+        uid: callerUid(ctx),
+        values: payload,
+        stored,
+      });
       const prepared = prepareUpdate(
         { draft: draftDocumentSchema, update: documentSchema },
         { id, patch: payload, stored }
