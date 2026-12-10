@@ -61,7 +61,7 @@ import { updateEntityLogicFactory } from '../update';
 import { uniqueCodeEntity } from '@dndev/test-entities';
 
 const schemas = createSchemas(uniqueCodeEntity);
-const context = { uid: 'u1', userRole: 'admin', request: {} } as never;
+const context = { uid: 'u1', userRole: 'admin', request: { rawRequest: { get: () => undefined } } } as never;
 const create = createEntityLogicFactory('unique_codes', schemas.create as never, schemas.draft as never);
 const update = updateEntityLogicFactory('unique_codes', schemas.update as never, schemas.draft as never);
 

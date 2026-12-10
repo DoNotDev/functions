@@ -11,7 +11,7 @@
  */
 
 import type { EntityHookError, ErrorCode } from '@donotdev/core/server';
-import { DoNotDevError } from '@donotdev/core/server';
+import { DoNotDevError, ERROR_CODE_HTTP_STATUS } from '@donotdev/core/server';
 
 // Re-export DoNotDevError so existing imports from this module continue to work
 export { DoNotDevError };
@@ -106,5 +106,51 @@ export function handleError(error: unknown): never {
     message,
     code,
     details ? { details } : undefined
+  );
+}
+
+/** The HTTP status of an error code. */
+export type HttpErrorStatus = (typeof ERROR_CODE_HTTP_STATUS)[ErrorCode];
+
+/** An HTTP error answer of a server function: its status and `{ error, code }` body. */
+export interface HttpError {
+  status: HttpErrorStatus;
+  body: { error: string; code: string };
+}
+
+/**
+ * The HTTP answer of an error code: the status of `code` (`ERROR_CODE_HTTP_STATUS`), the body
+ * `{ error, code }` where `code` is `reason` when given (a more precise code, e.g.
+ * `AI_ERROR.IN_PROGRESS` with `already-exists`). The message must be caller-safe.
+ *
+ * @param code - The error code
+ * @param error - Caller-safe message
+ * @param reason - A more precise code for the body
+ * @returns Status and body
+ *
+ * @version 0.1.0
+ * @since 0.5.0
+ */
+export function httpError(code: ErrorCode, error: string, reason?: string): HttpError {
+  return { status: ERROR_CODE_HTTP_STATUS[code], body: { error, code: reason ?? code } };
+}
+
+/**
+ * The HTTP answer of a `DoNotDevError`: {@link httpError} of its code, its `details.reason` (a
+ * string) as the body code when set. An `internal` / `unknown` error never shows its message.
+ *
+ * @param error - The error
+ * @returns Status and body
+ *
+ * @version 0.1.0
+ * @since 0.5.0
+ */
+export function httpErrorOf(error: DoNotDevError): HttpError {
+  const reason: unknown = error.details?.reason;
+  const hidden = error.code === 'internal' || error.code === 'unknown';
+  return httpError(
+    error.code,
+    hidden ? 'An unexpected error occurred' : error.message,
+    typeof reason === 'string' ? reason : undefined
   );
 }

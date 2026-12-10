@@ -68,7 +68,7 @@ import { updateEntityLogicFactory } from '../update';
 const schemas = createSchemas(contractNoteEntity);
 const COLLECTION = contractNoteEntity.collection;
 
-const ctxOf = (userRole: string, uid: string) => ({ uid, userRole, request: {} }) as never;
+const ctxOf = (userRole: string, uid: string) => ({ uid, userRole, request: { rawRequest: { get: () => undefined } } }) as never;
 const owner = ctxOf('user', 'owner-1');
 const stranger = ctxOf('user', 'other-1');
 const admin = ctxOf('admin', 'admin-1');

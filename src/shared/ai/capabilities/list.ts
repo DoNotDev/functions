@@ -1,0 +1,193 @@
+// packages/functions/src/shared/ai/capabilities/list.ts
+
+/**
+ * @fileoverview `ai/list`: what this caller may use now, decided on the server
+ * @description The browser never evaluates a `when`. The chatbot store calls `list` on open, after
+ * every call and on every user change, and renders what comes back: the conversation context
+ * (issued here: a requested context is resumed when it is the caller's and alive, a guest's is
+ * adopted by a signed-in caller, anything else gets a new one; « New » (`restart`) gets a new one
+ * the visitor acted in), the conversation a signed-in caller continues when the store holds no
+ * copy (`resume`: the requested context when they acted in it, else their latest one they acted
+ * in, else the one issued, with its last turns as sent), the capabilities the caller may
+ * use now (disabled by the editor or `when` false: absent), the first welcome variant whose `when`
+ * holds, whether typing is open (`typing` condition and the session cap), and
+ * the framework limits and the app's named formats the store checks for comfort (the server
+ * checks them on every call). Texts are rendered here, in the request
+ * language, through the text layers.
+ *
+ * @version 0.1.0
+ * @since 0.5.0
+ * @author AMBROISE PARK Consulting
+ */
+
+import * as v from 'valibot';
+
+import { AI_ERROR, AI_LIMITS, ERROR_CODES } from '@donotdev/core/server';
+import type {
+  CallerIdentity,
+  CapabilityCard,
+  ClientFill,
+  ListResult,
+} from '@donotdev/core/server';
+
+import { createFactResolver } from './caller.js';
+import type { FactResolver } from './caller.js';
+import type { AIRegistry, CapabilitySpec } from './define.js';
+import { localizeInputSchema, localizeOutputSchema } from './describe.js';
+import {
+  aiError,
+  AILanguageSchema,
+  allowedActions,
+  capabilityAllowed,
+  ContextIdSchema,
+  textsFor,
+} from './run.js';
+import type { AIResponse, RunDeps } from './run.js';
+import type { AIStores, BotSettings } from './stores.js';
+import type { Texts } from './translate.js';
+import { evaluateWhen, whenFacts } from './when.js';
+
+/**
+ * Body of `POST ai/list` (`ListRequest`): the context to resume, or null for a new one; whether
+ * the cards carry their output schemas (the capability screens ask, the chat does not); « New »
+ * (`restart`); the conversation to continue with its turns (`resume`, signed-in callers).
+ */
+export const ListRequestSchema = v.object({
+  contextId: v.nullable(ContextIdSchema),
+  language: AILanguageSchema,
+  outputSchemas: v.optional(v.boolean()),
+  restart: v.optional(v.boolean()),
+  resume: v.optional(v.boolean()),
+});
+
+/** What `list` (and `route`) need: the stores, the adapter's context, the framework texts, the clock. */
+export type ListDeps<P> = Pick<RunDeps<P>, 'stores' | 'platform' | 'frameworkTexts' | 'now'>;
+
+/**
+ * Whether typing is open for this caller in this context: the AI's `typing` condition holds
+ * (fail-closed; absent = open) and the context has routed fewer messages than `sessionCap`;
+ * closed by the cap, it says so (`limit`: the widget's typing limit notice).
+ *
+ * @param ai - The AI registry
+ * @param facts - The request's fact resolver
+ * @param stores - The AI stores (route count of the context)
+ * @param contextId - The conversation context
+ * @returns `typing`, and `limit` when the cap closed it
+ */
+export async function typingOf<P>(
+  ai: AIRegistry<P>,
+  facts: FactResolver,
+  stores: AIStores,
+  contextId: string
+): Promise<Pick<ListResult, 'typing' | 'limit'>> {
+  const { typing, sessionCap } = ai.definition;
+  if (typing && !evaluateWhen(typing, await facts.resolve(whenFacts(typing)))) return { typing: false };
+  if (sessionCap !== undefined && (await stores.turns.countRoutes(contextId)) >= sessionCap)
+    return { typing: false, limit: AI_ERROR.SESSION_CAP };
+  return { typing: true };
+}
+
+/**
+ * A capability as the store and the capability screens see it: title, description, the localized
+ * input schema and, when asked (the screens), the output schema of a server capability, hints,
+ * the fields the client fills itself (fact fills are the server's and never shown), browser
+ * flag and the optional text shown once it is done (`capability.<name>.done`).
+ *
+ * @param spec - The capability
+ * @param texts - The request's texts
+ * @param outputSchema - Whether the card carries the output schema (`ListRequest.outputSchemas`)
+ * @returns The card
+ */
+export function capabilityCard<P>(
+  spec: CapabilitySpec<P>,
+  texts: Texts,
+  outputSchema = false
+): CapabilityCard {
+  const fill: Record<string, ClientFill> = {};
+  for (const [field, how] of Object.entries(spec.fill))
+    if (typeof how === 'string') fill[field] = how;
+  const description = texts.find(`capability.${spec.name}.description`) ?? spec.description;
+  const doneText = texts.find(`capability.${spec.name}.done`);
+  return {
+    name: spec.name,
+    title: texts.t(`capability.${spec.name}.title`),
+    ...(description ? { description } : {}),
+    inputSchema: localizeInputSchema(spec, texts),
+    ...(outputSchema && !spec.browser ? { outputSchema: localizeOutputSchema(spec, texts) } : {}),
+    annotations: spec.annotations,
+    fill,
+    ...(spec.browser ? { browser: true as const } : {}),
+    ...(doneText ? { doneText } : {}),
+  };
+}
+
+/**
+ * Answers `POST ai/list` for a caller.
+ *
+ * @param ai - The AI registry
+ * @param body - The JSON body (a `ListRequest`, unchecked)
+ * @param identity - The caller
+ * @param deps - Stores, the adapter's context, framework texts, clock
+ * @returns 200 with the list (with the turns of the conversation to continue when `resume` is
+ *   asked by a signed-in caller), or 400 for a malformed body
+ */
+export async function listFor<P>(
+  ai: AIRegistry<P>,
+  body: unknown,
+  identity: CallerIdentity,
+  deps: ListDeps<P>
+): Promise<AIResponse<ListResult>> {
+  const parsed = v.safeParse(ListRequestSchema, body);
+  if (!parsed.success) return aiError(ERROR_CODES.INVALID_ARGUMENT, 'Malformed list request');
+  const { stores, platform } = deps;
+  const { restart, resume } = parsed.output;
+  let contextId = await stores.contexts.open(identity, restart ? null : parsed.output.contextId);
+  const now = deps.now ?? (() => new Date());
+  if (restart) await stores.contexts.act(contextId, now().toISOString());
+  // a guest's conversation is the browser's copy: never read back
+  const sub = resume ? identity.sub : null;
+  if (sub !== null) contextId = await stores.contexts.continued(sub, contextId);
+  const settings = await stores.settings.published(ai.definition.bot);
+  const texts = await textsFor(ai, parsed.output.language, settings, deps.frameworkTexts);
+  const facts = createFactResolver(ai, identity, platform);
+
+  const capabilities: CapabilityCard[] = [];
+  for (const cap of ai.capabilities)
+    if (await capabilityAllowed(cap, settings, facts))
+      capabilities.push(capabilityCard(cap.spec, texts, parsed.output.outputSchemas === true));
+
+  // defineAI guarantees the last variant has no when: some variant always holds
+  let welcome = ai.definition.welcome[ai.definition.welcome.length - 1]!;
+  for (const variant of ai.definition.welcome) {
+    const { when } = variant;
+    if (!when || evaluateWhen(when, await facts.resolve(whenFacts(when)))) {
+      welcome = variant;
+      break;
+    }
+  }
+
+  return {
+    status: 200,
+    body: {
+      contextId,
+      capabilities,
+      welcome: {
+        text: texts.t(welcome.text),
+        actions: await allowedActions(ai, welcome.actions ?? [], settings, facts, texts),
+      },
+      ...(await typingOf(ai, facts, stores, contextId)),
+      ...(sub !== null
+        ? { turns: await stores.turns.recent(contextId, AI_LIMITS.CONVERSATION_RESUME_MAX) }
+        : {}),
+      settings: {
+        invalidAnswerLimit: AI_LIMITS.INVALID_ANSWER_LIMIT,
+        textMax: AI_LIMITS.TEXT_MAX,
+        historyItemsMax: AI_LIMITS.HISTORY_ITEMS_MAX,
+        historyTextMax: AI_LIMITS.HISTORY_TEXT_MAX,
+        formats: Object.fromEntries(
+          Object.entries(ai.definition.formats ?? {}).map(([name, { pattern }]) => [name, pattern])
+        ),
+      },
+    },
+  };
+}

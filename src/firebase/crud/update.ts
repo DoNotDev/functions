@@ -16,7 +16,7 @@ import type {
 } from 'firebase-functions/v2/https';
 import * as v from 'valibot';
 
-import { assertCanWrite, prepareUpdate, REMOVED_STATUS } from '@donotdev/core/server';
+import { assertCanWrite, IDEMPOTENCY_KEY_HEADER, prepareUpdate, REMOVED_STATUS } from '@donotdev/core/server';
 import type { Entity, UserRole, UniqueKeyDefinition } from '@donotdev/core/server';
 import { getFirebaseAdminFirestore } from '@donotdev/firebase/server';
 
@@ -28,6 +28,11 @@ import { updateMetadata } from '../../shared/index.js';
 import { callerUid, writeDescriptorOf } from '../../shared/crud/access.js';
 import { writtenOf } from '../../shared/crud/written.js';
 import { DoNotDevError } from '../../shared/utils.js';
+import { firestoreIdempotencyKeys } from '../../shared/idempotency/firestore.js';
+import {
+  idempotent,
+  readIdempotencyKey,
+} from '../../shared/idempotency/index.js';
 import { createBaseFunction } from '../baseFunction.js';
 import { CRUD_CONFIG } from '../config/constants.js';
 
@@ -178,146 +183,91 @@ export function updateEntityLogicFactory(
       request: CallableRequest<UpdateEntityRequest>;
     }
   ) {
-    const { id, payload, idempotencyKey } = data;
+    const { id, payload } = data;
     const { uid, userRole } = context;
 
-    // W17: Validate idempotency key length and content.
-    if (idempotencyKey !== undefined) {
-      if (
-        typeof idempotencyKey !== 'string' ||
-        idempotencyKey.length === 0 ||
-        idempotencyKey.length > 256
-      ) {
-        throw new DoNotDevError(
-          'idempotencyKey must be a non-empty string of at most 256 characters',
-          'invalid-argument'
-        );
-      }
-      if (!/^[\w\-.:@]+$/.test(idempotencyKey)) {
-        throw new DoNotDevError(
-          'idempotencyKey contains invalid characters',
-          'invalid-argument'
-        );
-      }
-    }
-
-    // C9: Atomic idempotency check — reserve key in a transaction to eliminate TOCTOU race.
-    if (idempotencyKey) {
+    // One update per key (header, else body `idempotencyKey`): a retry replays the result
+    const key = readIdempotencyKey(context.request.rawRequest.get(IDEMPOTENCY_KEY_HEADER), data);
+    const scope = { caller: uid, operation: `update_${collection}`, key, input: { id, payload } };
+    return idempotent(firestoreIdempotencyKeys(), scope, async () => {
+      // Get the document reference
       const db = getFirebaseAdminFirestore();
-      const idempotencyRef = db
-        .collection('idempotency')
-        .doc(`update_${idempotencyKey}`);
+      const docRef = db.collection(collection).doc(id);
 
-      let existingResult: unknown = undefined;
-      let alreadyProcessed = false;
-
-      await db.runTransaction(async (tx) => {
-        const idempotencyDoc = await tx.get(idempotencyRef);
-        if (idempotencyDoc.exists) {
-          existingResult = idempotencyDoc.data()?.result;
-          alreadyProcessed = true;
-          return;
-        }
-        tx.set(idempotencyRef, {
-          processing: true,
-          reservedAt: new Date().toISOString(),
-        });
-      });
-
-      if (alreadyProcessed) {
-        return existingResult;
+      // Check if the document exists
+      const doc = await docRef.get();
+      const storedData = doc.data();
+      if (!doc.exists || storedData === undefined) {
+        throw new DoNotDevError('Entity not found', 'not-found');
       }
-    }
 
-    // Get the document reference
-    const db = getFirebaseAdminFirestore();
-    const docRef = db.collection(collection).doc(id);
+      // Get the current data and merge with the update payload.
+      // Note: simple spread merge — concurrent partial updates use last-write-wins, no conflict detection.
+      const currentData = transformFirestoreData(storedData);
+      const mergedData = { ...currentData, ...payload };
 
-    // Check if the document exists
-    const doc = await docRef.get();
-    const storedData = doc.data();
-    if (!doc.exists || storedData === undefined) {
-      throw new DoNotDevError('Entity not found', 'not-found');
-    }
-
-    // Get the current data and merge with the update payload.
-    // Note: simple spread merge — concurrent partial updates use last-write-wins, no conflict detection.
-    const currentData = transformFirestoreData(storedData);
-    const mergedData = { ...currentData, ...payload };
-
-    assertCanWrite(descriptor, {
-      op: 'update',
-      role: userRole,
-      uid: callerUid(context),
-      values: payload,
-      stored: currentData,
-    });
-
-    // CRUD update rules (core/schemas crud/update) on the stored row, as on the client.
-    const prepared = prepareUpdate(
-      { draft: draftDocumentSchema, update: documentSchema },
-      { id, patch: payload, stored: currentData }
-    );
-    const isDraft = prepared.schemaKey === 'draft';
-
-    // Check unique keys if schema has metadata with uniqueKeys
-    // Only checks fields that are being updated
-    const schemaWithMeta = documentSchema as {
-      metadata?: { uniqueKeys?: UniqueKeyDefinition[] };
-    };
-    const uniqueKeys = schemaWithMeta.metadata?.uniqueKeys;
-
-    if (uniqueKeys && uniqueKeys.length > 0) {
-      await checkUniqueKeysForUpdate(
-        collection,
-        id,
-        mergedData,
-        payload,
-        uniqueKeys,
-        isDraft
-      );
-    }
-
-    // The rules' `written` (parsed sent keys), never the raw payload.
-    const written = writtenOf(prepared, collection, 'update');
-
-    // Normalize unique key fields to lowercase for case-insensitive storage
-    const normalizedPayload =
-      uniqueKeys && uniqueKeys.length > 0
-        ? normalizePayloadForUniqueKeys(written, uniqueKeys)
-        : written;
-
-    // Prepare the update data for Firestore and add metadata
-    const updateData = {
-      ...prepareForFirestore(normalizedPayload),
-      ...updateMetadata(uid),
-    };
-
-    // Update the document
-    await docRef.update(updateData);
-
-    // Retrieve the updated document
-    const updatedDoc = await docRef.get();
-
-    // Transform the document data back to the application format
-    const result = transformFirestoreData({
-      id: updatedDoc.id,
-      ...updatedDoc.data(),
-    });
-
-    // Store result for idempotency if key provided
-    if (idempotencyKey) {
-      const idempotencyRef = db
-        .collection('idempotency')
-        .doc(`update_${idempotencyKey}`);
-      await idempotencyRef.set({
-        result,
-        processedAt: new Date().toISOString(),
-        processedBy: uid,
+      assertCanWrite(descriptor, {
+        op: 'update',
+        role: userRole,
+        uid: callerUid(context),
+        values: payload,
+        stored: currentData,
       });
-    }
 
-    return result;
+      // CRUD update rules (core/schemas crud/update) on the stored row, as on the client.
+      const prepared = prepareUpdate(
+        { draft: draftDocumentSchema, update: documentSchema },
+        { id, patch: payload, stored: currentData }
+      );
+      const isDraft = prepared.schemaKey === 'draft';
+
+      // Check unique keys if schema has metadata with uniqueKeys
+      // Only checks fields that are being updated
+      const schemaWithMeta = documentSchema as {
+        metadata?: { uniqueKeys?: UniqueKeyDefinition[] };
+      };
+      const uniqueKeys = schemaWithMeta.metadata?.uniqueKeys;
+
+      if (uniqueKeys && uniqueKeys.length > 0) {
+        await checkUniqueKeysForUpdate(
+          collection,
+          id,
+          mergedData,
+          payload,
+          uniqueKeys,
+          isDraft
+        );
+      }
+
+      // The rules' `written` (parsed sent keys), never the raw payload.
+      const written = writtenOf(prepared, collection, 'update');
+
+      // Normalize unique key fields to lowercase for case-insensitive storage
+      const normalizedPayload =
+        uniqueKeys && uniqueKeys.length > 0
+          ? normalizePayloadForUniqueKeys(written, uniqueKeys)
+          : written;
+
+      // Prepare the update data for Firestore and add metadata
+      const updateData = {
+        ...prepareForFirestore(normalizedPayload),
+        ...updateMetadata(uid),
+      };
+
+      // Update the document
+      await docRef.update(updateData);
+
+      // Retrieve the updated document
+      const updatedDoc = await docRef.get();
+
+      // Transform the document data back to the application format
+      const result = transformFirestoreData({
+        id: updatedDoc.id,
+        ...updatedDoc.data(),
+      });
+
+      return result;
+    });
   };
 }
 

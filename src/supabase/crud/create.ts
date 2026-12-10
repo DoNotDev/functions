@@ -15,6 +15,7 @@ import * as v from 'valibot';
 import {
   assertCanWrite,
   filterVisibleFields,
+  IDEMPOTENCY_KEY_HEADER,
   prepareCreate,
   REMOVED_STATUS,
 } from '@donotdev/core/server';
@@ -25,8 +26,12 @@ import { callerUid, writeDescriptorOf } from '../../shared/crud/access.js';
 import { createMetadata } from '../../shared/metadata.js';
 import { writtenOf } from '../../shared/crud/written.js';
 import { DoNotDevError } from '../../shared/utils.js';
+import {
+  idempotent,
+  readIdempotencyKey,
+} from '../../shared/idempotency/index.js';
+import { postgresIdempotencyKeys } from '../../shared/idempotency/postgres.js';
 import { createSupabaseHandler } from '../baseFunction.js';
-import { checkIdempotency, storeIdempotency } from '../utils/idempotency.js';
 
 const mapper = defaultFieldMapper;
 
@@ -167,7 +172,7 @@ export function createSupabaseCreateEntity(
     `create_${collection}`,
     requestSchema,
     async (data: CreateEntityRequest, ctx) => {
-      const { payload, idempotencyKey } = data;
+      const { payload } = data;
       const { uid, userRole, supabaseAdmin } = ctx;
 
       assertCanWrite(descriptor, {
@@ -177,95 +182,77 @@ export function createSupabaseCreateEntity(
         values: payload,
       });
 
-      // Idempotency check if key provided
-      if (idempotencyKey) {
-        const cachedResult = await checkIdempotency<unknown>(
-          supabaseAdmin,
-          idempotencyKey,
-          'create'
-        );
-        if (cachedResult) {
-          return cachedResult;
+      // One create per key (header, else body `idempotencyKey`): a retry replays the result
+      const key = readIdempotencyKey(ctx.headers.get(IDEMPOTENCY_KEY_HEADER), data);
+      const scope = { caller: uid, operation: `create_${collection}`, key, input: payload };
+      return idempotent(postgresIdempotencyKeys(supabaseAdmin), scope, async () => {
+        // CRUD create rules (core/schemas crud/create), as on the client.
+        const schemas = { create: createDocumentSchema, draft: draftDocumentSchema };
+        const isDraft = prepareCreate(schemas, payload).schemaKey === 'draft';
+
+        // Check unique keys if schema has metadata with uniqueKeys
+        const schemaWithMeta = createDocumentSchema as {
+          metadata?: { uniqueKeys?: UniqueKeyDefinition[] };
+        };
+        const uniqueKeys = schemaWithMeta.metadata?.uniqueKeys;
+
+        if (uniqueKeys && uniqueKeys.length > 0) {
+          const checkResult = await checkUniqueKeys(
+            collection,
+            payload,
+            uniqueKeys,
+            isDraft,
+            supabaseAdmin
+          );
+
+          if (checkResult.found && checkResult.findOrCreate) {
+            // G67: Apply same visibility filtering as normal create path
+            return filterVisibleFields(
+              checkResult.existingDoc,
+              createDocumentSchema,
+              userRole
+            );
+          }
         }
-      }
 
-      // CRUD create rules (core/schemas crud/create), as on the client.
-      const schemas = { create: createDocumentSchema, draft: draftDocumentSchema };
-      const isDraft = prepareCreate(schemas, payload).schemaKey === 'draft';
+        // Normalize unique key fields to lowercase for case-insensitive storage
+        const normalizedPayload =
+          uniqueKeys && uniqueKeys.length > 0
+            ? normalizePayloadForUniqueKeys(payload, uniqueKeys)
+            : payload;
 
-      // Check unique keys if schema has metadata with uniqueKeys
-      const schemaWithMeta = createDocumentSchema as {
-        metadata?: { uniqueKeys?: UniqueKeyDefinition[] };
-      };
-      const uniqueKeys = schemaWithMeta.metadata?.uniqueKeys;
+        // Insert the rules' `written` (resulting status included), never the raw payload.
+        const written = writtenOf(prepareCreate(schemas, normalizedPayload), collection, 'create');
 
-      if (uniqueKeys && uniqueKeys.length > 0) {
-        const checkResult = await checkUniqueKeys(
-          collection,
-          payload,
-          uniqueKeys,
-          isDraft,
-          supabaseAdmin
+        const metadata = createMetadata(uid);
+        const snakeMetadata = mapper.toBackendKeys(
+          metadata as Record<string, unknown>
         );
+        const snakePayload = mapper.toBackendKeys(written);
 
-        if (checkResult.found && checkResult.findOrCreate) {
-          // G67: Apply same visibility filtering as normal create path
-          return filterVisibleFields(
-            checkResult.existingDoc,
-            createDocumentSchema,
-            userRole
+        // Insert document (DB sets created_at/updated_at via triggers)
+        const { data: inserted, error } = await supabaseAdmin
+          .from(collection)
+          .insert({
+            ...snakePayload,
+            ...snakeMetadata,
+          })
+          .select()
+          .single();
+
+        if (error) {
+          throw new DoNotDevError(
+            `Failed to create entity: ${error.message}`,
+            'internal'
           );
         }
-      }
 
-      // Normalize unique key fields to lowercase for case-insensitive storage
-      const normalizedPayload =
-        uniqueKeys && uniqueKeys.length > 0
-          ? normalizePayloadForUniqueKeys(payload, uniqueKeys)
-          : payload;
+        const result = mapper.fromBackendRow(
+          inserted as Record<string, unknown>
+        ) as Record<string, unknown>;
 
-      // Insert the rules' `written` (resulting status included), never the raw payload.
-      const written = writtenOf(prepareCreate(schemas, normalizedPayload), collection, 'create');
-
-      const metadata = createMetadata(uid);
-      const snakeMetadata = mapper.toBackendKeys(
-        metadata as Record<string, unknown>
-      );
-      const snakePayload = mapper.toBackendKeys(written);
-
-      // Insert document (DB sets created_at/updated_at via triggers)
-      const { data: inserted, error } = await supabaseAdmin
-        .from(collection)
-        .insert({
-          ...snakePayload,
-          ...snakeMetadata,
-        })
-        .select()
-        .single();
-
-      if (error) {
-        throw new DoNotDevError(
-          `Failed to create entity: ${error.message}`,
-          'internal'
-        );
-      }
-
-      const result = mapper.fromBackendRow(
-        inserted as Record<string, unknown>
-      ) as Record<string, unknown>;
-
-      // Store result for idempotency if key provided
-      if (idempotencyKey) {
-        await storeIdempotency(
-          supabaseAdmin,
-          idempotencyKey,
-          'create',
-          result,
-          uid
-        );
-      }
-
-      return result;
+        return result;
+      });
     },
     requiredRole
   );

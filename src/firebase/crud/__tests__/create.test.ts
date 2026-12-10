@@ -32,7 +32,7 @@ import { contactEntity } from '@dndev/test-entities';
 const schemas = createSchemas(contactEntity);
 
 const logic = createEntityLogicFactory('contacts', schemas.create as never, schemas.draft as never);
-const context = { uid: 'u1', userRole: 'admin', request: {} } as never;
+const context = { uid: 'u1', userRole: 'admin', request: { rawRequest: { get: () => undefined } } } as never;
 const run = (payload: Record<string, unknown>) => logic({ payload }, context);
 
 describe('createEntity status rule and writes', () => {

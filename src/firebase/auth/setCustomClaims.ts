@@ -15,11 +15,14 @@ import type {
 } from 'firebase-functions/v2/https';
 import * as v from 'valibot';
 
-import {
-  getFirebaseAdminAuth,
-  getFirebaseAdminFirestore,
-} from '@donotdev/firebase/server';
+import { IDEMPOTENCY_KEY_HEADER } from '@donotdev/core/server';
+import { getFirebaseAdminAuth } from '@donotdev/firebase/server';
 
+import { firestoreIdempotencyKeys } from '../../shared/idempotency/firestore.js';
+import {
+  idempotent,
+  readIdempotencyKey,
+} from '../../shared/idempotency/index.js';
 import { createBaseFunction } from '../baseFunction.js';
 import { AUTH_CONFIG } from '../config/constants.js';
 
@@ -80,7 +83,7 @@ function createSetCustomClaimsLogic(allowedKeys: Set<string>) {
       request: CallableRequest<SetCustomClaimsRequest>;
     }
   ) {
-    const { customClaims, idempotencyKey } = data;
+    const { customClaims } = data;
 
     if (!customClaims || typeof customClaims !== 'object') {
       throw new Error('customClaims must be an object');
@@ -93,83 +96,36 @@ function createSetCustomClaimsLogic(allowedKeys: Set<string>) {
       throw new Error(`Claim keys not allowed: ${disallowedKeys.join(', ')}`);
     }
 
-    // W17: Validate idempotency key to prevent oversized or malformed inputs.
-    if (idempotencyKey !== undefined) {
-      if (
-        typeof idempotencyKey !== 'string' ||
-        idempotencyKey.length === 0 ||
-        idempotencyKey.length > 256
-      ) {
-        throw new Error(
-          'idempotencyKey must be a non-empty string of at most 256 characters'
-        );
-      }
-      if (!/^[\w\-.:@]+$/.test(idempotencyKey)) {
-        throw new Error(
-          'idempotencyKey contains invalid characters (allowed: alphanumeric, -, _, ., :, @)'
-        );
-      }
-    }
-
-    // C9: Atomic idempotency check — reserve key in a transaction to eliminate TOCTOU race.
-    if (idempotencyKey) {
-      const db = getFirebaseAdminFirestore();
-      const idempotencyRef = db
-        .collection('idempotency')
-        .doc(`claims_${idempotencyKey}`);
-
-      let existingResult: unknown = undefined;
-      let alreadyProcessed = false;
-
-      await db.runTransaction(async (tx) => {
-        const idempotencyDoc = await tx.get(idempotencyRef);
-        if (idempotencyDoc.exists) {
-          existingResult = idempotencyDoc.data()?.result;
-          alreadyProcessed = true;
-          return;
-        }
-        tx.set(idempotencyRef, {
-          processing: true,
-          reservedAt: new Date().toISOString(),
-        });
-      });
-
-      if (alreadyProcessed) {
-        return existingResult as {
-          success: boolean;
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: not yet narrowed (any-audit 2026-11-11 follow-up)
-          customClaims: Record<string, any>;
-        };
-      }
-    }
-
-    const user = await getFirebaseAdminAuth().getUser(context.uid);
-    const currentClaims = user.customClaims || {};
-
-    // Merge with existing claims
-    const updatedClaims = { ...currentClaims, ...customClaims };
-
-    await getFirebaseAdminAuth().setCustomUserClaims(
-      context.uid,
-      updatedClaims
+    // One claims change per key (header, else body `idempotencyKey`): a retry replays the result
+    const key = readIdempotencyKey(
+      context.request.rawRequest.get(IDEMPOTENCY_KEY_HEADER),
+      data
     );
+    return idempotent(
+      firestoreIdempotencyKeys(),
+      {
+        caller: context.uid,
+        operation: 'set_custom_claims',
+        key,
+        input: customClaims,
+      },
+      async () => {
+        const user = await getFirebaseAdminAuth().getUser(context.uid);
+        const currentClaims = user.customClaims || {};
 
-    const result = { success: true, customClaims: updatedClaims };
+        // Merge with existing claims
+        const updatedClaims = { ...currentClaims, ...customClaims };
 
-    // Store result for idempotency if key provided
-    if (idempotencyKey) {
-      const db = getFirebaseAdminFirestore();
-      const idempotencyRef = db
-        .collection('idempotency')
-        .doc(`claims_${idempotencyKey}`);
-      await idempotencyRef.set({
-        result,
-        processedAt: new Date().toISOString(),
-        processedBy: context.uid,
-      });
-    }
+        await getFirebaseAdminAuth().setCustomUserClaims(
+          context.uid,
+          updatedClaims
+        );
 
-    return result;
+        const result = { success: true, customClaims: updatedClaims };
+
+        return result;
+      }
+    );
   };
 }
 

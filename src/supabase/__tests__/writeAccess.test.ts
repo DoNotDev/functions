@@ -101,7 +101,7 @@ const supabaseAdmin = {
   },
 };
 
-const ctxOf = (userRole: string, uid: string) => ({ uid, userRole, supabaseAdmin });
+const ctxOf = (userRole: string, uid: string) => ({ uid, userRole, headers: new Headers(), supabaseAdmin });
 const owner = ctxOf('user', 'owner-1');
 const stranger = ctxOf('user', 'other-1');
 const admin = ctxOf('admin', 'admin-1');

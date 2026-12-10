@@ -24,10 +24,13 @@ import {
 } from '@donotdev/core/server';
 import type {
   RequestCaller,
+  RequestHeaderReader,
   UserRole,
   SecurityContext,
 } from '@donotdev/core/server';
 
+import { getDenoEnv } from '../shared/denoEnv.js';
+import { DoNotDevError, httpErrorOf } from '../shared/errorHandling.js';
 import { recordOperationMetrics } from './utils/monitoring.js';
 import {
   checkRateLimitWithPostgres,
@@ -65,6 +68,11 @@ export interface SupabaseHandlerContext {
    * guest. Created on call.
    */
   supabaseCaller: () => SupabaseClient;
+  /**
+   * The request's headers, read-only (e.g. `Idempotency-Key`, `Accept-Language`). Business logic
+   * reads what the body cannot carry; auth is already settled by the handler.
+   */
+  headers: RequestHeaderReader;
 }
 
 /**
@@ -141,38 +149,9 @@ export function createSupabaseHandler<TReq, TRes>(
   }
   return async (req: Request): Promise<Response> => {
     try {
-      // CORS preflight
-      // C3: CORS origin is configurable via ALLOWED_ORIGIN env var.
-      // Default '*' is acceptable for pure-token-auth edge functions where credentials
-      // (cookies) are never used. Consumers that need credentialed requests must set
-      // ALLOWED_ORIGIN to their specific frontend origin.
-      //
-      // Architecture decision — CORS wildcard (`*`) as framework default:
-      // This is an intentional development-convenience default, not a security oversight.
-      // Consumer apps override it by setting the ALLOWED_ORIGIN environment variable
-      // (e.g. ALLOWED_ORIGIN=https://myapp.example) in their Supabase Edge Function config.
-      // The framework documents this in the deployment guide.
-      const allowedOrigin = getEnv('ALLOWED_ORIGIN', '*');
-      // Local wrapper so all responses in this closure carry the correct origin
-      const respond = (data: unknown, status: number) =>
-        jsonResponse(data, status, allowedOrigin);
-
-      if (req.method === 'OPTIONS') {
-        return new Response(null, {
-          status: 204,
-          headers: {
-            'Access-Control-Allow-Origin': allowedOrigin,
-            'Access-Control-Allow-Methods': 'POST, OPTIONS',
-            'Access-Control-Allow-Headers':
-              'authorization, content-type, x-client-info, apikey',
-          },
-        });
-      }
-
-      // Method check
-      if (req.method !== 'POST') {
-        return respond({ error: 'Method not allowed' }, 405);
-      }
+      if (req.method === 'OPTIONS') return corsPreflight('POST, OPTIONS');
+      const respond = (data: unknown, status: number) => jsonResponse(data, status);
+      if (req.method !== 'POST') return respond({ error: 'Method not allowed' }, 405);
 
       // Extract the auth token. With guests allowed, a caller with no user session (no bearer,
       // or the project's anon / publishable key) is a guest; a user token is always verified.
@@ -186,19 +165,7 @@ export function createSupabaseHandler<TReq, TRes>(
         );
       }
 
-      // Create admin client
-      const supabaseUrl = getEnvOrThrow('SUPABASE_URL');
-      // Try new env var first, fall back to legacy name
-      const secretKey =
-        getEnv('SUPABASE_SECRET_KEY') || getEnv('SUPABASE_SERVICE_ROLE_KEY');
-      if (!secretKey) {
-        throw new Error(
-          'Missing environment variable: SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY'
-        );
-      }
-      const supabaseAdmin = createClient(supabaseUrl, secretKey, {
-        auth: { autoRefreshToken: false, persistSession: false },
-      });
+      const supabaseAdmin = createAdminClient();
 
       let caller: RequestCaller;
       let userRole: UserRole;
@@ -239,56 +206,24 @@ export function createSupabaseHandler<TReq, TRes>(
       }
       const uid = caller.kind === 'user' ? caller.uid : GUEST_UID;
 
-      // Rate limiting (on by default, set DISABLE_RATE_LIMITING=true to opt out)
-      const disableRateLimiting = getEnv('DISABLE_RATE_LIMITING') === 'true';
-      if (!disableRateLimiting) {
-        // Per account for a signed-in caller, per client IP (the guest limit) for a guest
-        const rateLimitConfig: RateLimitConfig =
-          caller.kind === 'guest' && guests
-            ? guests.rateLimit
-            : (options?.rateLimit ??
-              (DEFAULT_RATE_LIMITS as Record<string, RateLimitConfig>)[
-                operationName
-              ] ??
-              DEFAULT_RATE_LIMITS.api);
+      // Rate limiting: per account for a signed-in caller, per client IP (the guest limit) for a guest
+      const limited = await rateLimitCaller(
+        supabaseAdmin,
+        operationName,
+        caller,
+        caller.kind === 'guest' && guests
+          ? guests.rateLimit
+          : (options?.rateLimit ??
+              (DEFAULT_RATE_LIMITS as Record<string, RateLimitConfig>)[operationName] ??
+              DEFAULT_RATE_LIMITS.api),
+        security
+      );
+      if (limited) return limited;
 
-        const rateLimitResult = await checkRateLimitWithPostgres(
-          supabaseAdmin,
-          rateLimitKey(operationName, caller),
-          rateLimitConfig
-        );
-
-        if (!rateLimitResult.allowed) {
-          security?.audit({
-            type: 'rate_limit.exceeded',
-            userId: uid,
-            ...(caller.kind === 'guest' ? { ip: caller.ip } : {}),
-            metadata: { operation: operationName, remaining: 0 },
-          });
-          return respond(
-            {
-              error: `Rate limit exceeded. Try again in ${rateLimitResult.blockRemainingSeconds} seconds.`,
-            },
-            429
-          );
-        }
-      }
-
-      // G64: Reject oversized request bodies before parsing (1MB limit)
-      const contentLength = req.headers.get('content-length');
-      const MAX_BODY_SIZE = 1_048_576; // 1MB
-      if (contentLength && parseInt(contentLength, 10) > MAX_BODY_SIZE) {
-        return respond(
-          {
-            error: `Request body too large. Maximum size: ${MAX_BODY_SIZE} bytes`,
-          },
-          413
-        );
-      }
-
-      // Parse and validate request body
-      const body = await req.json().catch(() => ({}));
-      const validationResult = v.safeParse(schema, body);
+      // Parse and validate request body (at most MAX_BODY_BYTES)
+      const read = await readJsonBody(req);
+      if (!read) return bodyTooLarge();
+      const validationResult = v.safeParse(schema, read.body);
       if (!validationResult.success) {
         const issues = validationResult.issues.map((i) => i.message).join(', ');
         return respond({ error: `Validation failed: ${issues}` }, 400);
@@ -309,12 +244,13 @@ export function createSupabaseHandler<TReq, TRes>(
           caller,
           supabaseAdmin,
           supabaseCaller: () =>
-            createClient(supabaseUrl, getEnvOrThrow('SUPABASE_ANON_KEY'), {
+            createClient(getEnvOrThrow('SUPABASE_URL'), getEnvOrThrow('SUPABASE_ANON_KEY'), {
               auth: { autoRefreshToken: false, persistSession: false },
               ...(caller.kind === 'user' && token !== null
                 ? { global: { headers: { Authorization: `Bearer ${token}` } } }
                 : {}),
             }),
+          headers: req.headers,
         });
       } catch (handlerError) {
         error =
@@ -343,7 +279,7 @@ export function createSupabaseHandler<TReq, TRes>(
       // Passthrough for streaming responses (e.g., AI SSE streams)
       if (result instanceof Response) {
         const headers = new Headers(result.headers);
-        headers.set('Access-Control-Allow-Origin', allowedOrigin);
+        headers.set('Access-Control-Allow-Origin', allowedOrigin());
         return new Response(result.body, {
           status: result.status,
           statusText: result.statusText,
@@ -353,6 +289,12 @@ export function createSupabaseHandler<TReq, TRes>(
 
       return respond(result, 200);
     } catch (error) {
+      // A DoNotDevError answers its code's status (ERROR_CODE_HTTP_STATUS) and `details.reason`
+      if (error instanceof DoNotDevError) {
+        const { status, body } = httpErrorOf(error);
+        if (status >= 500) console.error(`[${operationName}] Error:`, error);
+        return jsonResponse(body, status);
+      }
       console.error(`[${operationName}] Error:`, error);
       const rawMessage =
         error instanceof Error ? error.message : 'Internal server error';
@@ -369,10 +311,7 @@ export function createSupabaseHandler<TReq, TRes>(
       const message = SAFE_ERROR_CODES.has(errorCode)
         ? rawMessage
         : 'Internal server error';
-      const status = getErrorStatus(rawMessage);
-      // allowedOrigin may not be set if error occurred before that line; fall back to '*'
-      const origin = getEnv('ALLOWED_ORIGIN', '*');
-      return jsonResponse({ error: message }, status, origin);
+      return jsonResponse({ error: message }, getErrorStatus(rawMessage));
     }
   };
 }
@@ -381,33 +320,206 @@ export function createSupabaseHandler<TReq, TRes>(
 // Helpers
 // =============================================================================
 
-function jsonResponse(
-  data: unknown,
-  status: number,
-  allowedOrigin = '*'
-): Response {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: {
-      'Content-Type': 'application/json',
-      'Access-Control-Allow-Origin': allowedOrigin,
-    },
-  });
+/** Largest request body a handler reads (1 MB). */
+export const MAX_BODY_BYTES = 1_048_576;
+
+/** Request headers a browser may send cross-origin to a framework function. */
+const CORS_ALLOWED_HEADERS = 'authorization, content-type, x-client-info, apikey, idempotency-key';
+
+/**
+ * An environment variable of the function (Deno, else Node), '' when unset.
+ *
+ * @param key - Variable name
+ * @param defaultValue - Value when unset
+ * @returns Its value
+ *
+ * @version 0.1.0
+ * @since 0.5.0
+ */
+export function getEnv(key: string, defaultValue: string = ''): string {
+  return ('Deno' in globalThis ? getDenoEnv()?.get(key) : process.env[key]) || defaultValue;
 }
 
 function getEnvOrThrow(key: string): string {
-  const value = (
-    typeof Deno !== 'undefined' ? Deno.env.get(key) : process.env[key]
-  ) as string | undefined;
+  const value = getEnv(key);
   if (!value) throw new Error(`Missing environment variable: ${key}`);
   return value;
 }
 
-function getEnv(key: string, defaultValue: string = ''): string {
-  return (
-    ((typeof Deno !== 'undefined' ? Deno.env.get(key) : process.env[key]) as
-      | string
-      | undefined) || defaultValue
+/**
+ * The CORS origin of every response: `ALLOWED_ORIGIN`, else `*`. The wildcard is the framework
+ * default for pure-token-auth functions (no cookies); an app needing credentialed requests sets
+ * `ALLOWED_ORIGIN` to its frontend origin.
+ *
+ * @returns The origin
+ */
+function allowedOrigin(): string {
+  return getEnv('ALLOWED_ORIGIN', '*');
+}
+
+/**
+ * The service-role client of a request, from `SUPABASE_URL` and `SUPABASE_SECRET_KEY` (legacy
+ * `SUPABASE_SERVICE_ROLE_KEY`).
+ *
+ * @returns The admin client
+ * @throws {Error} A variable is missing
+ *
+ * @version 0.1.0
+ * @since 0.5.0
+ */
+export function createAdminClient(): SupabaseClient {
+  const secretKey = getEnv('SUPABASE_SECRET_KEY') || getEnv('SUPABASE_SERVICE_ROLE_KEY');
+  if (!secretKey)
+    throw new Error(
+      'Missing environment variable: SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY'
+    );
+  return createClient(getEnvOrThrow('SUPABASE_URL'), secretKey, {
+    auth: { autoRefreshToken: false, persistSession: false },
+  });
+}
+
+/**
+ * The answer to a CORS preflight (`OPTIONS`).
+ *
+ * @param methods - Allowed methods (`'POST, OPTIONS'`)
+ * @returns 204 with the CORS headers
+ *
+ * @version 0.1.0
+ * @since 0.5.0
+ */
+export function corsPreflight(methods: string): Response {
+  return new Response(null, {
+    status: 204,
+    headers: {
+      'Access-Control-Allow-Origin': allowedOrigin(),
+      'Access-Control-Allow-Methods': methods,
+      'Access-Control-Allow-Headers': CORS_ALLOWED_HEADERS,
+    },
+  });
+}
+
+/**
+ * A JSON response with the CORS origin (`null` data: no body).
+ *
+ * @param data - Body
+ * @param status - HTTP status
+ * @param headers - Extra headers
+ * @returns The response
+ *
+ * @version 0.1.0
+ * @since 0.5.0
+ */
+export function jsonResponse(
+  data: unknown,
+  status: number,
+  headers?: Readonly<Record<string, string>>
+): Response {
+  return new Response(data === null ? null : JSON.stringify(data), {
+    status,
+    headers: {
+      ...headers,
+      'Content-Type': 'application/json',
+      'Access-Control-Allow-Origin': allowedOrigin(),
+    },
+  });
+}
+
+/**
+ * The 413 answer to a body over {@link MAX_BODY_BYTES}.
+ *
+ * @returns The response
+ *
+ * @version 0.1.0
+ * @since 0.5.0
+ */
+export function bodyTooLarge(): Response {
+  return jsonResponse(
+    { error: `Request body too large. Maximum size: ${MAX_BODY_BYTES} bytes` },
+    413
+  );
+}
+
+/**
+ * Reads a request's JSON body, at most {@link MAX_BODY_BYTES}: refused from `Content-Length`
+ * when declared, else counted while streaming (a chunked body cannot pass the cap). A body that
+ * is not JSON reads as `{}`.
+ *
+ * @param req - The request
+ * @returns The parsed body, or null when it is too large
+ *
+ * @version 0.1.0
+ * @since 0.5.0
+ */
+export async function readJsonBody(req: Request): Promise<{ body: unknown } | null> {
+  const declared = Number(req.headers.get('content-length') ?? 0);
+  if (declared > MAX_BODY_BYTES) return null;
+  if (!req.body) return { body: {} };
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_BODY_BYTES) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(size);
+  let at = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  try {
+    return { body: JSON.parse(new TextDecoder().decode(bytes)) as unknown };
+  } catch {
+    return { body: {} };
+  }
+}
+
+/**
+ * Counts one call of `operation` for `caller` on the Postgres rate limiter (per account for a
+ * user, per client IP for a guest). Off with `DISABLE_RATE_LIMITING=true`.
+ *
+ * @param supabaseAdmin - Service-role client
+ * @param operation - The counter (`rateLimitKey(operation, caller)`)
+ * @param caller - Who calls
+ * @param limit - The limit
+ * @param security - Audit of a refusal
+ * @returns The 429 response when over the limit, else null
+ *
+ * @version 0.1.0
+ * @since 0.5.0
+ */
+export async function rateLimitCaller(
+  supabaseAdmin: SupabaseClient,
+  operation: string,
+  caller: RequestCaller,
+  limit: RateLimitConfig,
+  security?: SecurityContext
+): Promise<Response | null> {
+  if (getEnv('DISABLE_RATE_LIMITING') === 'true') return null;
+  const result = await checkRateLimitWithPostgres(
+    supabaseAdmin,
+    rateLimitKey(operation, caller),
+    limit
+  );
+  if (result.allowed) return null;
+  security?.audit({
+    type: 'rate_limit.exceeded',
+    userId: caller.kind === 'user' ? caller.uid : GUEST_UID,
+    ...(caller.kind === 'guest' ? { ip: caller.ip } : {}),
+    metadata: { operation, remaining: 0 },
+  });
+  return jsonResponse(
+    {
+      error: `Rate limit exceeded. Try again in ${result.blockRemainingSeconds} seconds.`,
+      code: 'rate-limit-exceeded',
+    },
+    429
   );
 }
 
@@ -450,8 +562,3 @@ function getErrorStatus(message: string): number {
     return 400;
   return 500;
 }
-
-// Deno global type declaration for env access
-declare const Deno:
-  | { env: { get(key: string): string | undefined } }
-  | undefined;

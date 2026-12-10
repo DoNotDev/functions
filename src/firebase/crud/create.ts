@@ -17,7 +17,7 @@ import type {
 } from 'firebase-functions/v2/https';
 import * as v from 'valibot';
 
-import { assertCanWrite, prepareCreate, REMOVED_STATUS } from '@donotdev/core/server';
+import { assertCanWrite, IDEMPOTENCY_KEY_HEADER, prepareCreate, REMOVED_STATUS } from '@donotdev/core/server';
 import type { Entity, UserRole, UniqueKeyDefinition } from '@donotdev/core/server';
 import { getFirebaseAdminFirestore } from '@donotdev/firebase/server';
 
@@ -29,6 +29,11 @@ import { createMetadata } from '../../shared/index.js';
 import { callerUid, writeDescriptorOf } from '../../shared/crud/access.js';
 import { writtenOf } from '../../shared/crud/written.js';
 import { DoNotDevError } from '../../shared/utils.js';
+import { firestoreIdempotencyKeys } from '../../shared/idempotency/firestore.js';
+import {
+  idempotent,
+  readIdempotencyKey,
+} from '../../shared/idempotency/index.js';
 import { createBaseFunction } from '../baseFunction.js';
 import { CRUD_CONFIG } from '../config/constants.js';
 
@@ -187,7 +192,7 @@ export function createEntityLogicFactory(
       request: CallableRequest<CreateEntityRequest>;
     }
   ) {
-    const { payload, idempotencyKey } = data;
+    const { payload } = data;
     const { uid, userRole } = context;
 
     assertCanWrite(descriptor, {
@@ -197,130 +202,73 @@ export function createEntityLogicFactory(
       values: payload,
     });
 
-    // W17: Validate idempotency key length and content.
-    if (idempotencyKey !== undefined) {
-      if (
-        typeof idempotencyKey !== 'string' ||
-        idempotencyKey.length === 0 ||
-        idempotencyKey.length > 256
-      ) {
-        throw new DoNotDevError(
-          'idempotencyKey must be a non-empty string of at most 256 characters',
-          'invalid-argument'
+    // One create per key (header, else body `idempotencyKey`): a retry replays the result
+    const key = readIdempotencyKey(context.request.rawRequest.get(IDEMPOTENCY_KEY_HEADER), data);
+    const scope = { caller: uid, operation: `create_${collection}`, key, input: payload };
+    return idempotent(firestoreIdempotencyKeys(), scope, async () => {
+      // CRUD create rules (core/schemas crud/create), as on the client.
+      const schemas = { create: createDocumentSchema, draft: draftDocumentSchema };
+      const isDraft = prepareCreate(schemas, payload).schemaKey === 'draft';
+
+      // Check unique keys if schema has metadata with uniqueKeys
+      // This handles findOrCreate behavior and duplicate prevention
+      const schemaWithMeta = createDocumentSchema as {
+        metadata?: { uniqueKeys?: UniqueKeyDefinition[] };
+      };
+      const uniqueKeys = schemaWithMeta.metadata?.uniqueKeys;
+
+      if (uniqueKeys && uniqueKeys.length > 0) {
+        const checkResult = await checkUniqueKeys(
+          collection,
+          payload,
+          uniqueKeys,
+          isDraft
         );
-      }
-      if (!/^[\w\-.:@]+$/.test(idempotencyKey)) {
-        throw new DoNotDevError(
-          'idempotencyKey contains invalid characters',
-          'invalid-argument'
-        );
-      }
-    }
 
-    // C9: Atomic idempotency check — reserve key in a transaction to eliminate
-    // the TOCTOU race where two concurrent requests both read "not exists" and
-    // both proceed to create a duplicate document.
-    if (idempotencyKey) {
-      const db = getFirebaseAdminFirestore();
-      const idempotencyRef = db
-        .collection('idempotency')
-        .doc(`create_${idempotencyKey}`);
-
-      let existingResult: unknown = undefined;
-      let alreadyProcessed = false;
-
-      await db.runTransaction(async (tx) => {
-        const idempotencyDoc = await tx.get(idempotencyRef);
-        if (idempotencyDoc.exists) {
-          existingResult = idempotencyDoc.data()?.result;
-          alreadyProcessed = true;
-          return;
+        if (checkResult.found && checkResult.findOrCreate) {
+          // G54: Log when returning existing document instead of creating new one
+          logger.info(
+            '[create_entity] findOrCreate: returning existing document',
+            {
+              collection,
+              existingId: checkResult.existingDoc.id,
+            }
+          );
+          return checkResult.existingDoc;
         }
-        tx.set(idempotencyRef, {
-          processing: true,
-          reservedAt: new Date().toISOString(),
-        });
+        // If found but not findOrCreate, checkUniqueKeys already threw an error
+      }
+
+      // Normalize unique key fields to lowercase for case-insensitive storage
+      const normalizedPayload =
+        uniqueKeys && uniqueKeys.length > 0
+          ? normalizePayloadForUniqueKeys(payload, uniqueKeys)
+          : payload;
+
+      // Store the rules' `written` (resulting status included), never the raw payload.
+      const written = writtenOf(prepareCreate(schemas, normalizedPayload), collection, 'create');
+
+      // Prepare the document for Firestore and add metadata
+      const documentData = {
+        ...prepareForFirestore(written),
+        ...createMetadata(uid),
+      };
+
+      // Save the document to Firestore
+      const db = getFirebaseAdminFirestore();
+      const docRef = await db.collection(collection).add(documentData);
+
+      // Retrieve the created document
+      const doc = await docRef.get();
+
+      // Transform the document data back to the application format
+      const result = transformFirestoreData({
+        id: doc.id,
+        ...doc.data(),
       });
 
-      if (alreadyProcessed) {
-        return existingResult;
-      }
-    }
-
-    // CRUD create rules (core/schemas crud/create), as on the client.
-    const schemas = { create: createDocumentSchema, draft: draftDocumentSchema };
-    const isDraft = prepareCreate(schemas, payload).schemaKey === 'draft';
-
-    // Check unique keys if schema has metadata with uniqueKeys
-    // This handles findOrCreate behavior and duplicate prevention
-    const schemaWithMeta = createDocumentSchema as {
-      metadata?: { uniqueKeys?: UniqueKeyDefinition[] };
-    };
-    const uniqueKeys = schemaWithMeta.metadata?.uniqueKeys;
-
-    if (uniqueKeys && uniqueKeys.length > 0) {
-      const checkResult = await checkUniqueKeys(
-        collection,
-        payload,
-        uniqueKeys,
-        isDraft
-      );
-
-      if (checkResult.found && checkResult.findOrCreate) {
-        // G54: Log when returning existing document instead of creating new one
-        logger.info(
-          '[create_entity] findOrCreate: returning existing document',
-          {
-            collection,
-            existingId: checkResult.existingDoc.id,
-          }
-        );
-        return checkResult.existingDoc;
-      }
-      // If found but not findOrCreate, checkUniqueKeys already threw an error
-    }
-
-    // Normalize unique key fields to lowercase for case-insensitive storage
-    const normalizedPayload =
-      uniqueKeys && uniqueKeys.length > 0
-        ? normalizePayloadForUniqueKeys(payload, uniqueKeys)
-        : payload;
-
-    // Store the rules' `written` (resulting status included), never the raw payload.
-    const written = writtenOf(prepareCreate(schemas, normalizedPayload), collection, 'create');
-
-    // Prepare the document for Firestore and add metadata
-    const documentData = {
-      ...prepareForFirestore(written),
-      ...createMetadata(uid),
-    };
-
-    // Save the document to Firestore
-    const db = getFirebaseAdminFirestore();
-    const docRef = await db.collection(collection).add(documentData);
-
-    // Retrieve the created document
-    const doc = await docRef.get();
-
-    // Transform the document data back to the application format
-    const result = transformFirestoreData({
-      id: doc.id,
-      ...doc.data(),
+      return result;
     });
-
-    // Store result for idempotency if key provided
-    if (idempotencyKey) {
-      const idempotencyRef = db
-        .collection('idempotency')
-        .doc(`create_${idempotencyKey}`);
-      await idempotencyRef.set({
-        result,
-        processedAt: new Date().toISOString(),
-        processedBy: uid,
-      });
-    }
-
-    return result;
   };
 }
 

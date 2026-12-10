@@ -33,6 +33,10 @@ import { defineOAuthProviderSecrets } from './providerSecrets.js';
  * (bound at deploy) and rejects a request for any other provider with
  * `invalid-argument`. `${PROVIDER}_CLIENT_ID` stays plain config in functions/.env.
  *
+ * No idempotency key: the tokens go back to the client once and are never stored
+ * outside `oauth_connections`. A retry with the same code is refused by the provider
+ * (an authorization code is single-use, RFC 6749 section 4.1.2).
+ *
  * @param providers - OAuth partner ids from `OAUTH_PARTNERS` (at least one)
  * @returns The `exchangeToken` callable
  * @throws Error when `providers` is empty or lists an unknown provider
@@ -72,30 +76,9 @@ async function exchangeTokenHandler(
   // Verify authentication
   const uid = assertAuthenticated(authUid);
 
-  const { provider, purpose, code, redirectUri, codeVerifier, idempotencyKey } =
-    data;
+  const { provider, purpose, code, redirectUri } = data;
 
-  // W17: Validate idempotency key length and content.
-  if (idempotencyKey !== undefined) {
-    if (
-      typeof idempotencyKey !== 'string' ||
-      idempotencyKey.length === 0 ||
-      idempotencyKey.length > 256
-    ) {
-      throw new HttpsError(
-        'invalid-argument',
-        'idempotencyKey must be a non-empty string of at most 256 characters'
-      );
-    }
-    if (!/^[\w\-.:@]+$/.test(idempotencyKey)) {
-      throw new HttpsError(
-        'invalid-argument',
-        'idempotencyKey contains invalid characters'
-      );
-    }
-  }
-
-  // Validate required parameters BEFORE reserving idempotency key
+  // Validate required parameters
   if (!provider || !purpose || !code || !redirectUri) {
     throw new HttpsError('invalid-argument', 'Missing required parameters');
   }
@@ -107,37 +90,16 @@ async function exchangeTokenHandler(
     );
   }
 
-  // C9: Atomic idempotency check using Firestore transaction to prevent TOCTOU race.
-  // A concurrent request with the same key would see the 'pending' sentinel and wait
-  // or return early instead of executing duplicate business logic.
-  if (idempotencyKey) {
-    const db = getFirebaseAdminFirestore();
-    const idempotencyRef = db
-      .collection('idempotency')
-      .doc(`oauth_${idempotencyKey}`);
+  return exchange(uid, data, provider);
+}
 
-    let existingResult: unknown = undefined;
-    let alreadyProcessed = false;
-
-    await db.runTransaction(async (tx) => {
-      const idempotencyDoc = await tx.get(idempotencyRef);
-      if (idempotencyDoc.exists) {
-        existingResult = idempotencyDoc.data()?.result;
-        alreadyProcessed = true;
-        return;
-      }
-      // Reserve the key before executing business logic
-      tx.set(idempotencyRef, {
-        processing: true,
-        reservedAt: new Date().toISOString(),
-      });
-    });
-
-    if (alreadyProcessed) {
-      return existingResult;
-    }
-  }
-
+/** The code exchange itself: tokens, profile, the saved connection. */
+async function exchange(
+  uid: string,
+  data: ExchangeTokenRequest,
+  provider: OAuthPartnerId
+): Promise<unknown> {
+  const { purpose, code, redirectUri, codeVerifier } = data;
   try {
     // Get provider endpoints
     const endpoints = OAUTH_PARTNERS[provider];
@@ -221,19 +183,6 @@ async function exchangeTokenHandler(
       credentials,
       profile,
     };
-
-    // Store result for idempotency if key provided
-    if (idempotencyKey) {
-      const db = getFirebaseAdminFirestore();
-      const idempotencyRef = db
-        .collection('idempotency')
-        .doc(`oauth_${idempotencyKey}`);
-      await idempotencyRef.set({
-        result,
-        processedAt: new Date().toISOString(),
-        processedBy: uid,
-      });
-    }
 
     return result;
   } catch (error) {

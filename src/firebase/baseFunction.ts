@@ -10,7 +10,7 @@
  */
 
 import { logger } from 'firebase-functions/v2';
-import { onCall } from 'firebase-functions/v2/https';
+import { HttpsError, onCall } from 'firebase-functions/v2/https';
 import type {
   CallableRequest,
   CallableOptions,
@@ -20,7 +20,7 @@ import * as v from 'valibot';
 
 import type { SecurityContext } from '@donotdev/core';
 import { hasRoleAccess } from '@donotdev/core/server';
-import type { UserRole } from '@donotdev/core/server';
+import type { ErrorCode, UserRole } from '@donotdev/core/server';
 
 import { FUNCTION_CONFIG } from './config/constants.js';
 import { handleError, DoNotDevError } from '../shared/errorHandling.js';
@@ -336,18 +336,39 @@ export function createBaseFunction<TRequest, TResponse>(
         try {
           handleError(error);
         } catch (classified) {
-          if (classified instanceof DoNotDevError) {
-            const { HttpsError } = await import('firebase-functions/v2/https');
-            throw new HttpsError(
-              // why: ErrorCode is a superset of FunctionsErrorCode; HttpsError validates at runtime
-              classified.code as FunctionsErrorCode,
-              classified.message,
-              classified.details
-            );
-          }
+          if (classified instanceof DoNotDevError)
+            throw toHttpsError(classified);
           throw classified;
         }
       }
     }
+  );
+}
+
+/** Framework error codes Firebase has no name for, as its nearest `FunctionsErrorCode`. */
+const FIREBASE_CODE: Partial<Record<ErrorCode, FunctionsErrorCode>> = {
+  'validation-failed': 'invalid-argument',
+  'rate-limit-exceeded': 'resource-exhausted',
+  conflict: 'failed-precondition',
+  timeout: 'deadline-exceeded',
+  DELETE_ACCOUNT_REQUIRES_SERVER: 'unimplemented',
+};
+
+/**
+ * The Firebase callable error of a `DoNotDevError`: its code (or the nearest Firebase one), its
+ * message, its details (e.g. `reason`, an idempotency code).
+ *
+ * @param error - The classified error
+ * @returns The `HttpsError` to throw
+ *
+ * @version 0.1.0
+ * @since 0.5.0
+ */
+function toHttpsError(error: DoNotDevError): HttpsError {
+  return new HttpsError(
+    // why: every other ErrorCode is also a FunctionsErrorCode
+    FIREBASE_CODE[error.code] ?? (error.code as FunctionsErrorCode),
+    error.message,
+    error.details
   );
 }

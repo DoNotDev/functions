@@ -71,7 +71,7 @@ function table() {
   };
   return self;
 }
-const ctx = { uid: 'u1', userRole: 'admin', supabaseAdmin: { from: () => table() } };
+const ctx = { uid: 'u1', userRole: 'admin', headers: new Headers(), supabaseAdmin: { from: () => table() } };
 
 const create = createSupabaseCreateEntity(
   'unique_codes',

@@ -204,10 +204,12 @@ Semantics (non-negotiable — see `BULK_CRUD_TODO.md`):
 |------|---------------|-----------|
 | `.dndev.secrets` | `VERCEL_TOKEN` (gitignored) | `dndev deploy` |
 | `apps/<app>/.env` | Public keys + `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID` | Vite/Next.js + `dndev deploy` |
-| `apps/<app>/.env.production` | Production overrides | Vite/Next.js (build --mode production) |
+| `apps/<app>/.env.production` | Production overrides | Vite/Next.js (build --mode production) + `dndev deploy` |
 | Vercel Dashboard | All production env vars (client + server) | Vercel runtime |
 
 **Client vars** (browser-safe): `VITE_*` or `NEXT_PUBLIC_*` prefix.
+
+`dndev deploy` creates the client vars the Vercel project does not have yet, with their production values (`.env`, then `.env.production` on top: what a production build reads); a variable Vercel already has is never overwritten. `dndev uat` does the same with `.env.uat` on the UAT project. To overwrite them all, run `dndev sync-secrets --platform vercel --app <app>`.
 
 ---
 

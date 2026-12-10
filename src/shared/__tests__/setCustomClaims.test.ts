@@ -47,6 +47,8 @@ for (const provider of ['firebase', 'supabase'] as const) {
       : createSetCustomClaims({ allowedClaimKeys });
     const context = {
       uid: 'user-1',
+      headers: new Headers(),
+      request: { rawRequest: { get: () => undefined } },
       supabaseAdmin: { auth: { admin: { getUserById, updateUserById } } },
     };
 

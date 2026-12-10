@@ -54,7 +54,7 @@ const handler = createSupabaseUpdateEntity(
   'user'
 ) as unknown as (data: unknown, ctx: unknown) => Promise<unknown>;
 const run = (payload: Record<string, unknown>) =>
-  handler({ id: 'c1', payload }, { uid: 'u1', userRole: 'admin', supabaseAdmin });
+  handler({ id: 'c1', payload }, { uid: 'u1', userRole: 'admin', headers: new Headers(), supabaseAdmin });
 
 describe('createSupabaseUpdateEntity validation', () => {
   beforeEach(() => {

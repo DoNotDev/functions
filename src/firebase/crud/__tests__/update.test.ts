@@ -30,7 +30,7 @@ import { contactEntity } from '@dndev/test-entities';
 const schemas = createSchemas(contactEntity);
 
 const logic = updateEntityLogicFactory('contacts', schemas.update as never, schemas.draft as never);
-const context = { uid: 'u1', userRole: 'admin', request: {} } as never;
+const context = { uid: 'u1', userRole: 'admin', request: { rawRequest: { get: () => undefined } } } as never;
 const run = (payload: Record<string, unknown>) => logic({ id: 'c1', payload }, context);
 
 describe('updateEntity validation (same rules as the client)', () => {

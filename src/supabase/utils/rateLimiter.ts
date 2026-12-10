@@ -241,13 +241,13 @@ export async function checkRateLimitWithPostgres(
 /**
  * Whether a key is blocked right now (its `rate_limits` row has a `block_until` in the future),
  * without counting a call: read before an operation that only counts some outcomes (e.g. the
- * chatbot's abuse counter, `createChatRouteFunction`). No row: not blocked.
+ * AI router's abuse and gibberish counters, `createAIFunction`). No row: not blocked.
  *
  * **Fail behaviour:** throws on a read error (fail loud: the caller's request fails and can be
  * retried), never reports a block it could not read.
  *
  * @param supabaseAdmin - Supabase admin client (service role key — never expose to clients)
- * @param key           - Rate limit key, e.g. `rateLimitKey('chatbot-abuse', caller)`
+ * @param key           - Rate limit key, e.g. `rateLimitKey('ai-abuse', caller)`
  * @returns True while the key is blocked
  * @throws {Error} The `rate_limits` read failed
  *

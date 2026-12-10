@@ -12,7 +12,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import * as v from 'valibot';
 
-import { assertCanWrite, prepareUpdate, REMOVED_STATUS } from '@donotdev/core/server';
+import { assertCanWrite, IDEMPOTENCY_KEY_HEADER, prepareUpdate, REMOVED_STATUS } from '@donotdev/core/server';
 import type { Entity, UserRole, UniqueKeyDefinition } from '@donotdev/core/server';
 import { defaultFieldMapper } from '@donotdev/supabase/server';
 
@@ -20,8 +20,12 @@ import { callerUid, writeDescriptorOf } from '../../shared/crud/access.js';
 import { updateMetadata } from '../../shared/metadata.js';
 import { writtenOf } from '../../shared/crud/written.js';
 import { DoNotDevError } from '../../shared/utils.js';
+import {
+  idempotent,
+  readIdempotencyKey,
+} from '../../shared/idempotency/index.js';
+import { postgresIdempotencyKeys } from '../../shared/idempotency/postgres.js';
 import { createSupabaseHandler } from '../baseFunction.js';
-import { checkIdempotency, storeIdempotency } from '../utils/idempotency.js';
 
 const mapper = defaultFieldMapper;
 
@@ -138,111 +142,93 @@ export function createSupabaseUpdateEntity(
     `update_${collection}`,
     requestSchema,
     async (data: UpdateEntityRequest, ctx) => {
-      const { id, payload, idempotencyKey } = data;
+      const { id, payload } = data;
       const { uid, userRole, supabaseAdmin } = ctx;
 
-      // Idempotency check if key provided
-      if (idempotencyKey) {
-        const cachedResult = await checkIdempotency<unknown>(
-          supabaseAdmin,
-          idempotencyKey,
-          'update'
-        );
-        if (cachedResult) {
-          return cachedResult;
+      // One update per key (header, else body `idempotencyKey`): a retry replays the result
+      const key = readIdempotencyKey(ctx.headers.get(IDEMPOTENCY_KEY_HEADER), data);
+      const scope = { caller: uid, operation: `update_${collection}`, key, input: { id, payload } };
+      return idempotent(postgresIdempotencyKeys(supabaseAdmin), scope, async () => {
+        // Fetch existing document
+        const { data: existing, error: fetchError } = await supabaseAdmin
+          .from(collection)
+          .select('*')
+          .eq('id', id)
+          .single();
+
+        if (fetchError || !existing) {
+          throw new DoNotDevError('Entity not found', 'not-found');
         }
-      }
 
-      // Fetch existing document
-      const { data: existing, error: fetchError } = await supabaseAdmin
-        .from(collection)
-        .select('*')
-        .eq('id', id)
-        .single();
+        // G75: `existing` comes from DB in snake_case, converted to camelCase via fromBackendRow.
+        // `payload` arrives from the client in camelCase. The merge produces a camelCase object
+        // which is later converted back to snake_case via toBackendKeys before the UPDATE query.
+        const merged = {
+          ...(mapper.fromBackendRow(existing) as Record<string, unknown>),
+          ...payload,
+        };
+        // CRUD update rules (core/schemas crud/update) on the stored row.
+        const stored = mapper.fromBackendRow(existing) as Record<string, unknown>;
+        assertCanWrite(descriptor, {
+          op: 'update',
+          role: userRole,
+          uid: callerUid(ctx),
+          values: payload,
+          stored,
+        });
+        const prepared = prepareUpdate(
+          { draft: draftDocumentSchema, update: documentSchema },
+          { id, patch: payload, stored }
+        );
+        const isDraft = prepared.schemaKey === 'draft';
 
-      if (fetchError || !existing) {
-        throw new DoNotDevError('Entity not found', 'not-found');
-      }
+        // Check unique keys if schema has metadata with uniqueKeys
+        const schemaWithMeta = documentSchema as {
+          metadata?: { uniqueKeys?: UniqueKeyDefinition[] };
+        };
+        const uniqueKeys = schemaWithMeta.metadata?.uniqueKeys;
 
-      // G75: `existing` comes from DB in snake_case, converted to camelCase via fromBackendRow.
-      // `payload` arrives from the client in camelCase. The merge produces a camelCase object
-      // which is later converted back to snake_case via toBackendKeys before the UPDATE query.
-      const merged = {
-        ...(mapper.fromBackendRow(existing) as Record<string, unknown>),
-        ...payload,
-      };
-      // CRUD update rules (core/schemas crud/update) on the stored row.
-      const stored = mapper.fromBackendRow(existing) as Record<string, unknown>;
-      assertCanWrite(descriptor, {
-        op: 'update',
-        role: userRole,
-        uid: callerUid(ctx),
-        values: payload,
-        stored,
+        if (uniqueKeys && uniqueKeys.length > 0) {
+          await checkUniqueKeys(
+            collection,
+            id,
+            merged,
+            uniqueKeys,
+            isDraft,
+            supabaseAdmin
+          );
+        }
+
+        const written = writtenOf(prepared, collection, 'update');
+
+        const metadata = updateMetadata(uid);
+        const snakeMetadata = mapper.toBackendKeys(
+          metadata as Record<string, unknown>
+        );
+        const snakePayload = mapper.toBackendKeys(written);
+
+        // Update document (DB sets updated_at via trigger)
+        const { data: updated, error } = await supabaseAdmin
+          .from(collection)
+          .update({
+            ...snakePayload,
+            ...snakeMetadata,
+          })
+          .eq('id', id)
+          .select()
+          .single();
+
+        if (error) {
+          throw new DoNotDevError(
+            `Failed to update entity: ${error.message}`,
+            'internal'
+          );
+        }
+
+        const result = mapper.fromBackendRow(updated) as Record<string, unknown>;
+
+        return result;
       });
-      const prepared = prepareUpdate(
-        { draft: draftDocumentSchema, update: documentSchema },
-        { id, patch: payload, stored }
-      );
-      const isDraft = prepared.schemaKey === 'draft';
-
-      // Check unique keys if schema has metadata with uniqueKeys
-      const schemaWithMeta = documentSchema as {
-        metadata?: { uniqueKeys?: UniqueKeyDefinition[] };
-      };
-      const uniqueKeys = schemaWithMeta.metadata?.uniqueKeys;
-
-      if (uniqueKeys && uniqueKeys.length > 0) {
-        await checkUniqueKeys(
-          collection,
-          id,
-          merged,
-          uniqueKeys,
-          isDraft,
-          supabaseAdmin
-        );
-      }
-
-      const written = writtenOf(prepared, collection, 'update');
-
-      const metadata = updateMetadata(uid);
-      const snakeMetadata = mapper.toBackendKeys(
-        metadata as Record<string, unknown>
-      );
-      const snakePayload = mapper.toBackendKeys(written);
-
-      // Update document (DB sets updated_at via trigger)
-      const { data: updated, error } = await supabaseAdmin
-        .from(collection)
-        .update({
-          ...snakePayload,
-          ...snakeMetadata,
-        })
-        .eq('id', id)
-        .select()
-        .single();
-
-      if (error) {
-        throw new DoNotDevError(
-          `Failed to update entity: ${error.message}`,
-          'internal'
-        );
-      }
-
-      const result = mapper.fromBackendRow(updated) as Record<string, unknown>;
-
-      // Store result for idempotency if key provided
-      if (idempotencyKey) {
-        await storeIdempotency(
-          supabaseAdmin,
-          idempotencyKey,
-          'update',
-          result,
-          uid
-        );
-      }
-
-      return result;
     },
     requiredRole
   );

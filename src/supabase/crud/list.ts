@@ -9,8 +9,6 @@
  * @author AMBROISE PARK Consulting
  */
 
-import { Buffer } from 'node:buffer';
-
 import * as v from 'valibot';
 
 import {
@@ -32,6 +30,11 @@ import {
 } from '@donotdev/supabase/server';
 
 import { callerUid, writeDescriptorOf } from '../../shared/crud/access.js';
+import {
+  decodeCursor,
+  encodeCursor,
+  keysetFilter,
+} from '../../shared/crud/cursor.js';
 import { DoNotDevError } from '../../shared/utils.js';
 import { createSupabaseHandler } from '../baseFunction.js';
 import type { Filterable } from './entityStore.js';
@@ -58,42 +61,6 @@ export interface ListEntityRequest {
     field: string;
     query: string;
   };
-}
-
-/**
- * Encode cursor for keyset pagination
- */
-function encodeCursor(id: unknown, orderBy: Record<string, unknown>): string {
-  const cursor = { id, orderBy };
-  return Buffer.from(JSON.stringify(cursor)).toString('base64');
-}
-
-/**
- * Decode cursor for keyset pagination
- */
-function decodeCursor(cursor: string): {
-  id: string;
-  orderBy: Record<string, unknown>;
-} {
-  try {
-    const parsed = JSON.parse(Buffer.from(cursor, 'base64').toString());
-    // G69: Validate decoded cursor has required fields and correct types
-    if (
-      !parsed ||
-      typeof parsed !== 'object' ||
-      typeof parsed.id !== 'string' ||
-      !parsed.id ||
-      typeof parsed.orderBy !== 'object' ||
-      parsed.orderBy === null ||
-      Array.isArray(parsed.orderBy)
-    ) {
-      throw new DoNotDevError('Invalid cursor content', 'invalid-argument');
-    }
-    return parsed;
-  } catch (error) {
-    if (error instanceof DoNotDevError) throw error;
-    throw new DoNotDevError('Invalid cursor format', 'invalid-argument');
-  }
 }
 
 // G66: Validate field names — allow alphanumeric, underscore only. Reject prototype pollution vectors.
@@ -282,29 +249,23 @@ export function createSupabaseListEntities(
       // Pagination: keyset (cursor-based) or offset-based (legacy)
       let useKeysetPagination = false;
       if (startAfterCursor) {
-        // Keyset pagination (preferred)
+        // Keyset pagination (preferred): the rows after the cursor's (order value, then id)
         useKeysetPagination = true;
-        try {
-          const cursor = decodeCursor(startAfterCursor);
-
-          if (orderBy.length === 0) {
-            query = query.gt('id', cursor.id);
-          } else {
-            const firstOrderFieldApp = orderBy[0][0];
-            const firstOrderDirection = orderBy[0][1];
-            const orderColumnBackend = toBackendColumn(firstOrderFieldApp);
-            const cursorValue = cursor.orderBy[firstOrderFieldApp];
-            if (firstOrderDirection === 'asc') {
-              query = query.gte(orderColumnBackend, cursorValue);
-            } else {
-              query = query.lte(orderColumnBackend, cursorValue);
-            }
-          }
-        } catch (error) {
-          throw new DoNotDevError('Invalid cursor format', 'invalid-argument');
+        const cursor = decodeCursor(startAfterCursor);
+        if (orderBy.length === 0) {
+          query = query.gt('id', cursor.id);
+        } else {
+          const [firstOrderFieldApp, firstOrderDirection] = orderBy[0];
+          query = query.or(
+            keysetFilter(
+              toBackendColumn(firstOrderFieldApp),
+              firstOrderDirection === 'asc',
+              firstOrderFieldApp,
+              cursor
+            )
+          );
         }
-        // Apply limit (will filter cursor item after fetch)
-        query = query.limit(limit + 1); // Fetch one extra to check hasMore
+        query = query.limit(limit);
       } else if (startAfterId) {
         // Offset-based pagination (legacy)
         const offset = parseInt(startAfterId, 10);
@@ -328,27 +289,7 @@ export function createSupabaseListEntities(
       }
 
       // why: non-literal select string types rows as GenericStringError[]; rows are plain objects
-      let items = (rows || []) as unknown as Record<string, unknown>[];
-
-      // Filter out cursor item for keyset pagination.
-      // Note: items are still raw DB rows here (pre-normalization), so mapper.toBackendField
-      // is correct for accessing backend column values. entityMapper is used later for normalization.
-      if (useKeysetPagination && startAfterCursor && items.length > 0) {
-        try {
-          const cursor = decodeCursor(startAfterCursor);
-          items = items.filter((item) => {
-            if (orderBy.length === 0) {
-              return item.id !== cursor.id;
-            }
-            const firstOrderFieldApp = orderBy[0][0];
-            const cursorValue = cursor.orderBy[firstOrderFieldApp];
-            const itemValue = item[mapper.toBackendField(firstOrderFieldApp)];
-            return !(item.id === cursor.id && itemValue === cursorValue);
-          });
-        } catch {
-          // If cursor decode fails, continue with all items
-        }
-      }
+      const items = (rows || []) as unknown as Record<string, unknown>[];
 
       // Helper: Check if value is a Picture object
       const isPictureObject = (

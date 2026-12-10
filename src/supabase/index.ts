@@ -83,75 +83,14 @@ export type {
 // Jev (TypeSafe AI) client for Edge Functions
 export { callJev, JevError } from '../shared/ai/jev.js';
 export type { JevCallOptions, JevCallResult } from '../shared/ai/jev.js';
-// Chatbot sign-in claim (framework function `chatbot-claim`)
-export {
-  ChatClaimRequestSchema,
-  createChatClaimFunction,
-} from './ai/createChatClaimFunction.js';
-// Chatbot typed-text router (framework function `chatbot-route`)
-export { createChatRouteFunction } from './ai/createChatRouteFunction.js';
-export type { ChatRouteFunctionOptions } from './ai/createChatRouteFunction.js';
-export {
-  ChatRouteRequestSchema,
-  buildChatRouteRequest,
-  chatRouting,
-  routeChatText,
-} from '../shared/ai/chatRoute.js';
-export type { ChatRouteJev } from '../shared/ai/chatRoute.js';
-// Chatbot freestyle replies (framework function `chatbot-generate`)
-export { createChatGenerateFunction } from './ai/createChatGenerateFunction.js';
-export type { ChatGenerateFunctionOptions } from './ai/createChatGenerateFunction.js';
-export {
-  ChatGenerateRequestSchema,
-  buildChatGenerateCheck,
-  buildChatGenerateSystem,
-  generateChatReply,
-  renderChatGenerateStep,
-} from '../shared/ai/chatGenerate.js';
-export type {
-  ChatGenerateDeps,
-  ChatGenerateLLM,
-  ChatGenerateLLMReply,
-  ChatGenerateLLMRequest,
-  ChatGeneratePrompt,
-} from '../shared/ai/chatGenerate.js';
-// Chatbot knowledge base: answers (`chatbot-faq`), the app's feeder (`chatbot-knowledge`), the crawler (`chatbot-crawl`)
-export { createChatFaqFunction } from './ai/createChatFaqFunction.js';
-export type { ChatFaqFunctionOptions } from './ai/createChatFaqFunction.js';
-export { createChatKnowledgeFunction } from './ai/createChatKnowledgeFunction.js';
-export type { ChatKnowledgeFunctionOptions } from './ai/createChatKnowledgeFunction.js';
-export { createChatCrawlFunction, crawlChatFaq } from './ai/createChatCrawlFunction.js';
-export type { ChatCrawlFunctionOptions } from './ai/createChatCrawlFunction.js';
-export {
-  ChatFaqRequestSchema,
-  buildChatFaqRequest,
-  chatFaqEntries,
-  chatFaqMatch,
-  matchChatFaq,
-} from '../shared/ai/chatFaq.js';
-export {
-  chatKnowledgeHash,
-  parseChatFaqPage,
-  parseSitemap,
-  syncChatKnowledge,
-} from '../shared/ai/chatKnowledge.js';
-export type { ChatKnowledgeFeeder, ChatKnowledgeSourced } from '../shared/ai/chatKnowledge.js';
-// Chatbot scored proposals (framework function `chatbot-propose`)
-export { createChatProposeFunction } from './ai/createChatProposeFunction.js';
-export type { ChatProposeFunctionOptions } from './ai/createChatProposeFunction.js';
-export {
-  ChatProposeRefusedError,
-  ChatProposeRequestSchema,
-  buildChatProposeRequest,
-  chatProposeGroup,
-  proposeChatItems,
-  rankChatProposeItems,
-} from '../shared/ai/chatPropose.js';
-export type {
-  ChatProposeJev,
-  ChatProposeJevRequest,
-  ChatProposeScored,
-} from '../shared/ai/chatPropose.js';
+// AI capabilities (V2): the provider-free core, the `ai` function (MCP at `ai/mcp`), the stores
+export * from '../shared/ai/capabilities/index.js';
+export { createAIFunction } from './ai/createAIFunction.js';
+export type { AIFunctionOptions } from './ai/createAIFunction.js';
+export { createPostgresAIStores } from './ai/postgresStores.js';
+// The built-in capabilities (opt-in) and the `answer` built-in's model call through Anthropic
+export * from '../shared/ai/builtins/index.js';
+export { anthropicChatLLM, ANTHROPIC_API_KEY_ENV } from './ai/anthropic.js';
 
 // Email
 export { createEmailFunction } from './email/createEmailFunction.js';
@@ -189,11 +128,13 @@ export type {
 } from './crud/index.js';
 
 // Utils
+// Idempotency of writes through server functions: the rules, the Postgres store and its SQL
+export * from '../shared/idempotency/index.js';
 export {
-  checkIdempotency,
-  storeIdempotency,
-  cleanupExpiredIdempotency,
-} from './utils/idempotency.js';
+  IDEMPOTENCY_SQL,
+  POSTGRES_IDEMPOTENCY_LEASE_MS,
+  postgresIdempotencyKeys,
+} from '../shared/idempotency/postgres.js';
 export {
   checkRateLimitWithPostgres,
   isRateLimitBlocked,

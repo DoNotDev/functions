@@ -13,6 +13,13 @@
 
 import * as v from 'valibot';
 
+import { IDEMPOTENCY_KEY_HEADER } from '@donotdev/core/server';
+
+import {
+  idempotent,
+  readIdempotencyKey,
+} from '../../shared/idempotency/index.js';
+import { postgresIdempotencyKeys } from '../../shared/idempotency/postgres.js';
 import { createSupabaseHandler } from '../baseFunction.js';
 
 // =============================================================================
@@ -108,31 +115,48 @@ export function createSetCustomClaims(options: SetCustomClaimsOptions) {
         throw new Error(`Claim keys not allowed: ${disallowedKeys.join(', ')}`);
       }
 
-      // Get current app_metadata
-      const {
-        data: { user },
-        error: getUserError,
-      } = await ctx.supabaseAdmin.auth.admin.getUserById(ctx.uid);
-      if (getUserError || !user) {
-        throw new Error('User not found');
-      }
+      // One claims change per key (header, else body `idempotencyKey`): a retry replays the result
+      const key = readIdempotencyKey(
+        ctx.headers.get(IDEMPOTENCY_KEY_HEADER),
+        data
+      );
+      const keys = postgresIdempotencyKeys(ctx.supabaseAdmin);
+      return idempotent(
+        keys,
+        {
+          caller: ctx.uid,
+          operation: 'set_custom_claims',
+          key,
+          input: data.customClaims,
+        },
+        async () => {
+          // Get current app_metadata
+          const {
+            data: { user },
+            error: getUserError,
+          } = await ctx.supabaseAdmin.auth.admin.getUserById(ctx.uid);
+          if (getUserError || !user) {
+            throw new Error('User not found');
+          }
 
-      // Merge new claims with existing app_metadata
-      const existingClaims = (user.app_metadata ?? {}) as Record<
-        string,
-        unknown
-      >;
-      const updatedClaims = { ...existingClaims, ...data.customClaims };
+          // Merge new claims with existing app_metadata
+          const existingClaims = (user.app_metadata ?? {}) as Record<
+            string,
+            unknown
+          >;
+          const updatedClaims = { ...existingClaims, ...data.customClaims };
 
-      // Supabase merges app_metadata server-side. Send only allowed changes so a
-      // stale read cannot replay subscription/role over a concurrent trusted update.
-      const { error: updateError } =
-        await ctx.supabaseAdmin.auth.admin.updateUserById(ctx.uid, {
-          app_metadata: data.customClaims,
-        });
-      if (updateError) throw updateError;
+          // Supabase merges app_metadata server-side. Send only allowed changes so a
+          // stale read cannot replay subscription/role over a concurrent trusted update.
+          const { error: updateError } =
+            await ctx.supabaseAdmin.auth.admin.updateUserById(ctx.uid, {
+              app_metadata: data.customClaims,
+            });
+          if (updateError) throw updateError;
 
-      return { success: true, customClaims: updatedClaims };
+          return { success: true, customClaims: updatedClaims };
+        }
+      );
     },
     'user'
   );
