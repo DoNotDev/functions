@@ -25,7 +25,9 @@ import { BulkRequestSchema } from '@donotdev/core/server';
 import type {
   BulkRequest,
   BulkResponse,
+  Caller,
   Entity,
+  EntityAccessConfig,
   UserRole,
 } from '@donotdev/core/server';
 import { getFirebaseAdminFirestore } from '@donotdev/firebase/server';
@@ -37,9 +39,10 @@ import {
   transformFirestoreData,
   updateMetadata,
 } from '../../shared/index.js';
-import { writeDescriptorOf } from '../../shared/crud/access.js';
+import { entityOf, writeDescriptorOf } from '../../shared/crud/access.js';
 import { createBaseFunction } from '../baseFunction.js';
 import { CRUD_CONFIG } from '../config/constants.js';
+import { removeDeletedRowFiles, storesFiles } from './rowFiles.js';
 
 /**
  * Request type for the bulk endpoint. Identical to the wire schema; kept as a
@@ -48,18 +51,11 @@ import { CRUD_CONFIG } from '../config/constants.js';
 export type BulkEntityRequest = BulkRequest;
 
 /**
- * Per-operation access split. The three write access roles are passed
- * individually so the factory can enforce them independently when a request
- * mixes op kinds (e.g. only the delete bucket fails ACL).
+ * Per-operation audiences (an entity's `access.create` / `update` / `delete`), checked per
+ * bucket for the caller (`executeBulk`) so a request mixing op kinds is refused on the one
+ * that fails (e.g. only the delete bucket).
  */
-interface BulkAccess {
-  /** Minimum role to insert into the collection. */
-  create: UserRole;
-  /** Minimum role to update existing rows. */
-  update: UserRole;
-  /** Minimum role to delete rows. */
-  delete: UserRole;
-}
+type BulkAccess = Pick<EntityAccessConfig, 'create' | 'update' | 'delete'>;
 
 /**
  * Build the business-logic function consumed by {@link createBaseFunction}.
@@ -78,7 +74,8 @@ interface BulkAccess {
  * admin). The bulk is atomic and its response carries ids only, so the first refused row
  * rejects the whole request, nothing written: `permission-denied`,
  * `details { collection, op, reason, field?, rule? }`, message prefixed by the row
- * (`inserts[i]`, `updates[i]`, `deletes[i]`).
+ * (`inserts[i]`, `updates[i]`, `deletes[i]`). After the transaction, the deleted rows' files
+ * the caller may remove are removed (`removeDeletedRowFiles`, rowFiles.ts; a failure is logged).
  *
  * @internal
  *
@@ -87,7 +84,7 @@ interface BulkAccess {
  * const logic = bulkEntityLogicFactory('cars', createSchema, updateSchema, {
  *   create: 'user', update: 'user', delete: 'admin',
  * });
- * await logic({ inserts: [{ name: 'a' }] }, { uid: 'u', userRole: 'user', request: req });
+ * await logic({ inserts: [{ name: 'a' }] }, { uid: 'u', userRole: 'user', caller, request: req });
  * ```
  *
  * @version 0.2.0
@@ -104,13 +101,14 @@ export function bulkEntityLogicFactory(
   access: BulkAccess,
   entity?: Entity
 ) {
-  const descriptor = writeDescriptorOf(collection, entity);
+  const target = entityOf(collection, entity);
+  const descriptor = writeDescriptorOf(collection, target);
   return async function bulkEntityLogic(
     data: BulkEntityRequest,
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: request data is validated by the bulk schema before use; the callable payload type is erased here
-    context: { uid: string; userRole: UserRole; request: CallableRequest<any> }
+    context: { uid: string; userRole: UserRole; caller: Caller; request: CallableRequest<any> }
   ): Promise<BulkResponse> {
-    const { uid, userRole } = context;
+    const { uid, caller } = context;
 
     // `getFirebaseAdminFirestore()` / `.collection()` are lazy — resolved only
     // when a populated bucket forces `executeBulk` past its empty
@@ -134,8 +132,7 @@ export function bulkEntityLogicFactory(
       updateSchema,
       access,
       descriptor,
-      uid,
-      userRole,
+      caller,
       // Mint ids via Firestore's `doc()` — gives us stable ids across retry
       // of the transaction callback (Firestore may run it more than once).
       // Stored rows of the updated ids: their status decides each patch's schema.
@@ -166,7 +163,17 @@ export function bulkEntityLogicFactory(
       }),
       transact: async ({ inserts, updates, deletes }) => {
         const collectionRef = col();
-        return getFirebaseAdminFirestore().runTransaction(async (tx) => {
+        // The deleted rows' files are not keyed by the row: read them before they go (rowFiles.ts)
+        const deleting: Record<string, unknown>[] = [];
+        if (deletes.length > 0 && storesFiles(target)) {
+          const snapshots = await getFirebaseAdminFirestore().getAll(...deletes.map((id) => collectionRef.doc(id)));
+          for (const snapshot of snapshots) {
+            if (snapshot.exists) {
+              deleting.push({ ...transformFirestoreData(snapshot.data() as Record<string, unknown>), id: snapshot.id });
+            }
+          }
+        }
+        const result = await getFirebaseAdminFirestore().runTransaction(async (tx) => {
           const insertedIds: string[] = [];
           const updatedIds: string[] = [];
           const deletedIds: string[] = [];
@@ -188,6 +195,8 @@ export function bulkEntityLogicFactory(
 
           return { insertedIds, updatedIds, deletedIds };
         });
+        await removeDeletedRowFiles(target, deleting, caller);
+        return result;
       },
       audit: (event, { counts }) => {
         logger.info(event, {
@@ -219,7 +228,7 @@ export function bulkEntityLogicFactory(
  * @param collection - The Firestore collection name.
  * @param createSchema - Valibot schema to validate each insert payload.
  * @param updateSchema - Valibot schema to validate each update patch.
- * @param access - Required roles split per op kind.
+ * @param access - Audiences split per op kind (`access.create` / `update` / `delete`).
  * @param entity - Entity whose access and editable rules are checked; else the one registered for the collection (none: throws at creation)
  * @returns Firebase callable function returning a `BulkResponse`.
  * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
@@ -227,7 +236,7 @@ export function bulkEntityLogicFactory(
  * @throws {BulkCollisionError} When the same id appears in `updates`+`deletes`
  *   or `inserts`+`updates`. No writes are attempted.
  * @throws {DoNotDevError} `permission-denied` when the caller lacks the
- *   per-op role (e.g. includes deletes but has no delete access).
+ *   per-op audience (e.g. includes deletes but has no delete access).
  * @throws {DoNotDevError} `invalid-argument` when any insert fails
  *   `createSchema` or any update patch fails `updateSchema`. Transaction is
  *   not opened.
@@ -270,11 +279,8 @@ export const bulkEntity = (
   access: BulkAccess,
   entity?: Entity
 ): CallableFunction<BulkEntityRequest, Promise<BulkResponse>> => {
-  // The weakest role across the three ops is the function-level gate — a
-  // caller who can insert but not delete should still reach the handler so we
-  // can return a precise per-op permission-denied if they attempt a delete.
-  const requiredRole = weakestRole(access);
-
+  // Every caller reaches the handler: the per-bucket audiences (`executeBulk`) refuse, op by
+  // op, with a precise permission-denied
   return createBaseFunction(
     CRUD_CONFIG,
     BulkRequestSchema,
@@ -287,22 +293,6 @@ export const bulkEntity = (
       access,
       entity
     ),
-    requiredRole
+    'guest'
   );
 };
-
-/**
- * Returns the weakest (most-permissive) role across the three bulk op kinds.
- * Role hierarchy: `guest < user < admin < super`.
- *
- * @param access - Per-op roles.
- * @returns The role that satisfies at least one of the three ops.
- */
-function weakestRole(access: BulkAccess): UserRole {
-  const order: UserRole[] = ['guest', 'user', 'admin', 'super'];
-  const rank = (r: UserRole) => order.indexOf(r);
-  const min = [access.create, access.update, access.delete].reduce((a, b) =>
-    rank(a) <= rank(b) ? a : b
-  );
-  return min;
-}

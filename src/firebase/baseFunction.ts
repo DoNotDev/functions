@@ -19,12 +19,12 @@ import type {
 import * as v from 'valibot';
 
 import type { SecurityContext } from '@donotdev/core';
-import { hasRoleAccess } from '@donotdev/core/server';
-import type { ErrorCode, UserRole } from '@donotdev/core/server';
+import { guestCaller, hasRoleAccess } from '@donotdev/core/server';
+import type { Caller, ErrorCode, UserRole } from '@donotdev/core/server';
 
 import { FUNCTION_CONFIG } from './config/constants.js';
 import { handleError, DoNotDevError } from '../shared/errorHandling.js';
-import { getUserRole } from '../shared/utils.js';
+import { effectiveTier, getUserRole } from '../shared/utils.js';
 import { assertAuthenticated } from '../shared/utils/internal/auth.js';
 
 // Optional monitoring imports - only used when enabled
@@ -100,6 +100,32 @@ function getClientIp(request: CallableRequest<unknown>): string {
 }
 
 /**
+ * The core {@link Caller} of a Firebase callable: its ID token's role (`getUserRole`) and
+ * effective tier (the `subscription` custom claim while active and not past its end,
+ * `effectiveTier`); no tenant memberships (tenant rules refuse it: Firebase refuses such
+ * entities at deploy, `unenforceable`). No auth: a guest.
+ *
+ * @param auth - The callable's `request.auth`
+ * @param now - The time of the check (effective tier)
+ * @returns The caller
+ *
+ * @version 0.1.0
+ * @since 0.6.0
+ */
+export function callerOfAuth(
+  auth: { uid?: string; token?: Record<string, unknown> } | null | undefined,
+  now: Date = new Date()
+): Caller {
+  if (!auth?.uid) return guestCaller();
+  return {
+    uid: auth.uid,
+    role: getUserRole(auth),
+    tier: effectiveTier(auth.token?.subscription, now),
+    memberships: [],
+  };
+}
+
+/**
  * Base Firebase function that handles all common concerns
  * Users just provide their business logic
  *
@@ -109,7 +135,8 @@ function getClientIp(request: CallableRequest<unknown>): string {
  * @param config - Firebase function config (region, memory, etc.)
  * @param schema - Valibot schema for request validation
  * @param operation - Operation name for logging/metrics
- * @param businessLogic - The actual business logic to execute
+ * @param businessLogic - The actual business logic to execute: `uid` (`'guest'` without
+ *   auth), `userRole`, `caller` (the core caller of the access rules, {@link callerOfAuth})
  * @param requiredRole - Minimum role required (default: 'user' for backwards compatibility)
  *
  * @version 0.1.0
@@ -126,6 +153,7 @@ export function createBaseFunction<TRequest, TResponse>(
     context: {
       uid: string;
       userRole: UserRole;
+      caller: Caller;
       request: CallableRequest<TRequest>;
     }
   ) => Promise<TResponse>,
@@ -297,6 +325,7 @@ export function createBaseFunction<TRequest, TResponse>(
         const result = await businessLogic(validatedData, {
           uid,
           userRole,
+          caller: callerOfAuth(request.auth),
           request,
         });
 

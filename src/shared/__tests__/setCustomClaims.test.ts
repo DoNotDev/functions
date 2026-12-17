@@ -17,6 +17,9 @@ vi.mock('../../firebase/baseFunction.js', () => ({
 vi.mock('../../supabase/baseFunction.js', () => ({
   createSupabaseHandler: (_name: string, _schema: unknown, handler: unknown) => handler,
 }));
+vi.mock('../../supabase/serviceClient.js', () => ({
+  createAdminClient: () => ({ auth: { admin: { getUserById, updateUserById } } }),
+}));
 
 import { setCustomClaims } from '../../firebase/auth/setCustomClaims.js';
 import { createSetCustomClaims } from '../../supabase/auth/setCustomClaims.js';
@@ -49,7 +52,6 @@ for (const provider of ['firebase', 'supabase'] as const) {
       uid: 'user-1',
       headers: new Headers(),
       request: { rawRequest: { get: () => undefined } },
-      supabaseAdmin: { auth: { admin: { getUserById, updateUserById } } },
     };
 
     it.each(['subscription', 'role', 'tier', 'plan'])(

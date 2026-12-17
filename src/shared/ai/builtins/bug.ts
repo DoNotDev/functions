@@ -37,6 +37,7 @@ export interface BugOptions<P> {
  */
 export function bug<P = unknown>(o: BugOptions<P>): Capability<P> {
   return defineCapability({
+    framework: true,
     name: 'bug',
     when: o.when,
     inputSchema: v.object({

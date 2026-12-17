@@ -14,6 +14,7 @@ import * as v from 'valibot';
 import { createCustomerPortalSession } from '../../shared/billing/helpers/subscriptionManagement.js';
 import { initStripe } from '../../shared/billing/stripeClient.js';
 import { createSupabaseHandler } from '../baseFunction.js';
+import { createAdminClient } from '../serviceClient.js';
 import { createSupabaseAuthProvider } from '../helpers/authProvider.js';
 
 // =============================================================================
@@ -43,7 +44,7 @@ export function createCustomerPortal() {
     customerPortalSchema,
     async (data, ctx) => {
       initStripe(getStripeKey());
-      const authProvider = createSupabaseAuthProvider(ctx.supabaseAdmin);
+      const authProvider = createSupabaseAuthProvider(createAdminClient());
       return createCustomerPortalSession(
         data.userId,
         authProvider,

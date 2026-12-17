@@ -7,3 +7,5 @@ export { callJev, JevError } from './jev.js';
 export type { JevCallOptions, JevCallResult } from './jev.js';
 export * from './capabilities/index.js';
 export * from './builtins/index.js';
+export * from './admin/index.js';
+export * from './entities/index.js';

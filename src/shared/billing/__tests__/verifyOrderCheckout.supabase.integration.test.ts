@@ -9,14 +9,18 @@ import { logger } from '../../logger.js';
 import { verifyOrderCheckoutAlgorithm } from '../verifyOrderCheckout.js';
 import type { VerifyOrderCheckoutDependencies } from '../verifyOrderCheckout.js';
 
-vi.mock('@supabase/supabase-js', () => ({
-  createClient: () => ({
-    auth: { getUser: async (token: string) => ({
-      data: { user: token === 'valid' ? { id: 'owner', app_metadata: {} } : null },
-      error: null,
-    }) },
-  }),
-}));
+vi.mock('@supabase/supabase-js', () => ({ createClient: () => ({}) }));
+// The token is checked locally (`verifyAccessToken`): 'valid' is the owner's session, anything else is refused
+vi.mock('../../../supabase/caller.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../supabase/caller.js')>();
+  return {
+    ...actual,
+    verifyAccessToken: async (token: string) => {
+      if (token !== 'valid') throw new Error('invalid token');
+      return actual.sessionOfClaims({ sub: 'owner', app_metadata: {} });
+    },
+  };
+});
 vi.mock('../../logger.js', () => ({ logger: { warn: vi.fn() } }));
 
 const request = { sessionId: 'cs_private', billingConfigKey: 'shop' };

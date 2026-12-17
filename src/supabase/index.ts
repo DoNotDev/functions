@@ -21,6 +21,28 @@ export type {
   EdgeFunctionOptions,
 } from './edgeFunction.js';
 
+// Callers: every request runs as its caller; service privileges for system modules only
+export { effectiveTier } from '../shared/utils.js';
+export {
+  asCaller,
+  CALLER_TOKEN_TTL_SECONDS,
+  AUTH_ISSUER_ENV,
+  databaseRoleOf,
+  GUEST_CALLER,
+  GUEST_SESSION,
+  mintCallerToken,
+  SIGNING_JWK_ENV,
+  sessionOfClaims,
+  userRoleOf,
+  verifyAccessToken,
+  withMemberships,
+} from './caller.js';
+export type { CallerSession } from './caller.js';
+export { createAdminClient, SERVICE_CLIENT_MODULES } from './serviceClient.js';
+export { callerById } from './auth/databaseRole.js';
+export { SITE_KEY_HEADER, VISITOR_ID_HEADER, visitorOf, visitorSession } from './visitor.js';
+export type { SiteKeyResolver, VisitorOptions } from './visitor.js';
+
 // Helpers
 export { createSupabaseAuthProvider } from './helpers/authProvider.js';
 
@@ -87,10 +109,17 @@ export type { JevCallOptions, JevCallResult } from '../shared/ai/jev.js';
 export * from '../shared/ai/capabilities/index.js';
 export { createAIFunction } from './ai/createAIFunction.js';
 export type { AIFunctionOptions } from './ai/createAIFunction.js';
+export { createAIAdminFunction } from './ai/createAIAdminFunction.js';
+export type { AIAdminFunctionOptions } from './ai/createAIAdminFunction.js';
 export { createPostgresAIStores } from './ai/postgresStores.js';
 // The built-in capabilities (opt-in) and the `answer` built-in's model call through Anthropic
 export * from '../shared/ai/builtins/index.js';
+// The admin function's operations (publish, restore, approve / refuse, report reply, stats, capabilities)
+export * from '../shared/ai/admin/index.js';
 export { anthropicChatLLM, ANTHROPIC_API_KEY_ENV } from './ai/anthropic.js';
+// Entities as capabilities (search, get, aggregate, opt-in update) and their Supabase port
+export * from '../shared/ai/entities/index.js';
+export { supabaseEntityPort } from './ai/entityPort.js';
 
 // Email
 export { createEmailFunction } from './email/createEmailFunction.js';
@@ -109,7 +138,14 @@ export {
   createSupabaseDeleteEntity,
   createSupabaseListEntities,
   createSupabaseAggregateEntities,
+  createSupabaseBulkEntity,
+  createSupabaseUploadFunctions,
   createEntityStore,
+  crudTargetOf,
+  createRow,
+  readRow,
+  updateRow,
+  deleteRow,
 } from './crud/index.js';
 export { createSupabaseCrudFunctions } from './registerCrudFunctions.js';
 export type {
@@ -119,7 +155,14 @@ export type {
   DeleteEntityRequest,
   ListEntityRequest,
   AggregateEntityRequest,
-  ReferenceMetadata,
+  BulkEntityRequest,
+  RemoveUploadRequest,
+  SignedUpload,
+  UploadRequest,
+  CrudFunctionOptions,
+  CrudTarget,
+  ListEntityPage,
+  WriteActor,
   EntityStore,
   EntityStoreCondition,
   EntityStoreOperator,

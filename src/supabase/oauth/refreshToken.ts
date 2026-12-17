@@ -17,6 +17,7 @@ import {
 } from '@donotdev/core/server';
 
 import { createSupabaseHandler } from '../baseFunction.js';
+import { createAdminClient } from '../serviceClient.js';
 import type { SupabaseHandlerContext } from '../baseFunction.js';
 
 /** Cross-runtime env var access (Deno Edge Functions + Node tests) */
@@ -107,7 +108,7 @@ export function createRefreshToken() {
       };
 
       // Update connection in Supabase
-      const { error: updateError } = await ctx.supabaseAdmin
+      const { error: updateError } = await createAdminClient()
         .from('oauth_connections')
         .update({
           credentials,

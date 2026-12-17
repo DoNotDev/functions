@@ -12,6 +12,11 @@ vi.mock('../../baseFunction.js', () => ({
   ),
 }));
 
+const admin = vi.hoisted(() => ({ deleteUser: (_uid: string): Promise<{ error: unknown }> => Promise.resolve({ error: null }) }));
+vi.mock('../../serviceClient.js', () => ({
+  createAdminClient: () => ({ auth: { admin: { deleteUser: (uid: string) => admin.deleteUser(uid) } } }),
+}));
+
 import { createDeleteAccount } from '../deleteAccount.js';
 
 type Handler = (data: unknown, ctx: unknown) => Promise<unknown>;
@@ -22,11 +27,8 @@ function setup(deleteError: unknown = null) {
     order.push('deleteUser');
     return { error: deleteError };
   });
-  const ctx = {
-    uid: 'user-1',
-    userRole: 'user',
-    supabaseAdmin: { auth: { admin: { deleteUser } } },
-  };
+  admin.deleteUser = deleteUser;
+  const ctx = { uid: 'user-1', userRole: 'user' };
   return { ctx, deleteUser, order };
 }
 

@@ -16,6 +16,7 @@ import { hasRoleAccess, type StripeBackConfig } from '@donotdev/core/server';
 import { changeUserPlan } from '../../shared/billing/helpers/subscriptionManagement.js';
 import { initStripe } from '../../shared/billing/stripeClient.js';
 import { createSupabaseHandler } from '../baseFunction.js';
+import { createAdminClient } from '../serviceClient.js';
 import { createSupabaseAuthProvider } from '../helpers/authProvider.js';
 
 // =============================================================================
@@ -55,7 +56,7 @@ export function createChangePlan(billingConfig: StripeBackConfig) {
       }
 
       initStripe(getStripeKey());
-      const authProvider = createSupabaseAuthProvider(ctx.supabaseAdmin);
+      const authProvider = createSupabaseAuthProvider(createAdminClient());
       return changeUserPlan(
         data.userId,
         data.newPriceId,

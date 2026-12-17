@@ -5,19 +5,21 @@
  * @description The HTTP CRUD handlers serve clients. Server code that already holds
  * a Supabase client (usually the service role) reads and writes through this store
  * instead of raw `.from()` queries: entity field names in and out (snake_case
- * columns stay behind the field mapper), unknown fields rejected, and the
- * publication filter applied by default (the read rule of non-admin users:
- * draft / deleted rows and rows outside the read conditions `access.readWhen`
- * hidden, as the database policy hides them; the service role bypasses that
- * policy, so the store re-applies it on reads, `readFilterOf`).
+ * columns stay behind the field mapper), unknown fields rejected. The rows are the ones the
+ * client may read: pass a caller's client (`asCaller`, `ctx.supabaseCaller()`) and the
+ * database's rules decide; a system module passing the service-role client reads every row
+ * (drafts and deleted ones included: filter on `status` where that matters).
  *
- * No role or visibility masking: the caller is trusted server code. Writes are
+ * No role or visibility masking in code. Writes are
  * still validated: each insert row / patch against the schema of its resulting
  * status (the CRUD rules: `create`, `draft` or `update`; a patch reads the matched
- * rows first, their stored status counts), and the parse output is what is written.
+ * rows first, their stored status counts), and the parse output is what is written. Server
+ * code supplies every field: each required one is demanded, those a condition requires on the
+ * row included (CRUD rule 9, `writeSchemasFor` without a caller).
  * A caller-chosen insert `id` is kept. Insert and patch types come from the descriptor (`CreateInput`,
  * `DraftInput`, `UpdatePatch`: write classes `program`, `user`, `derived`).
- * Atomic multi-table writes stay in SQL functions (`client.rpc`).
+ * Atomic multi-table writes stay in SQL functions (`client.rpc`). A read-only view entity
+ * (`view`) reads like any entity; its writes are refused (`assertNotView`).
  *
  * @version 0.2.0
  * @since 0.5.0
@@ -28,12 +30,13 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 
 
 import {
+  assertNotView,
   createSchemas,
   describeEntity,
   prepareCreate,
   prepareRemove,
   prepareUpdate,
-  readFilterOf,
+  writeSchemasFor,
 } from '@donotdev/core/server';
 import type {
   AnyEntity,
@@ -47,7 +50,11 @@ import { applyWhereClause, createEntityAwareMapper } from '@donotdev/supabase/se
 import { writtenOf } from '../../shared/crud/written.js';
 import { DoNotDevError } from '../../shared/utils.js';
 
-/** Filter operators, same vocabulary as the list handler and the client CRUD. */
+/**
+ * Filter operators, same vocabulary as the list handler and the client CRUD. `contains`: the
+ * text column holds the value, any case (`ILIKE '%value%'`, its `\`, `%` and `_` escaped:
+ * `applyWhereClause` of `@donotdev/supabase`).
+ */
 export type EntityStoreOperator =
   | '=='
   | '!='
@@ -58,7 +65,8 @@ export type EntityStoreOperator =
   | 'in'
   | 'not-in'
   | 'array-contains'
-  | 'array-contains-any';
+  | 'array-contains-any'
+  | 'contains';
 
 /** `[field, operator, value]`; field is an entity field name. */
 export type EntityStoreCondition = readonly [string, EntityStoreOperator, unknown];
@@ -70,8 +78,6 @@ export interface EntityStoreQuery {
   select?: readonly string[];
   orderBy?: readonly (readonly [string, 'asc' | 'desc'])[];
   limit?: number;
-  /** Also return the rows the read rule hides from non-admins: draft / deleted, outside the read conditions (`access.readWhen`) (default false). */
-  includeHidden?: boolean;
 }
 
 /**
@@ -103,8 +109,8 @@ export interface EntityStore<Row, Insert = EntityStoreValues<Row>, Patch = Entit
   list(query?: EntityStoreQuery): Promise<Row[]>;
   /** The single row matching the query, or null; more than one row is an error. */
   find(query: EntityStoreQuery): Promise<Row | null>;
-  /** Row by id, or null (hidden rows only with `includeHidden`). */
-  get(id: string, options?: Pick<EntityStoreQuery, 'includeHidden' | 'select'>): Promise<Row | null>;
+  /** Row by id, or null. */
+  get(id: string, options?: Pick<EntityStoreQuery, 'select'>): Promise<Row | null>;
   /**
    * Validates and inserts rows (CRUD create rules, `prepareCreate`); returns them as
    * stored (database defaults and triggers applied). Unknown fields are logged, not
@@ -113,7 +119,7 @@ export interface EntityStore<Row, Insert = EntityStoreValues<Row>, Patch = Entit
    */
   insert(values: readonly Insert[]): Promise<Row[]>;
   /**
-   * Validates the patch against each row matching `where` (hidden rows included; CRUD
+   * Validates the patch against each row matching `where` (CRUD
    * update rules, `prepareUpdate` on each stored row), then updates those rows; returns
    * them as stored. Unknown fields are logged, not written.
    */
@@ -138,7 +144,8 @@ export interface Filterable {
   in(column: string, values: readonly unknown[]): this;
   not(column: string, operator: string, value: unknown): this;
   contains(column: string, value: unknown): this;
-  overlaps(column: string, value: unknown): this;
+  or(filters: string): this;
+  ilike(column: string, pattern: string): this;
 }
 
 /** Result of an awaited PostgREST query. */
@@ -166,7 +173,7 @@ interface Table {
 /**
  * Creates an entity-aware CRUD store for server code.
  *
- * @param client - Supabase client the store runs with (service role in Edge Functions)
+ * @param client - Supabase client the store runs with: a caller's (`asCaller`), or the service role in a system module
  * @param entity - Entity from `defineEntity()`; its collection is the table
  * @returns Store whose rows use the entity field names; writes validated per status
  * @throws DoNotDevError `invalid-argument` on an unknown field or a write that fails its schema
@@ -176,8 +183,8 @@ interface Table {
  * import { createEntityStore } from '@donotdev/functions/supabase';
  * import { productEntity } from 'entities';
  *
- * const products = createEntityStore(supabaseAdmin, productEntity);
- * // Published products only (draft / deleted hidden by default)
+ * const products = createEntityStore(ctx.supabaseCaller(), productEntity);
+ * // The products the caller may read
  * const rows = await products.list({ where: [['id', 'in', ids]], select: ['name', 'sku'] });
  * ```
  *
@@ -190,11 +197,11 @@ export function createEntityStore<E extends AnyEntity>(
 ): EntityStore<InferEntityRow<E>, EntityStoreInsert<E>, EntityStorePatch<E>> {
   type Row = InferEntityRow<E>;
   const schemas = createSchemas(entity);
+  const descriptor = describeEntity(entity);
   const fieldNames = Object.keys(entity.fields);
   const known = new Set(fieldNames);
   const mapper = createEntityAwareMapper(fieldNames);
   const table = entity.collection;
-  const descriptor = describeEntity(entity);
   const from = (): Table => client.from(table) as unknown as Table;
 
   const column = (field: string): string => {
@@ -215,14 +222,18 @@ export function createEntityStore<E extends AnyEntity>(
 
   const insertRow = (row: object): Record<string, unknown> => {
     const values = row as Record<string, unknown>;
-    const written = writtenOf(prepareCreate(schemas, values), table, 'insert');
+    const written = writtenOf(prepareCreate(writeSchemasFor(schemas, descriptor, { op: 'create', values }), values), table, 'insert');
     // The rules never write `id`: a caller-chosen id is kept.
     return toColumns(typeof values.id === 'string' ? { ...written, id: values.id } : written);
   };
 
   /** The patch as written to one stored row (CRUD update rules). */
   const patchFor = (patch: Record<string, unknown>, stored: Record<string, unknown>): Record<string, unknown> =>
-    writtenOf(prepareUpdate(schemas, { id: String(stored.id), patch, stored }), table, 'update');
+    writtenOf(
+      prepareUpdate(writeSchemasFor(schemas, descriptor, { op: 'update', values: patch, stored }), { id: String(stored.id), patch, stored }),
+      table,
+      'update'
+    );
 
   const fromRows = (data: unknown): Row[] => ((data ?? []) as Record<string, unknown>[]).map((row) => mapper.fromBackendRow(row) as Row);
 
@@ -233,20 +244,14 @@ export function createEntityStore<E extends AnyEntity>(
   const selectList = (select: readonly string[] | undefined): string =>
     select && select.length > 0 ? [...new Set(['id', ...select])].map(column).join(', ') : '*';
 
-  const filtered = (query: Query, where: readonly EntityStoreCondition[], includeHidden: boolean | undefined): Query => {
+  const filtered = (query: Query, where: readonly EntityStoreCondition[]): Query => {
     let q = query;
     for (const [field, operator, value] of where) q = applyWhereClause(q, column(field), operator, value);
-    // The read rule below admin (core/schemas crud/read): hidden statuses, read conditions now
-    if (!includeHidden) {
-      for (const clause of readFilterOf(descriptor, { role: 'user', uid: null }, new Date())) {
-        q = applyWhereClause(q, mapper.toBackendField(clause.field), clause.operator, clause.value);
-      }
-    }
     return q;
   };
 
   const list = async (query: EntityStoreQuery = {}): Promise<Row[]> => {
-    let q = filtered(from().select(selectList(query.select)), query.where ?? [], query.includeHidden);
+    let q = filtered(from().select(selectList(query.select)), query.where ?? []);
     for (const [field, direction] of query.orderBy ?? []) q = q.order(column(field), { ascending: direction === 'asc' });
     if (query.limit !== undefined) q = q.limit(query.limit);
     const { data, error } = await q;
@@ -266,6 +271,7 @@ export function createEntityStore<E extends AnyEntity>(
     get: (id, options) => find({ ...options, where: [['id', '==', id]] }),
 
     async insert(values) {
+      assertNotView(entity, 'create');
       if (values.length === 0) return [];
       const { data, error } = await from()
         .insert(values.map(insertRow))
@@ -275,29 +281,31 @@ export function createEntityStore<E extends AnyEntity>(
     },
 
     async update(where, patch) {
+      assertNotView(entity, 'update');
       if (where.length === 0) throw new DoNotDevError(`${entity.name}: update without a condition`, 'invalid-argument');
       const values = patch as Record<string, unknown>;
       // Each stored row gives the patch its status and a published draft its record.
-      const targets = await list({ where, includeHidden: true });
+      const targets = await list({ where });
       if (targets.length === 0) return [];
       let written: Record<string, unknown> = {};
       for (const row of targets) written = patchFor(values, row as Record<string, unknown>);
       // Only the validated rows: `where` again (concurrency guards) and their ids.
       const ids = targets.map((row) => (row as Record<string, unknown>).id);
-      const { data, error } = await filtered(from().update(toColumns(written)), [...where, ['id', 'in', ids]], true).select('*');
+      const { data, error } = await filtered(from().update(toColumns(written)), [...where, ['id', 'in', ids]]).select('*');
       if (error) fail('update', error);
       return fromRows(data);
     },
 
     async remove(where) {
+      assertNotView(entity, 'delete');
       if (where.length === 0) throw new DoNotDevError(`${entity.name}: remove without a condition`, 'invalid-argument');
-      const targets = await list({ where, includeHidden: true, select: ['id'] });
+      const targets = await list({ where, select: ['id'] });
       const first = targets[0] as Record<string, unknown> | undefined;
       if (!first) return;
       // CRUD rule 3 (core/schemas crud/update `prepareRemove`): the same patch for every row.
       const written = writtenOf(prepareRemove(schemas, String(first.id)), table, 'remove');
       const ids = targets.map((row) => (row as Record<string, unknown>).id);
-      const { error } = await filtered(from().update(toColumns(written)), [...where, ['id', 'in', ids]], true).select('id');
+      const { error } = await filtered(from().update(toColumns(written)), [...where, ['id', 'in', ids]]).select('id');
       if (error) fail('remove', error);
     },
   };

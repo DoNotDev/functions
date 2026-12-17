@@ -16,8 +16,15 @@ import type {
 } from 'firebase-functions/v2/https';
 import * as v from 'valibot';
 
-import { assertCanWrite, IDEMPOTENCY_KEY_HEADER, prepareUpdate, REMOVED_STATUS } from '@donotdev/core/server';
-import type { Entity, UserRole, UniqueKeyDefinition } from '@donotdev/core/server';
+import {
+  assertCanWrite,
+  createSchemas,
+  IDEMPOTENCY_KEY_HEADER,
+  prepareUpdate,
+  REMOVED_STATUS,
+  writeSchemasFor,
+} from '@donotdev/core/server';
+import type { Caller, Entity, UserRole, UniqueKeyDefinition } from '@donotdev/core/server';
 import { getFirebaseAdminFirestore } from '@donotdev/firebase/server';
 
 import {
@@ -25,8 +32,8 @@ import {
   transformFirestoreData,
 } from '../../shared/index.js';
 import { updateMetadata } from '../../shared/index.js';
-import { callerUid, writeDescriptorOf } from '../../shared/crud/access.js';
-import { writtenOf } from '../../shared/crud/written.js';
+import { entityOf, visibleRow, writeDescriptorOf } from '../../shared/crud/access.js';
+import { assertStoredRow, writtenOf } from '../../shared/crud/written.js';
 import { DoNotDevError } from '../../shared/utils.js';
 import { firestoreIdempotencyKeys } from '../../shared/idempotency/firestore.js';
 import {
@@ -149,13 +156,22 @@ async function checkUniqueKeysForUpdate(
  * Status rule: `prepareUpdate` (core/schemas crud/update). An update
  * entering a visible status (`updateCheck`, e.g. a draft published) is checked
  * whole: the merged document against the update schema (`validateWholeDocument`). The
- * parse output of the sent keys is written, never the raw payload.
+ * parse output of the sent keys is written, never the raw payload. A required field the
+ * caller does not supply is neither demanded by the whole check nor refused empty (CRUD rule 9,
+ * `writeSchemasFor` on the stored row). Firestore has no database `required` check, so the
+ * updated row (the stored row with the written values) must hold every required field outside
+ * a status that may hold an incomplete row (`assertStoredRow`, the twin of the Supabase CHECK): `invalid-argument`
+ * otherwise.
  *
  * Write check (`assertCanWrite`, core/schemas crud/access; the admin SDK bypasses the
  * database rules, so this is the only enforcement): the caller's role reaches
  * `access.update`; below admin the caller owns the stored row (`access.owners`); every sent
  * field that changes follows its `editable` rule on update. Refused with
  * `permission-denied`, `details { collection, op, reason, field?, rule? }`.
+ *
+ * The returned document (and the one an idempotent replay stores) holds the fields the
+ * caller's role sees (`visibleRow`, rule 9: `visibility`, `owner` fields on the caller's own
+ * document), as a get returns it.
  *
  * @param collection - The Firestore collection name
  * @param documentSchema - The update schema: validates `{ ...payload, id }` of a non-draft update (the whole merged document when it enters a visible status)
@@ -175,16 +191,20 @@ export function updateEntityLogicFactory(
   entity?: Entity
 ) {
   const descriptor = writeDescriptorOf(collection, entity);
+  const resolved = entityOf(collection, entity);
+  // why: the update schema carries the write rules; the visibility masking reads the read schema
+  const readSchema = createSchemas(resolved).get;
   return async function updateEntityLogic(
     data: UpdateEntityRequest,
     context: {
       uid: string;
       userRole: UserRole;
+      caller: Caller;
       request: CallableRequest<UpdateEntityRequest>;
     }
   ) {
     const { id, payload } = data;
-    const { uid, userRole } = context;
+    const { uid, caller } = context;
 
     // One update per key (header, else body `idempotencyKey`): a retry replays the result
     const key = readIdempotencyKey(context.request.rawRequest.get(IDEMPOTENCY_KEY_HEADER), data);
@@ -208,15 +228,20 @@ export function updateEntityLogicFactory(
 
       assertCanWrite(descriptor, {
         op: 'update',
-        role: userRole,
-        uid: callerUid(context),
+        caller,
         values: payload,
         stored: currentData,
       });
 
-      // CRUD update rules (core/schemas crud/update) on the stored row, as on the client.
+      // CRUD update rules (core/schemas crud/update) on the stored row, as on the client, on the
+      // caller's schemas: a required field it may not write is not demanded (CRUD rule 9).
       const prepared = prepareUpdate(
-        { draft: draftDocumentSchema, update: documentSchema },
+        writeSchemasFor({ draft: draftDocumentSchema, update: documentSchema }, descriptor, {
+          op: 'update',
+          caller,
+          values: payload,
+          stored: currentData,
+        }),
         { id, patch: payload, stored: currentData }
       );
       const isDraft = prepared.schemaKey === 'draft';
@@ -241,6 +266,8 @@ export function updateEntityLogicFactory(
 
       // The rules' `written` (parsed sent keys), never the raw payload.
       const written = writtenOf(prepared, collection, 'update');
+      // Firestore has no `required` CHECK: the updated row holds its required fields outside a status that may hold an incomplete row (`INCOMPLETE_STATUSES`)
+      assertStoredRow(descriptor, { ...currentData, ...written }, collection, 'update');
 
       // Normalize unique key fields to lowercase for case-insensitive storage
       const normalizedPayload =
@@ -266,7 +293,11 @@ export function updateEntityLogicFactory(
         ...updatedDoc.data(),
       });
 
-      return result;
+      // masked before `idempotent` stores it: a replay never holds a hidden field
+      return {
+        ...visibleRow(result, readSchema, caller),
+        id: updatedDoc.id,
+      };
     });
   };
 }

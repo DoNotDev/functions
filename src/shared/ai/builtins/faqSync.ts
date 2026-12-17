@@ -1,17 +1,18 @@
 // packages/functions/src/shared/ai/builtins/faqSync.ts
 
 /**
- * @fileoverview The `faqSync` built-in: the site's FAQ crawl into the faq store
- * @description One feeder, the site crawl (`sitemap`: every `FAQPage` JSON-LD question of the
- * sitemap's pages of its origin, the first `AI_FAQ.PAGES_MAX`, in the page's `<html lang>`, for
- * everyone). The app's own entries are not stored: `faq({ entries })` reads them live. Each run
- * gives the crawl's whole set: the store inserts new rows, updates rows whose hash changed, leaves
- * the rest and deletes the crawl's rows that vanished, atomically. Entries out of bounds, two with
- * one identity (language, key) or a page with questions and no language fail the run loudly:
- * nothing is written. Gated by the app's `when` (no framework
- * permission name). The page HTML is read as served: a FAQ rendered only in the browser is not seen.
+ * @fileoverview The site's FAQ crawl, and the faq entry schema the app's entries share
+ * @description The site crawl (`sitemap`: every `FAQPage` JSON-LD question of the sitemap's
+ * pages of its origin, the first `AI_FAQ.PAGES_MAX`, in the page's `<html lang>`, for everyone),
+ * run by the admin function's `faqSync` operation (`shared/ai/admin/operations.ts`): never a
+ * capability. The app's own entries are not stored: `faq({ entries })` reads them live
+ * ({@link FaqEntryInputSchema}). Each run gives the crawl's whole set: the store inserts new rows,
+ * updates rows whose hash changed, leaves the rest and deletes the crawl's rows that vanished,
+ * atomically. Entries out of bounds, two with one identity (language, key) or a page with
+ * questions and no language fail the run loudly: nothing is written. The page HTML is read as
+ * served: a FAQ rendered only in the browser is not seen.
  *
- * @version 0.1.0
+ * @version 0.2.0
  * @since 0.5.0
  * @author AMBROISE PARK Consulting
  */
@@ -19,10 +20,8 @@
 import * as v from 'valibot';
 
 import { AI_FAQ } from '@donotdev/core/server';
-import type { Action, When } from '@donotdev/core/server';
+import type { Action } from '@donotdev/core/server';
 
-import { defineCapability } from '../capabilities/define.js';
-import type { Capability } from '../capabilities/define.js';
 import { sha256Hex } from '../../idempotency/fingerprint.js';
 import type { FaqRow } from '../capabilities/stores.js';
 
@@ -51,18 +50,6 @@ export const FaqEntryInputSchema = v.object({
 /** One entry the app gives. */
 export type FaqEntryInput = v.InferInput<typeof FaqEntryInputSchema>;
 
-/** What `faqSync` needs from the app. */
-export interface FaqSyncOptions {
-  /** Who may run it (the app's admins): required, there is no framework permission. */
-  when: When;
-  /** The site's sitemap (or sitemap index); only pages of its origin are read. */
-  sitemap: string;
-  /** The HTTP client, injectable for tests. Default `fetch`. */
-  fetch?: typeof fetch;
-}
-
-const ResultSchema = v.object({ written: v.number(), unchanged: v.number(), deleted: v.number() });
-
 /**
  * The hash of everything a row stores but its identity: an unchanged entry is not written again.
  *
@@ -75,8 +62,14 @@ export function faqRowHash(row: Omit<FaqRow, 'hash'>): Promise<string> {
   );
 }
 
-/** The crawl's rows, checked: bounds (the table's CHECKs) and one row per identity. */
-async function toRows(
+/**
+ * The crawl's rows, checked: bounds (the table's CHECKs) and one row per identity.
+ *
+ * @param entries - The crawled entries
+ * @returns The rows with their hash
+ * @throws {Error} An entry out of bounds, two of one identity
+ */
+export async function toRows(
   entries: readonly (FaqEntryInput & { source?: string | null })[]
 ): Promise<FaqRow[]> {
   const seen = new Set<string>();
@@ -248,26 +241,3 @@ export async function crawlFaq(
   return entries;
 }
 
-/**
- * The `faqSync` built-in (see the file header): returns the crawl's counts.
- *
- * @param o - Its `when` (required) and the sitemap
- * @returns The capability
- * @throws {Error} A `sitemap` that is not a URL
- */
-export function faqSync<P = unknown>(o: FaqSyncOptions): Capability<P> {
-  new URL(o.sitemap);
-  const get = o.fetch ?? fetch;
-  return defineCapability({
-    name: 'faqSync',
-    when: o.when,
-    inputSchema: v.object({}),
-    outputSchema: v.object({ crawl: ResultSchema }),
-    // replaces whole sets (destructive), the same run twice changes nothing more (idempotent)
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
-    handler: async (_input, ctx) => {
-      const crawl = await ctx.stores.faq.sync('crawl', await toRows(await crawlFaq(get, o.sitemap)));
-      return { resultType: 'complete', structuredContent: { crawl } };
-    },
-  });
-}

@@ -80,6 +80,7 @@ describe('createFactResolver', () => {
       registry({
         orderCount: {
           type: 'number',
+          condition: 'fact.orderCount',
           resolve: async () => {
             throw new Error('db down');
           },
@@ -96,7 +97,7 @@ describe('createFactResolver', () => {
 
   it('a value of the wrong type is UNRESOLVED', async () => {
     const resolver = createFactResolver(
-      registry({ orderCount: { type: 'number', resolve: async () => '2' } }),
+      registry({ orderCount: { type: 'number', condition: 'fact.orderCount', resolve: async () => '2' } }),
       user,
       null
     );

@@ -2,15 +2,17 @@
 
 /**
  * @fileoverview Base Supabase Edge Function handler
- * @description Handles auth verification, request validation, and error responses
- * for Supabase Edge Functions. Mirrors the Firebase/Vercel base function pattern.
+ * @description Handles auth verification (the token checked locally, `verifyAccessToken`),
+ * request validation, and error responses for Supabase Edge Functions. The handler gets the
+ * caller (`principal`) and a client acting as it (`supabaseCaller`, `asCaller`), never the
+ * service role: that one serves only the rate-limit and metrics counters here. Mirrors the
+ * Firebase/Vercel base function pattern.
  *
  * @version 0.1.0
  * @since 0.5.0
  * @author AMBROISE PARK Consulting
  */
 
-import { createClient } from '@supabase/supabase-js';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import * as v from 'valibot';
 
@@ -23,6 +25,7 @@ import {
   rateLimitKey,
 } from '@donotdev/core/server';
 import type {
+  Caller,
   RequestCaller,
   RequestHeaderReader,
   UserRole,
@@ -31,6 +34,11 @@ import type {
 
 import { getDenoEnv } from '../shared/denoEnv.js';
 import { DoNotDevError, httpErrorOf } from '../shared/errorHandling.js';
+import { asCaller, GUEST_SESSION, verifyAccessToken } from './caller.js';
+import type { CallerSession } from './caller.js';
+import { createAdminClient } from './serviceClient.js';
+import { visitorOf } from './visitor.js';
+import type { VisitorOptions } from './visitor.js';
 import { recordOperationMetrics } from './utils/monitoring.js';
 import {
   checkRateLimitWithPostgres,
@@ -49,23 +57,31 @@ import type { RateLimitConfig } from './utils/rateLimiter.js';
  * @since 0.5.0
  */
 export interface SupabaseHandlerContext {
-  /** Authenticated user ID (from JWT verification); `GUEST_UID` for a guest (`options.guests`) */
+  /** Authenticated user ID (from the verified token); `GUEST_UID` for a guest (`options.guests`) */
   uid: string;
-  /** User role extracted from app_metadata.role; `'guest'` for a guest (`options.guests`) */
+  /** The caller's CRUD role (`principal.role`); `'guest'` for a guest or an anonymous session */
   userRole: UserRole;
   /** True when the caller has no user session (a guest, only with `options.guests`) */
   guest: boolean;
   /**
-   * Who called: the signed-in account (`uid`), or a guest's client IP (`getClientIp`). Key a
-   * per-caller counter with it (`rateLimitKey(operation, caller)`).
+   * Who called, for rate limits: the signed-in account (`uid`), or a guest's client IP
+   * (`getClientIp`). Key a per-caller counter with it (`rateLimitKey(operation, caller)`).
    */
   caller: RequestCaller;
-  /** Supabase admin client (service role — full access) */
-  supabaseAdmin: SupabaseClient;
   /**
-   * A Supabase client with the caller's own access, so row-level security decides what it reads:
-   * the caller's token for a signed-in caller, the project's anon key (`SUPABASE_ANON_KEY`) for a
-   * guest. Created on call.
+   * The caller the database enforces for: id, role, effective tier, `aal` (memberships on
+   * demand, `withMemberships`); the guest caller without a session.
+   */
+  principal: Caller;
+  /**
+   * The caller's session (`principal` and its `app_metadata`), what `asCaller` mints from.
+   */
+  session: CallerSession;
+  /**
+   * A Supabase client acting as the caller (`asCaller`: a short-lived token minted for it), so
+   * row policies, column grants and the write claim decide what it reads and writes. Created
+   * on first call, then reused. A handler that needs service privileges is a system module and
+   * imports `createAdminClient` itself.
    */
   supabaseCaller: () => SupabaseClient;
   /**
@@ -93,10 +109,37 @@ export interface SupabaseHandlerOptions {
    */
   guests?: { rateLimit: RateLimitConfig };
   /**
+   * Site visitors (needs `guests`): a guest call carrying a site key (`x-dndev-site-key`) runs
+   * as a visitor of the key's tenant (`visitorOf`: `principal.visitor`, a `dndev_visitor`
+   * client), counted per client IP (the guest limit) and per site (`visitors.rateLimit`). An
+   * unknown key is refused (401).
+   */
+  visitors?: VisitorOptions;
+  /**
    * Limit of a signed-in caller's calls, per account. Absent (default): the operation's entry of
    * `DEFAULT_RATE_LIMITS`, else its `api` limit.
    */
   rateLimit?: RateLimitConfig;
+}
+
+// =============================================================================
+// Caller role
+// =============================================================================
+
+/**
+ * Whether a signed-in caller of `userRole` passes an operation's `requiredRole` (`'guest'`:
+ * any signed-in role). The gate of every Supabase function (`createSupabaseHandler`) and of
+ * the AI entity port, before the operation's own row and field checks.
+ *
+ * @param userRole - The caller's role
+ * @param requiredRole - The operation's minimum role
+ * @returns True when the caller passes
+ *
+ * @version 0.1.0
+ * @since 0.5.0
+ */
+export function roleAllows(userRole: UserRole, requiredRole: UserRole): boolean {
+  return requiredRole === 'guest' || hasRoleAccess(userRole, requiredRole);
 }
 
 // =============================================================================
@@ -122,12 +165,14 @@ export interface SupabaseHandlerOptions {
  * import * as v from 'valibot';
  * import { createSupabaseHandler } from '@donotdev/functions/supabase';
  *
- * const schema = v.object({ userId: v.string() });
+ * const schema = v.object({ orderId: v.string() });
  *
- * export default createSupabaseHandler('delete-account', schema, async (data, ctx) => {
- *   await ctx.supabaseAdmin.auth.admin.deleteUser(data.userId);
+ * export default createSupabaseHandler('cancel-order', schema, async (data, ctx) => {
+ *   // as the caller: the database's rules decide
+ *   const { error } = await ctx.supabaseCaller().from('orders').update({ status: 'cancelled' }).eq('id', data.orderId);
+ *   if (error) throw error;
  *   return { success: true };
- * }, 'admin');
+ * });
  * ```
  *
  * @version 0.1.0
@@ -146,6 +191,9 @@ export function createSupabaseHandler<TReq, TRes>(
     throw new Error(
       `${operationName}: options.guests needs requiredRole 'guest' (got '${requiredRole}')`
     );
+  }
+  if (options?.visitors && !guests) {
+    throw new Error(`${operationName}: options.visitors needs options.guests`);
   }
   return async (req: Request): Promise<Response> => {
     try {
@@ -168,42 +216,39 @@ export function createSupabaseHandler<TReq, TRes>(
       const supabaseAdmin = createAdminClient();
 
       let caller: RequestCaller;
-      let userRole: UserRole;
+      let session: CallerSession;
       if (guestCall || token === null) {
         // Guest (`guests` set; a missing token without it was refused above): keyed by client IP
         caller = { kind: 'guest', ip: getClientIp(req.headers) };
-        userRole = 'guest';
+        let visitor: CallerSession | null = null;
+        if (options?.visitors) {
+          try {
+            visitor = await visitorOf(req.headers, options.visitors);
+          } catch {
+            return respond({ error: 'Unknown site key' }, 401);
+          }
+        }
+        session = visitor ?? GUEST_SESSION;
       } else {
-        // Verify JWT and extract user
-        const {
-          data: { user },
-          error: authError,
-        } = await supabaseAdmin.auth.getUser(token);
-        if (authError || !user) {
+        // The token checked locally against the project's keys (no call to Auth)
+        try {
+          session = await verifyAccessToken(token);
+        } catch {
           return respond({ error: 'Invalid or expired token' }, 401);
         }
-        caller = { kind: 'user', uid: user.id };
-
-        // Extract user role from app_metadata (Supabase stores custom claims here)
-        const appMetadata = (user.app_metadata ?? {}) as Record<
-          string,
-          unknown
-        >;
-        userRole = (appMetadata.role as UserRole) || 'user';
+        caller = { kind: 'user', uid: session.caller.uid ?? GUEST_UID };
 
         // Role-based access control ('guest': any signed-in role passes)
-        if (
-          requiredRole !== 'guest' &&
-          !hasRoleAccess(userRole, requiredRole)
-        ) {
+        if (!roleAllows(session.caller.role, requiredRole)) {
           return respond(
             {
-              error: `Access denied. Required role: ${requiredRole}, your role: ${userRole}`,
+              error: `Access denied. Required role: ${requiredRole}, your role: ${session.caller.role}`,
             },
             403
           );
         }
       }
+      const userRole = session.caller.role;
       const uid = caller.kind === 'user' ? caller.uid : GUEST_UID;
 
       // Rate limiting: per account for a signed-in caller, per client IP (the guest limit) for a guest
@@ -219,6 +264,18 @@ export function createSupabaseHandler<TReq, TRes>(
         security
       );
       if (limited) return limited;
+      // A site's visitors together: one counter per tenant
+      const site = session.caller.visitor;
+      if (site && options?.visitors) {
+        const siteLimited = await rateLimitCaller(
+          supabaseAdmin,
+          `${operationName}_site`,
+          { kind: 'guest', ip: site.tenantId },
+          options.visitors.rateLimit,
+          security
+        );
+        if (siteLimited) return siteLimited;
+      }
 
       // Parse and validate request body (at most MAX_BODY_BYTES)
       const read = await readJsonBody(req);
@@ -234,6 +291,7 @@ export function createSupabaseHandler<TReq, TRes>(
       const startTime = enableMetrics ? Date.now() : 0;
 
       // Execute business logic
+      let callerClient: SupabaseClient | null = null;
       let result: TRes;
       let error: Error | null = null;
       try {
@@ -242,14 +300,9 @@ export function createSupabaseHandler<TReq, TRes>(
           userRole,
           guest: caller.kind === 'guest',
           caller,
-          supabaseAdmin,
-          supabaseCaller: () =>
-            createClient(getEnvOrThrow('SUPABASE_URL'), getEnvOrThrow('SUPABASE_ANON_KEY'), {
-              auth: { autoRefreshToken: false, persistSession: false },
-              ...(caller.kind === 'user' && token !== null
-                ? { global: { headers: { Authorization: `Bearer ${token}` } } }
-                : {}),
-            }),
+          principal: session.caller,
+          session,
+          supabaseCaller: () => (callerClient ??= asCaller(session)),
           headers: req.headers,
         });
       } catch (handlerError) {
@@ -324,7 +377,8 @@ export function createSupabaseHandler<TReq, TRes>(
 export const MAX_BODY_BYTES = 1_048_576;
 
 /** Request headers a browser may send cross-origin to a framework function. */
-const CORS_ALLOWED_HEADERS = 'authorization, content-type, x-client-info, apikey, idempotency-key';
+const CORS_ALLOWED_HEADERS =
+  'authorization, content-type, x-client-info, apikey, idempotency-key, x-dndev-site-key, x-dndev-visitor';
 
 /**
  * An environment variable of the function (Deno, else Node), '' when unset.
@@ -340,12 +394,6 @@ export function getEnv(key: string, defaultValue: string = ''): string {
   return ('Deno' in globalThis ? getDenoEnv()?.get(key) : process.env[key]) || defaultValue;
 }
 
-function getEnvOrThrow(key: string): string {
-  const value = getEnv(key);
-  if (!value) throw new Error(`Missing environment variable: ${key}`);
-  return value;
-}
-
 /**
  * The CORS origin of every response: `ALLOWED_ORIGIN`, else `*`. The wildcard is the framework
  * default for pure-token-auth functions (no cookies); an app needing credentialed requests sets
@@ -355,27 +403,6 @@ function getEnvOrThrow(key: string): string {
  */
 function allowedOrigin(): string {
   return getEnv('ALLOWED_ORIGIN', '*');
-}
-
-/**
- * The service-role client of a request, from `SUPABASE_URL` and `SUPABASE_SECRET_KEY` (legacy
- * `SUPABASE_SERVICE_ROLE_KEY`).
- *
- * @returns The admin client
- * @throws {Error} A variable is missing
- *
- * @version 0.1.0
- * @since 0.5.0
- */
-export function createAdminClient(): SupabaseClient {
-  const secretKey = getEnv('SUPABASE_SECRET_KEY') || getEnv('SUPABASE_SERVICE_ROLE_KEY');
-  if (!secretKey)
-    throw new Error(
-      'Missing environment variable: SUPABASE_SECRET_KEY or SUPABASE_SERVICE_ROLE_KEY'
-    );
-  return createClient(getEnvOrThrow('SUPABASE_URL'), secretKey, {
-    auth: { autoRefreshToken: false, persistSession: false },
-  });
 }
 
 /**

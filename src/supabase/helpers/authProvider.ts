@@ -20,7 +20,9 @@ import type { BillingAuthProvider } from '@donotdev/core/server';
 
 /**
  * Create a BillingAuthProvider backed by Supabase Admin.
- * `app_metadata` is used as the equivalent of Firebase custom claims.
+ * `app_metadata` is used as the equivalent of Firebase custom claims. The user's database role
+ * (`auth.users.role`) follows by itself: the generated SQL sets it from `app_metadata` (role,
+ * effective tier) on every update of the user (trigger `dndev_set_user_role`).
  *
  * @param supabaseAdmin - Supabase client created with the service role key
  * @returns BillingAuthProvider compatible with shared billing helpers

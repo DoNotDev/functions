@@ -6,14 +6,24 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-const getUser = vi.fn();
 const listUsers = vi.fn();
+/** The role of the verified token's `app_metadata` (verification itself is `caller.ts`'s). */
+const token = vi.hoisted(() => ({ role: undefined as string | undefined }));
 
 vi.mock('@supabase/supabase-js', () => ({
   createClient: vi.fn(() => ({
-    auth: { getUser, admin: { listUsers } },
+    auth: { admin: { listUsers } },
   })),
 }));
+vi.mock('../../caller.js', async (importOriginal) => {
+  const real = await importOriginal<typeof import('../../caller.js')>();
+  return {
+    ...real,
+    verifyAccessToken: vi.fn(async () =>
+      real.sessionOfClaims({ sub: 'caller', app_metadata: token.role ? { role: token.role } : {} })
+    ),
+  };
+});
 
 import { createListAuthUsers } from '../listAuthUsers.js';
 
@@ -38,10 +48,7 @@ function request(): Request {
 }
 
 function caller(role?: string) {
-  getUser.mockResolvedValue({
-    data: { user: { id: 'caller', app_metadata: role ? { role } : {} } },
-    error: null,
-  });
+  token.role = role;
 }
 
 /** A GoTrue user; `n` makes ids unique. */
@@ -62,7 +69,6 @@ function page(users: unknown[]) {
 
 describe('createListAuthUsers', () => {
   beforeEach(() => {
-    getUser.mockReset();
     listUsers.mockReset();
     Object.assign(process.env, ENV);
     vi.spyOn(console, 'error').mockImplementation(() => {});

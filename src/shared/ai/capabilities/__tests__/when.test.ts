@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { FactValue, When } from '@donotdev/core/server';
 
-import { evaluateWhen, UNRESOLVED, validateWhen, whenFacts } from '../when';
+import { describeWhen, evaluateWhen, UNRESOLVED, validateWhen, whenFacts, whenHoldsFor, whenSettledFor } from '../when';
 import type { FactType } from '../when';
 
 const declared = new Map<string, FactType>([
@@ -98,5 +98,69 @@ describe('evaluateWhen', () => {
 
   it('whenFacts lists every named fact', () => {
     expect([...whenFacts({ all: [{ fact: 'a', op: 'truthy' }, { not: { fact: 'b', op: 'falsy' } }] })]).toEqual(['a', 'b']);
+  });
+});
+
+describe('whenHoldsFor (personas)', () => {
+  const ordersShown: When = { all: [{ fact: 'can:orders:view', op: 'truthy' }, { fact: 'orderCount', op: 'gt', value: 0 }] };
+
+  it('no condition holds for every preset', () => {
+    expect(whenHoldsFor(undefined, {})).toBe(true);
+  });
+
+  it('every named fact set: the same answer as a caller with those facts', () => {
+    expect(whenHoldsFor(ordersShown, { 'can:orders:view': true, orderCount: 2 })).toBe(true);
+    expect(whenHoldsFor(ordersShown, { 'can:orders:view': false, orderCount: 2 })).toBe(false);
+    expect(whenHoldsFor({ not: { fact: 'status', op: 'eq', value: null } }, { status: null })).toBe(false);
+  });
+
+  it('a named fact the preset leaves out: null (it depends on the caller), never a guess', () => {
+    expect(whenHoldsFor(ordersShown, { 'can:orders:view': true })).toBeNull();
+    // even where the set facts alone would decide: one rule, the caller's evaluation
+    expect(whenHoldsFor(ordersShown, { 'can:orders:view': false })).toBeNull();
+  });
+
+  it('a prototype name is not a set fact', () => {
+    expect(whenHoldsFor({ fact: 'constructor', op: 'truthy' }, {})).toBeNull();
+  });
+});
+
+describe('whenSettledFor (some facts set)', () => {
+  const ordersShown: When = { all: [{ fact: 'can:orders:view', op: 'truthy' }, { fact: 'orderCount', op: 'gt', value: 0 }] };
+
+  it('every named fact set: whenHoldsFor', () => {
+    expect(whenSettledFor(undefined, {})).toBe(true);
+    expect(whenSettledFor(ordersShown, { 'can:orders:view': true, orderCount: 2 })).toBe(true);
+    expect(whenSettledFor(ordersShown, { 'can:orders:view': false, orderCount: 2 })).toBe(false);
+  });
+
+  it('false when the set facts make it false whatever the others', () => {
+    expect(whenSettledFor(ordersShown, { 'can:orders:view': false })).toBe(false);
+    expect(whenSettledFor({ any: [{ fact: 'signedIn', op: 'truthy' }, { fact: 'role', op: 'eq', value: 'admin' }] }, { signedIn: false })).toBeNull();
+    expect(whenSettledFor({ not: { any: [{ fact: 'signedIn', op: 'truthy' }, { fact: 'orderCount', op: 'gt', value: 0 }] } }, { signedIn: true })).toBe(false);
+  });
+
+  it('never true with a fact left out: an unresolved fact makes the caller\'s condition false', () => {
+    expect(whenSettledFor(ordersShown, { 'can:orders:view': true })).toBeNull();
+    expect(whenSettledFor({ any: [{ fact: 'signedIn', op: 'truthy' }, { fact: 'orderCount', op: 'gt', value: 0 }] }, { signedIn: true })).toBeNull();
+  });
+});
+
+describe('describeWhen', () => {
+  it('writes a condition as one line, with the facts and values as the code names them', () => {
+    expect(describeWhen({ fact: 'can:pro', op: 'truthy' })).toBe('can:pro');
+    expect(describeWhen({ fact: 'can:signed-in', op: 'falsy' })).toBe('!can:signed-in');
+    expect(describeWhen({ fact: 'status', op: 'in', value: ['a', null] })).toBe('status in ["a",null]');
+    expect(
+      describeWhen({
+        all: [
+          { fact: 'can:pro', op: 'truthy' },
+          { any: [{ fact: 'orderCount', op: 'gt', value: 0 }, { fact: 'role', op: 'eq', value: 'vip' }] },
+        ],
+      })
+    ).toBe('can:pro and (orderCount > 0 or role = "vip")');
+    expect(describeWhen({ not: { all: [{ fact: 'a', op: 'truthy' }, { fact: 'b', op: 'lte', value: 3 }] } })).toBe(
+      'not (a and b <= 3)'
+    );
   });
 });

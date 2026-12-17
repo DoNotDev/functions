@@ -3,12 +3,17 @@
 /**
  * @fileoverview The AI stores on Postgres (Supabase adapter)
  * @description `AIStores` over the `ai_*` tables of `@donotdev/ai/entities` (`AI_STORAGE`), with
- * the service-role client (the tables are server-only: no API role reads or writes them). Every
- * rule that must be atomic runs in one SQL statement or one guarded SQL function: context open
- * (resume, adoption, new) and check, turn numbering (with the context's last act), idempotency keys (the framework's
- * `idempotency` table, `shared/idempotency/postgres.ts`), task transitions (compare-and-set
- * `UPDATE … WHERE task_status = <from>`), faq reads filtered on the caller's permissions in SQL,
- * the feeders' atomic sync (`ai_faq_read`, `ai_faq_sync`) and the turn counts (`ai_turn_stats`).
+ * the service-role client (the server's writes; the app's admins read and edit some rows through
+ * the generated CRUD, never through these stores). Every rule that must be atomic runs in one SQL
+ * statement or one guarded SQL function: context open (resume, adoption, new) and check, turn
+ * numbering (with the context's last act), idempotency keys (the framework's `idempotency`
+ * table, `shared/idempotency/postgres.ts`), task transitions (compare-and-set
+ * `UPDATE … WHERE task_status = <from>`), faq reads of the live entries filtered on the caller's
+ * permissions in SQL, the crawl's atomic sync (`ai_faq_read`, `ai_faq_sync`), the turn counts
+ * (`ai_turn_stats`, `ai_turn_unanswered`), an unanswered question flagged handled on its turns
+ * (`ai_turn_unanswered_handled`) and the publish with its version (`ai_bot_publish`). An admin's
+ * test turn (`AITurn.test`) is logged like any turn and left out of the counts and History (the
+ * SQL functions, the conversations view and the History read).
  * Rows read back are validated: a row the code cannot read is an error, never a default.
  *
  * @version 0.1.0
@@ -24,31 +29,36 @@ import {
   AI_FAQ_FEEDERS,
   AI_LIMITS,
   AI_REPORT_KINDS,
+  AI_REPORT_STATUSES,
+  AI_ROUTER_OUTCOMES,
   AI_STORAGE,
+  AI_TASK_STATUSES,
   CHAT_RATINGS,
+  DEFAULT_BOT_SETTINGS,
+  DEFAULT_PRIVATE_UPLOAD_BUCKET,
+  HIDDEN_STATUSES,
+  PrivateFileAssetSchema,
   UUID_PATTERN,
 } from '@donotdev/core/server';
-import type { ChatTurnMessage } from '@donotdev/core/server';
+import { keysetFilter } from '@donotdev/supabase/server';
 
-import { BotSettingsSchema } from '../../shared/ai/builtins/admin.js';
-import { DEFAULT_BOT_SETTINGS } from '../../shared/ai/capabilities/stores.js';
+import { BotSettingsSchema, ChatTurnMessageSchema } from '../../shared/ai/admin/schemas.js';
 import type {
   AIConversation,
   AIReport,
   AIStores,
   AITask,
-  AITurnRow,
   BotSettings,
   BotSettingsRecord,
   FaqEntry,
 } from '../../shared/ai/capabilities/stores.js';
+import { sha256Base64Url } from '../../shared/ai/capabilities/files.js';
 import type { PageRequest } from '../../shared/ai/capabilities/paging.js';
-import { keysetFilter } from '../../shared/crud/cursor.js';
 import { postgresIdempotencyKeys } from '../../shared/idempotency/postgres.js';
 
 const UUID = new RegExp(UUID_PATTERN);
 
-const TASK_STATUS = v.picklist(['working', 'input_required', 'completed', 'failed', 'cancelled']);
+const TASK_STATUS = v.picklist(AI_TASK_STATUSES);
 
 /** A task row as the stores read it. */
 function toTask(row: unknown): AITask {
@@ -121,57 +131,26 @@ const MessageRowSchema = v.object({
   rating: v.nullable(v.picklist(CHAT_RATINGS)),
 });
 
-/** The discriminating keys of a stored `message`: a call's result, a route's result, an error body. */
-const TurnMessageKeys = v.union([
-  v.looseObject({ resultType: v.picklist(['complete', 'input_required', 'task']) }),
-  v.looseObject({ outcome: v.string() }),
-  v.object({ error: v.string(), code: v.string() }),
-]);
-
-/**
- * A turn's `message` as `ai_turn_append` stored it (`ChatTurnMessage`), checked by its
- * discriminating keys; the rest is the server's own answer as it was sent.
- */
-const TurnMessageSchema = v.custom<ChatTurnMessage>((value) => v.is(TurnMessageKeys, value));
-
 /** A message of the conversation as `recent` reads it. */
 const RecentRowSchema = v.object({
   seq: v.number(),
   at: v.string(),
   text: v.nullable(v.string()),
   capability: v.nullable(v.string()),
-  message: TurnMessageSchema,
+  message: ChatTurnMessageSchema,
   rating: v.nullable(v.picklist(CHAT_RATINGS)),
-});
-
-const TurnRowSchema = v.object({
-  context_id: v.string(),
-  seq: v.number(),
-  at: v.string(),
-  kind: v.picklist(['call', 'route']),
-  capability: v.nullable(v.string()),
-  created_by_id: v.nullable(v.string()),
-  actor: v.nullable(v.string()),
-  language: v.string(),
-  http_status: v.number(),
-  result_type: v.nullable(v.picklist(['complete', 'input_required', 'task'])),
-  code: v.nullable(v.string()),
-  outcome: v.nullable(v.picklist(['clarify', 'offtopic', 'abuse', 'blocked', 'unavailable'])),
-  rating: v.nullable(v.picklist(CHAT_RATINGS)),
-  text: v.nullable(v.string()),
-  reply: v.nullable(v.string()),
-  message: v.nullable(TurnMessageSchema),
 });
 
 const StatsSchema = v.object({
   conversations: v.number(),
   calls: v.number(),
   routes: v.number(),
+  errors: v.number(),
   ratingsUp: v.number(),
   ratingsDown: v.number(),
   capabilities: v.array(v.object({ capability: v.string(), calls: v.number(), errors: v.number() })),
   outcomes: v.array(
-    v.object({ outcome: v.picklist(['clarify', 'offtopic', 'abuse', 'blocked', 'unavailable']), count: v.number() })
+    v.object({ outcome: v.picklist(AI_ROUTER_OUTCOMES), count: v.number() })
   ),
 });
 
@@ -186,14 +165,29 @@ const FaqStoredRowSchema = v.object({
   source: v.nullable(v.string()),
 });
 
+const UnansweredSchema = v.array(
+  v.object({ text: v.string(), count: v.number(), lastAt: v.string(), contextId: v.string(), language: v.string() })
+);
+
+/** How many turns `ai_turn_unanswered_handled` flagged (an SQL integer). */
+const HandledCountSchema = v.pipe(v.number(), v.integer(), v.minValue(0));
+
+const VersionRecordRowSchema = v.object({
+  id: v.string(),
+  note: v.string(),
+  author: v.nullable(v.string()),
+  published_at: v.string(),
+  settings: BotSettingsSchema,
+});
+
+/** The CRUD statuses the bot never serves (`HIDDEN_STATUSES`), as a PostgREST `in` list. */
+const HIDDEN_LIST = `(${HIDDEN_STATUSES.join(',')})`;
+
 const BotRowSchema = v.object({
   draft: BotSettingsSchema,
   published: v.nullable(BotSettingsSchema),
   published_at: v.nullable(v.string()),
 });
-
-/** The unique violation SQLSTATE: an editor entry whose identity another feeder holds. */
-const UNIQUE_VIOLATION = '23505';
 
 const ReportRowSchema = v.object({
   id: v.string(),
@@ -204,9 +198,13 @@ const ReportRowSchema = v.object({
   email: v.nullable(v.string()),
   text: v.string(),
   purchase: v.nullable(v.string()),
+  purchase_title: v.nullable(v.string()),
+  items: v.nullable(v.string()),
+  reason: v.nullable(v.string()),
+  photos: v.nullable(v.array(PrivateFileAssetSchema)),
   page: v.nullable(v.string()),
   app_version: v.nullable(v.string()),
-  report_status: v.picklist(['open', 'replied']),
+  report_status: v.picklist(AI_REPORT_STATUSES),
   created_at: v.string(),
   reply: v.nullable(v.string()),
   replied_at: v.nullable(v.string()),
@@ -224,6 +222,14 @@ function toReport(row: unknown): AIReport {
     email: r.email,
     text: r.text,
     purchase: r.purchase,
+    purchaseTitle: r.purchase_title,
+    items: r.items,
+    reason: r.reason,
+    photos: (r.photos ?? []).map(({ mimeType, uploadedAt, ...file }) => ({
+      ...file,
+      ...(mimeType ? { mimeType } : {}),
+      ...(uploadedAt ? { uploadedAt } : {}),
+    })),
     page: r.page,
     appVersion: r.app_version,
     status: r.report_status,
@@ -231,6 +237,15 @@ function toReport(row: unknown): AIReport {
     reply: r.reply,
     repliedAt: r.replied_at,
   };
+}
+
+/**
+ * Whether a storage error says no object is at the path (`StorageApiError`: the HTTP status, or
+ * the API's own `statusCode` when it answers 400).
+ */
+function isNotFound(error: { message: string }): boolean {
+  const { status, statusCode } = error as { status?: unknown; statusCode?: unknown };
+  return status === 404 || statusCode === '404';
 }
 
 /** Throws a database error with the operation named (fail loud: the call answers 500). */
@@ -247,6 +262,8 @@ function check<T>(what: string, result: { data: T; error: { message: string } | 
  * @returns The stores
  */
 export function createPostgresAIStores(admin: SupabaseClient, bot: string): AIStores {
+  /** The private uploads bucket: a call's files (`FileStore`, `files.ts`). */
+  const uploads = () => admin.storage.from(DEFAULT_PRIVATE_UPLOAD_BUCKET);
   const idleSeconds = Math.round(AI_LIMITS.GUEST_CONTEXT_IDLE_MS / 1000);
   /** The bot's draft and published settings (never edited: the defaults as draft). */
   const readSettings = async (): Promise<BotSettingsRecord> => {
@@ -258,19 +275,23 @@ export function createPostgresAIStores(admin: SupabaseClient, bot: string): AISt
     const r = v.parse(BotRowSchema, row);
     return { draft: r.draft, published: r.published, publishedAt: r.published_at };
   };
-  /** The bot's conversations (of `sub` when given; with a thumbs-down answer when `rating` is `down`), newest first. */
-  const readConversations = async (
-    page: PageRequest,
-    sub: string | null,
-    rating?: 'down'
-  ): Promise<AIConversation[]> => {
+  /** The account's conversations of the bot, newest first (`history`). */
+  const readConversations = async (page: PageRequest, sub: string): Promise<AIConversation[]> => {
     let query = admin
       .from(AI_STORAGE.CONVERSATIONS)
       .select('context_id, created_by_id, started_at, last_at, turns, routes, ratings_up, ratings_down')
-      .eq('bot', bot);
-    if (sub !== null) query = query.eq('created_by_id', sub);
-    if (rating) query = query.gt('ratings_down', 0);
-    if (page.after) query = query.or(keysetFilter('last_at', false, 'lastAt', page.after, 'context_id'));
+      .eq('bot', bot)
+      .eq('created_by_id', sub);
+    if (page.after) query = query.or(
+        keysetFilter(
+          [
+            { column: 'last_at', key: 'lastAt', ascending: false },
+            { column: 'context_id', ascending: true },
+          ],
+          page.after,
+          'context_id'
+        )
+      );
     const rows = check(
       'reading conversations',
       await query.order('last_at', { ascending: false }).order('context_id').limit(page.limit)
@@ -401,6 +422,8 @@ export function createPostgresAIStores(admin: SupabaseClient, bot: string): AISt
             .eq('bot', bot)
             .eq('created_by_id', sub)
             .in('context_id', summaries.map((c) => c.contextId))
+            // live turns only: a test turn (null before the column: live) is never History
+            .not('test', 'is', true)
             .or('text.not.is.null,reply.not.is.null')
             .order('seq', { ascending: true })
         );
@@ -414,46 +437,31 @@ export function createPostgresAIStores(admin: SupabaseClient, bot: string): AISt
             .map(({ at, seq, text, reply, rating }) => ({ at, seq, text, reply, rating })),
         }));
       },
-      conversations: (page, rating) => readConversations(page, null, rating),
-      async conversation(contextId, page): Promise<AITurnRow[]> {
-        if (!UUID.test(contextId)) return [];
-        let query = admin
-          .from(AI_STORAGE.TURNS)
-          .select(
-            'context_id, seq, at, kind, capability, created_by_id, actor, language, http_status, result_type, code, outcome, rating, text, reply, message'
-          )
-          .eq('bot', bot)
-          .eq('context_id', contextId);
-        if (page.after) query = query.or(keysetFilter('seq', true, 'seq', page.after, 'seq'));
-        const rows = check('reading a conversation', await query.order('seq', { ascending: true }).limit(page.limit));
-        return (rows ?? []).map((row) => {
-          const t = v.parse(TurnRowSchema, row);
-          return {
-            contextId: t.context_id,
-            seq: t.seq,
-            at: t.at,
-            kind: t.kind,
-            capability: t.capability,
-            sub: t.created_by_id,
-            actor: t.actor,
-            language: t.language,
-            status: t.http_status,
-            resultType: t.result_type,
-            code: t.code,
-            ...(t.outcome ? { outcome: t.outcome } : {}),
-            rating: t.rating,
-            text: t.text,
-            reply: t.reply,
-            message: t.message,
-          };
-        });
-      },
-      async stats(since) {
+      async stats(since, until) {
         const result: unknown = check(
           'counting the turns',
-          await admin.rpc(AI_STORAGE.TURN_STATS, { p_bot: bot, p_since: since })
+          await admin.rpc(AI_STORAGE.TURN_STATS, { p_bot: bot, p_since: since, p_until: until })
         );
         return v.parse(StatsSchema, result);
+      },
+      async unanswered(since, until, limit) {
+        const result: unknown = check(
+          'grouping the unanswered texts',
+          await admin.rpc(AI_STORAGE.TURN_UNANSWERED, {
+            p_bot: bot,
+            p_since: since,
+            p_until: until,
+            p_limit: limit,
+          })
+        );
+        return v.parse(UnansweredSchema, result);
+      },
+      async markHandled(text, language) {
+        const marked: unknown = check(
+          'flagging an unanswered question handled',
+          await admin.rpc(AI_STORAGE.TURN_UNANSWERED_HANDLED, { p_bot: bot, p_text: text, p_language: language })
+        );
+        return v.parse(HandledCountSchema, marked);
       },
     },
     idempotency: postgresIdempotencyKeys(admin),
@@ -486,20 +494,6 @@ export function createPostgresAIStores(admin: SupabaseClient, bot: string): AISt
           await admin.from(AI_STORAGE.TASKS).select('*').eq('id', taskId).eq('bot', bot).maybeSingle()
         );
         return row === null ? null : toTask(row);
-      },
-      async pending(at, page) {
-        let query = admin
-          .from(AI_STORAGE.TASKS)
-          .select('*')
-          .eq('bot', bot)
-          .eq('task_status', 'working')
-          .gt('expires_at', at);
-        if (page.after) query = query.or(keysetFilter('created_at', false, 'createdAt', page.after));
-        const rows = check(
-          'reading pending tasks',
-          await query.order('created_at', { ascending: false }).order('id').limit(page.limit)
-        );
-        return (rows ?? []).map(toTask);
       },
       async transition(taskId, from, to) {
         if (!UUID.test(taskId)) return false;
@@ -537,57 +531,26 @@ export function createPostgresAIStores(admin: SupabaseClient, bot: string): AISt
         );
         return v.parse(FaqSyncSchema, result);
       },
-      async list(language, page) {
+      async list({ language, key }, page) {
         let query = admin
           .from(AI_STORAGE.FAQ)
           .select('language, key, question, answer, permission, actions, feeder, source')
-          .eq('bot', bot);
+          .eq('bot', bot)
+          .not('status', 'in', HIDDEN_LIST);
         if (language !== null) query = query.eq('language', language);
-        if (page.after) query = query.or(keysetFilter('language', true, 'language', page.after, 'key'));
+        if (key !== null) query = query.eq('key', key);
+        if (page.after) query = query.or(
+            keysetFilter(
+              [
+                { column: 'language', ascending: true },
+                { column: 'key', ascending: true },
+              ],
+              page.after,
+              'key'
+            )
+          );
         const rows = check('listing faq entries', await query.order('language').order('key').limit(page.limit));
         return v.parse(v.array(FaqStoredRowSchema), rows ?? []);
-      },
-      async save(row) {
-        const values = {
-          question: row.question,
-          answer: row.answer,
-          permission: row.permission,
-          actions: row.actions,
-        };
-        const updated = check(
-          'saving a faq entry',
-          await admin
-            .from(AI_STORAGE.FAQ)
-            .update(values)
-            .eq('bot', bot)
-            .eq('language', row.language)
-            .eq('key', row.key)
-            .eq('feeder', 'editor')
-            .select('id')
-        );
-        if (updated?.length === 1) return true;
-        // no editor entry of that identity: a new one, refused by the identity index when
-        // another feeder holds it
-        const { error } = await admin
-          .from(AI_STORAGE.FAQ)
-          .insert({ bot, feeder: 'editor', language: row.language, key: row.key, ...values });
-        if (error?.code === UNIQUE_VIOLATION) return false;
-        if (error) throw new Error(`[ai] saving a faq entry failed: ${error.message}`);
-        return true;
-      },
-      async remove(language, key) {
-        const rows = check(
-          'deleting a faq entry',
-          await admin
-            .from(AI_STORAGE.FAQ)
-            .delete()
-            .eq('bot', bot)
-            .eq('language', language)
-            .eq('key', key)
-            .eq('feeder', 'editor')
-            .select('id')
-        );
-        return rows?.length === 1;
       },
     },
     reports: {
@@ -605,6 +568,10 @@ export function createPostgresAIStores(admin: SupabaseClient, bot: string): AISt
               email: report.email,
               text: report.text,
               purchase: report.purchase,
+              purchase_title: report.purchaseTitle,
+              items: report.items,
+              reason: report.reason,
+              photos: report.photos,
               page: report.page,
               app_version: report.appVersion,
               report_status: 'open',
@@ -636,15 +603,44 @@ export function createPostgresAIStores(admin: SupabaseClient, bot: string): AISt
         );
         return rows?.length === 1;
       },
-      async list(status, page) {
-        let query = admin.from(AI_STORAGE.REPORTS).select('*').eq('bot', bot);
-        if (status !== null) query = query.eq('report_status', status);
-        if (page.after) query = query.or(keysetFilter('created_at', false, 'createdAt', page.after));
-        const rows = check(
-          'listing reports',
-          await query.order('created_at', { ascending: false }).order('id').limit(page.limit)
-        );
-        return (rows ?? []).map(toReport);
+      async openCount() {
+        const { count, error } = await admin
+          .from(AI_STORAGE.REPORTS)
+          .select('id', { count: 'exact', head: true })
+          .eq('bot', bot)
+          .eq('report_status', 'open');
+        if (error) throw new Error(`[ai] counting open reports failed: ${error.message}`);
+        if (count === null) throw new Error('[ai] counting open reports returned no count');
+        return count;
+      },
+    },
+    files: {
+      async signUpload(path) {
+        const { data, error } = await uploads().createSignedUploadUrl(path);
+        if (error) throw new Error(`[ai] signing an upload failed: ${error.message}`);
+        return data.signedUrl;
+      },
+      async stat(path) {
+        const { data, error } = await uploads().info(path);
+        if (error) {
+          if (isNotFound(error)) return null;
+          throw new Error(`[ai] reading an upload failed: ${error.message}`);
+        }
+        if (typeof data.size !== 'number' || typeof data.contentType !== 'string')
+          throw new Error('[ai] reading an upload returned no size or type');
+        return { size: data.size, mimeType: data.contentType };
+      },
+      async sha256(path) {
+        const { data, error } = await uploads().download(path);
+        if (error) {
+          if (isNotFound(error)) return null;
+          throw new Error(`[ai] reading an upload failed: ${error.message}`);
+        }
+        return sha256Base64Url(new Uint8Array(await data.arrayBuffer()));
+      },
+      async remove(paths) {
+        const { error } = await uploads().remove([...paths]);
+        if (error) throw new Error(`[ai] removing an upload failed: ${error.message}`);
       },
     },
     settings: {
@@ -660,27 +656,49 @@ export function createPostgresAIStores(admin: SupabaseClient, bot: string): AISt
       },
       read: readSettings,
       async saveDraft(draft) {
-        check(
-          'saving the bot draft',
-          await admin.from(AI_STORAGE.BOTS).upsert({ bot, draft }, { onConflict: 'bot' })
-        );
-      },
-      async publish(at) {
-        const { draft } = await readSettings();
+        // the bot's unique key is an expression index (lower(bot), partial): no ON CONFLICT
+        // target matches it, so update, else insert (a concurrent first save fails loud on it)
         const rows = check(
-          'publishing the bot settings',
-          await admin
-            .from(AI_STORAGE.BOTS)
-            .update({ published: draft, published_at: at })
-            .eq('bot', bot)
-            .select('id')
+          'saving the bot draft',
+          await admin.from(AI_STORAGE.BOTS).update({ draft }).eq('bot', bot).select('id')
         );
-        // never edited: the defaults are the draft published
         if (rows?.length !== 1)
-          check(
-            'publishing the bot settings',
-            await admin.from(AI_STORAGE.BOTS).insert({ bot, draft, published: draft, published_at: at })
-          );
+          check('saving the bot draft', await admin.from(AI_STORAGE.BOTS).insert({ bot, draft }));
+      },
+      async publish({ settings, note, author, at }) {
+        const id: unknown = check(
+          'publishing the bot settings',
+          await admin.rpc(AI_STORAGE.BOT_PUBLISH, {
+            p_bot: bot,
+            p_settings: settings,
+            p_note: note,
+            p_author: author,
+            p_at: at,
+          })
+        );
+        if (typeof id !== 'string') throw new Error('[ai] publishing the bot settings returned no version');
+        return id;
+      },
+      async version(versionId) {
+        if (!UUID.test(versionId)) return null;
+        const row = check(
+          'reading a bot version',
+          await admin
+            .from(AI_STORAGE.BOT_VERSIONS)
+            .select('id, note, author, published_at, settings')
+            .eq('bot', bot)
+            .eq('id', versionId)
+            .maybeSingle()
+        );
+        if (row === null) return null;
+        const r = v.parse(VersionRecordRowSchema, row);
+        return {
+          versionId: r.id,
+          note: r.note,
+          author: r.author,
+          publishedAt: r.published_at,
+          settings: r.settings,
+        };
       },
     },
   };

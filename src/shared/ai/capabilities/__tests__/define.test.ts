@@ -2,16 +2,21 @@
 // defineAI refuses at definition what would fail open or fail in front of a visitor: duplicate
 // or reserved names, a when naming an undeclared fact, fills naming undeclared facts or no
 // field, a required field the chatbot cannot ask, a password field, no unconditional welcome,
-// a welcome line over WELCOME_TEXT_MAX, actions naming no capability.
+// actions naming no capability or an api one, a capability
+// both api and browser, a named format inside a nested field; a capability over tables without a
+// table or its input field, a button naming none of its chat tables, a table's when or approval
+// that does not hold. A file field (aiFile) needs `files`, one storage folder, and `files` needs
+// a file field. An api capability takes any input.
 
 import * as v from 'valibot';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { AI_LIMITS } from '@donotdev/core/server';
 import type { When } from '@donotdev/core/server';
 
 import { defineAI, defineBrowserCapability, defineCapability } from '../define';
 import type { AIDefinition, Capability, CapabilityInputSchema } from '../define';
+import { aiFile } from '../files';
 
 const done = async () => ({ resultType: 'complete' as const, structuredContent: { ok: true as const } });
 
@@ -35,7 +40,7 @@ function ai(over: Partial<AIDefinition<unknown>> = {}): AIDefinition<unknown> {
   return {
     bot: 'shop',
     capabilities: [cap('faq')],
-    welcome: [{ text: 'Hi' }],
+    welcome: [{ id: 'all', text: 'Hi' }],
     can: async () => false,
     jev: { model: 'jev-test' },
     ...over,
@@ -76,6 +81,19 @@ describe('defineCapability', () => {
     expect(b.spec.handler).toBeUndefined();
     expect(b.spec.outputJson).toBeNull();
   });
+
+  it('a browser capability changes nothing by default: read-only, not destructive, closed world', () => {
+    expect(defineBrowserCapability({ name: 'openCart' }).spec.annotations).toEqual({
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
+    // its own hints still win
+    expect(
+      defineBrowserCapability({ name: 'openMail', annotations: { openWorldHint: true } }).spec.annotations.openWorldHint
+    ).toBe(true);
+  });
 });
 
 describe('defineAI', () => {
@@ -83,12 +101,12 @@ describe('defineAI', () => {
     const registry = defineAI(
       ai({
         permissions: ['orders:view'],
-        facts: { orderCount: { type: 'number', resolve: async () => 0 } },
+        facts: { orderCount: { type: 'number', condition: 'fact.orderCount', resolve: async () => 0 } },
         capabilities: [
           cap('orders', v.object({}), { when: { all: [{ fact: 'can:orders:view', op: 'truthy' }, { fact: 'orderCount', op: 'gt', value: 0 }] } }),
           defineBrowserCapability({ name: 'openCart', when: { fact: 'can:signed-in', op: 'truthy' } }),
         ],
-        welcome: [{ when: { fact: 'can:signed-in', op: 'truthy' }, text: 'Hello', actions: [{ name: 'orders' }] }, { text: 'Hi' }],
+        welcome: [{ id: 'member', when: { fact: 'can:signed-in', op: 'truthy' }, text: 'Hello', actions: [{ name: 'orders' }] }, { id: 'all', text: 'Hi' }],
       })
     );
     expect(registry.get('orders')?.name).toBe('orders');
@@ -105,7 +123,7 @@ describe('defineAI', () => {
       defineAI(ai({ capabilities: [cap('faq', v.object({}), { when: { fact: 'cartCount', op: 'truthy' } })] }))
     ).toThrow(/"cartCount" is not declared/);
     expect(() =>
-      defineAI(ai({ welcome: [{ when: { fact: 'can:orders:view', op: 'truthy' }, text: 'x' }, { text: 'y' }] }))
+      defineAI(ai({ welcome: [{ id: 'buyer', when: { fact: 'can:orders:view', op: 'truthy' }, text: 'x' }, { id: 'all', text: 'y' }] }))
     ).toThrow(/"can:orders:view" is not declared/);
     expect(() => defineAI(ai({ typing: { fact: 'vip', op: 'truthy' } }))).toThrow(/typing/);
   });
@@ -123,8 +141,65 @@ describe('defineAI', () => {
       handler: done,
     });
     expect(() =>
-      defineAI(ai({ capabilities: [filled], facts: { city: { type: 'string', resolve: async () => 'Paris' } } }))
+      defineAI(ai({ capabilities: [filled], facts: { city: { type: 'string', condition: 'fact.city', resolve: async () => 'Paris' } } }))
     ).not.toThrow();
+  });
+
+  it('an api capability takes any input: lists and nested objects, never asked in the chat', () => {
+    const label = defineCapability({
+      name: 'parcelLabel',
+      inputSchema: v.object({
+        lineIds: v.array(v.pipe(v.string(), v.uuid())),
+        box: v.object({ length: v.number(), width: v.number() }),
+      }),
+      outputSchema: v.object({ ok: v.literal(true) }),
+      api: true,
+      handler: done,
+    });
+    expect(label.api).toBe(true);
+    expect(label.spec.api).toBe(true);
+    expect(cap('faq').api).toBe(false);
+    expect(defineBrowserCapability({ name: 'openCart' }).api).toBe(false);
+    expect(() => defineAI(ai({ capabilities: [cap('faq'), label] }))).not.toThrow();
+    // the same input without `api`: the chat could not ask it
+    expect(() => defineAI(ai({ capabilities: [cap('faq'), cap('parcelLabel', label.spec.inputSchema)] }))).toThrow(/required field "lineIds" cannot be asked/);
+  });
+
+  it('refuses a capability both api and browser, and a button naming an api capability', () => {
+    const both = { ...defineBrowserCapability({ name: 'openCart' }), api: true };
+    expect(() => defineAI(ai({ capabilities: [cap('faq'), both] }))).toThrow(/api and browser exclude each other/);
+    const label = defineCapability({
+      name: 'parcelLabel',
+      inputSchema: v.object({}),
+      outputSchema: v.object({ ok: v.literal(true) }),
+      api: true,
+      handler: done,
+    });
+    const capabilities = [cap('faq'), label];
+    expect(() => defineAI(ai({ capabilities, scope: [{ name: 'parcelLabel' }] }))).toThrow(
+      /scope: action "parcelLabel" names an api capability/
+    );
+    expect(() =>
+      defineAI(ai({ capabilities, welcome: [{ id: 'all', text: 'Hi', actions: [{ name: 'parcelLabel' }] }] }))
+    ).toThrow(/welcome\[0\]: action "parcelLabel" names an api capability/);
+  });
+
+  it('refuses a named format or a password inside a nested field (checked at the top level only)', () => {
+    const nested = (format: string) =>
+      defineCapability({
+        name: 'parcelLabel',
+        inputSchema: v.object({ lines: v.array(v.object({ order: v.pipe(v.string(), v.metadata({ format })) })) }),
+        outputSchema: v.object({ ok: v.literal(true) }),
+        api: true,
+        handler: done,
+      });
+    const formats = { orderNumber: { pattern: '^KB-\\d{6}$' } };
+    expect(() => defineAI(ai({ capabilities: [cap('faq'), nested('orderNumber')], formats }))).toThrow(
+      /field "lines\[\]\.order" has format "orderNumber" inside a nested field/
+    );
+    expect(() => defineAI(ai({ capabilities: [cap('faq'), nested('password')] }))).toThrow(/format "password" inside a nested field/);
+    // a JSON Schema format the converter emits (Valibot checks it) is fine at any depth
+    expect(() => defineAI(ai({ capabilities: [cap('faq'), nested('uuid')] }))).not.toThrow();
   });
 
   it('accepts the elicitation subset and the app named formats', () => {
@@ -160,25 +235,81 @@ describe('defineAI', () => {
   });
 
   it('refuses a conditional last welcome, unknown actions and app facts named can:', () => {
-    expect(() => defineAI(ai({ welcome: [{ when: { fact: 'can:signed-in', op: 'truthy' }, text: 'x' }] }))).toThrow(
+    expect(() => defineAI(ai({ welcome: [{ id: 'member', when: { fact: 'can:signed-in', op: 'truthy' }, text: 'x' }] }))).toThrow(
       /last variant/
     );
     expect(() => defineAI(ai({ scope: [{ name: 'nope' }] }))).toThrow(/names no capability/);
     expect(() =>
-      defineAI(ai({ facts: { 'can:vip': { type: 'boolean', resolve: async () => true } } }))
+      defineAI(ai({ facts: { 'can:vip': { type: 'boolean', condition: 'fact.vip', resolve: async () => true } } }))
     ).toThrow(/reserved for can\(\)/);
   });
 
-  it('refuses a welcome line over WELCOME_TEXT_MAX in any language (W9)', () => {
+  it('warns on a welcome line over WELCOME_TEXT_MAX in any language, never refuses it (W9)', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const short = "Hi, I'm So Hee's AI assistant, here to help:";
     const long = 'x'.repeat(AI_LIMITS.WELCOME_TEXT_MAX + 1);
-    const welcome = [{ text: 'welcome.guest' }];
-    expect(() => defineAI(ai({ welcome, messages: { en: { 'welcome.guest': short }, fr: { 'welcome.guest': `${short}\n${short}` } } }))).not.toThrow();
-    expect(() => defineAI(ai({ welcome, messages: { en: { 'welcome.guest': short }, fr: { 'welcome.guest': `${short}\n${long}` } } }))).toThrow(
-      `welcome[0] "welcome.guest" (fr): a line of ${AI_LIMITS.WELCOME_TEXT_MAX + 1} characters, at most ${AI_LIMITS.WELCOME_TEXT_MAX}`
-    );
-    // exactly the cap passes
+    const welcome = [{ id: 'guest', text: 'welcome.guest' }];
     expect(() => defineAI(ai({ welcome, messages: { en: { 'welcome.guest': 'x'.repeat(AI_LIMITS.WELCOME_TEXT_MAX) } } }))).not.toThrow();
+    expect(warn).not.toHaveBeenCalled();
+    expect(() => defineAI(ai({ welcome, messages: { en: { 'welcome.guest': short }, fr: { 'welcome.guest': `${short}\n${long}` } } }))).not.toThrow();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.[0]).toContain(
+      `welcome[0] "welcome.guest" (fr): a line of ${AI_LIMITS.WELCOME_TEXT_MAX + 1} characters, ${AI_LIMITS.WELCOME_TEXT_MAX} recommended`
+    );
+    warn.mockRestore();
+  });
+
+  it('refuses a welcome variant without a valid, unique id (the editor overrides are keyed by it)', () => {
+    const variant = (id: unknown, when?: When) => ({ id: id as string, text: 'x', ...(when ? { when } : {}) });
+    const signedIn: When = { fact: 'can:signed-in', op: 'truthy' };
+    expect(() => defineAI(ai({ welcome: [variant('member', signedIn), variant('all')] }))).not.toThrow();
+    expect(() => defineAI(ai({ welcome: [variant(undefined)] }))).toThrow(/welcome\[0\]: id must match/);
+    expect(() => defineAI(ai({ welcome: [variant('has space')] }))).toThrow(/welcome\[0\]: id must match/);
+    expect(() => defineAI(ai({ welcome: [variant('all', signedIn), variant('all')] }))).toThrow(
+      /welcome\[1\]: id "all" is used twice/
+    );
+  });
+
+  it('accepts personas setting every permission, with declared facts of their type', () => {
+    const registry = defineAI(
+      ai({
+        permissions: ['pro'],
+        facts: { orderCount: { type: 'number', condition: 'fact.orderCount', resolve: async () => 0 } },
+        personas: [
+          { id: 'guest', label: 'persona.guest', facts: { 'can:signed-in': false, 'can:admin': false, 'can:pro': false, orderCount: 0 } },
+          // a count left out: the conditions naming it depend on the caller
+          { id: 'pro', label: 'persona.pro', facts: { 'can:signed-in': true, 'can:admin': false, 'can:pro': true } },
+        ],
+      })
+    );
+    expect(registry.definition.personas?.map((p) => p.id)).toEqual(['guest', 'pro']);
+  });
+
+  it('refuses a persona with a bad or duplicate id, no label, an undeclared or mistyped fact, or a permission unset', () => {
+    const all = { 'can:signed-in': false, 'can:admin': false };
+    const define = (personas: unknown) =>
+      // why: the cases are invalid on purpose (a JavaScript app is not type-checked)
+      () => defineAI(ai({ personas: personas as AIDefinition<unknown>['personas'] }));
+    expect(define([{ id: 'a b', label: 'x', facts: all }])).toThrow(/personas\[0\]: id must match/);
+    expect(define([{ id: 'a', label: 'x', facts: all }, { id: 'a', label: 'y', facts: all }])).toThrow(
+      /personas\[1\]: id "a" is used twice/
+    );
+    expect(define([{ id: 'a', label: '', facts: all }])).toThrow(/personas\[0\]: label must be a text key/);
+    expect(define([{ id: 'a', label: 'x', facts: { ...all, vip: true } }])).toThrow(/fact "vip" is not declared/);
+    expect(define([{ id: 'a', label: 'x', facts: { ...all, 'can:admin': 'yes' } }])).toThrow(/"can:admin" is a boolean/);
+    expect(define([{ id: 'a', label: 'x', facts: { 'can:signed-in': true } }])).toThrow(
+      /personas\[0\]: fact "can:admin" is not set/
+    );
+  });
+
+  it('refuses a fact without a condition text and a persona with an empty access text', () => {
+    // why: the cases are invalid on purpose (a JavaScript app is not type-checked)
+    const noCondition = { orderCount: { type: 'number', condition: '', resolve: async () => 0 } } as unknown as AIDefinition<unknown>['facts'];
+    expect(() => defineAI(ai({ facts: noCondition }))).toThrow(/fact "orderCount": condition must be a text key/);
+    const personas = [
+      { id: 'a', label: 'x', access: '', facts: { 'can:signed-in': true, 'can:admin': false } },
+    ] as AIDefinition<unknown>['personas'];
+    expect(() => defineAI(ai({ personas }))).toThrow(/personas\[0\]: access must be a text key/);
   });
 
   it('refuses approval on a read-only capability', () => {
@@ -191,5 +322,71 @@ describe('defineAI', () => {
       handler: done,
     });
     expect(() => defineAI(ai({ capabilities: [c] }))).toThrow(/approval/);
+  });
+});
+
+describe('a capability over tables', () => {
+  const rows = (tables: Parameters<typeof defineCapability>[0]['tables'], inputSchema: CapabilityInputSchema = v.object({ table: v.picklist(['orders', 'notes']) })) =>
+    defineCapability({
+      name: 'browse',
+      inputSchema,
+      outputSchema: v.object({ ok: v.literal(true) }),
+      annotations: { readOnlyHint: true },
+      tables,
+      handler: done,
+    });
+
+  it('needs at least one table and a table input field', () => {
+    expect(() => rows({})).toThrow(/tables is empty/);
+    expect(() => rows({ orders: { chat: true } }, v.object({}))).toThrow(/needs a "table" input field/);
+  });
+
+  it('a button names one of its chat tables; per-table whens are checked; approvals are per table', () => {
+    const browse = rows({ orders: { chat: true, when: { fact: 'can:orders:view', op: 'truthy' } }, notes: { chat: false } });
+    const permissions = ['orders:view'];
+    expect(() => defineAI(ai({ capabilities: [cap('faq'), browse], permissions, scope: [{ name: 'browse', arguments: { table: 'orders' } }] }))).not.toThrow();
+    expect(() => defineAI(ai({ capabilities: [cap('faq'), browse], permissions, scope: [{ name: 'browse' }] }))).toThrow(
+      /scope: action "browse" names no table of it/
+    );
+    expect(() =>
+      defineAI(ai({ capabilities: [cap('faq'), browse], permissions, scope: [{ name: 'browse', arguments: { table: 'notes' } }] }))
+    ).toThrow(/names table "notes", kept out of the chat/);
+    expect(() => defineAI(ai({ capabilities: [cap('faq'), browse] }))).toThrow(/table "orders" when/);
+    const carded = rows({ orders: { chat: true, actions: [{ name: 'nope', fields: { purchase: 'id' } }] } });
+    expect(() => defineAI(ai({ capabilities: [cap('faq'), carded] }))).toThrow(
+      /table "orders" card actions: action "nope" names no capability/
+    );
+    const readApproval = rows({ orders: { chat: true, approval: { ttlMs: 1000 } } });
+    expect(() => defineAI(ai({ capabilities: [cap('faq'), readApproval] }))).toThrow(
+      /table "orders": approval needs a writing capability/
+    );
+  });
+});
+
+describe('defineCapability: file arguments', () => {
+  const photo = aiFile({ accept: ['image/jpeg'], maxSize: 1000 });
+  const snap = (inputSchema: CapabilityInputSchema, files?: string) =>
+    defineCapability({
+      name: 'snap',
+      inputSchema,
+      outputSchema: v.object({ ok: v.literal(true) }),
+      annotations: { readOnlyHint: false },
+      ...(files !== undefined ? { files } : {}),
+      handler: done,
+    });
+
+  it('a file field, or an array of files, needs files; files needs a file field', () => {
+    expect(() => snap(v.object({ photo }))).toThrow(/file fields need files/);
+    expect(() => snap(v.object({ photos: v.pipe(v.array(photo), v.maxLength(2)) }))).toThrow(/file fields need files/);
+    expect(() => snap(v.object({ text: v.string() }), 'ai_reports')).toThrow(/files is set but no input field takes a file/);
+    const ok = snap(v.object({ photo: v.optional(photo) }), 'ai_reports');
+    expect(ok.spec.files).toMatchObject({ folder: 'ai_reports', fields: { photo: { max: 1, multiple: false } } });
+    expect(snap(v.object({ text: v.string() })).spec.files).toBeUndefined();
+  });
+
+  it('files is one storage folder: no separator, no dot segment, not empty', () => {
+    const input = v.object({ photo });
+    for (const folder of ['a/b', '/a', '..', '.', '', 'a b']) expect(() => snap(input, folder), folder).toThrow(/is not one storage folder/);
+    expect(() => snap(input, 'ai_reports')).not.toThrow();
   });
 });

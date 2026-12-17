@@ -18,6 +18,7 @@ import { processWebhook } from '../../shared/billing/webhookHandler.js';
 import { initStripe, stripe } from '../../shared/billing/stripeClient.js';
 import { createEdgeFunction } from '../edgeFunction.js';
 import { createSupabaseAuthProvider } from '../helpers/authProvider.js';
+import { createAdminClient } from '../serviceClient.js';
 
 declare const Deno:
   | { env: { get(key: string): string | undefined } }
@@ -60,6 +61,7 @@ export function createStripeWebhook(billingConfig: StripeBackConfig) {
       if (!signature) return ctx.error('Missing Stripe signature', 400);
 
       initStripe(getEnvOrThrow('STRIPE_SECRET_KEY'));
+      const supabaseAdmin = createAdminClient();
 
       const result = await processWebhook(
         await req.text(),
@@ -68,8 +70,8 @@ export function createStripeWebhook(billingConfig: StripeBackConfig) {
         stripe,
         billingConfig,
         updateUserSubscription,
-        createSupabaseAuthProvider(ctx.supabaseAdmin),
-        createSupabaseIdempotencyStore(ctx.supabaseAdmin)
+        createSupabaseAuthProvider(supabaseAdmin),
+        createSupabaseIdempotencyStore(supabaseAdmin)
       );
 
       return ctx.json({ received: true, message: result.message });

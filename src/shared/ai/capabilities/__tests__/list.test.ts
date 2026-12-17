@@ -3,20 +3,31 @@
 // disabled or when-false hidden, the client's fills only, scope filtered, and the context rule:
 // resume your own, a signed-in caller adopts a live guest context, another caller's or an expired
 // guest's gets a new one. Signed in, `resume` continues the conversation they acted in, with its
-// last turns as sent; « New » (`restart`) is acted at once; a guest never reads turns back.
+// last turns as sent; « New » (`restart`) is acted at once; a guest never reads turns back. An
+// agent (`act`) never gets a person-only capability. An API-only capability (`api`) is never a
+// card, nor a button, for anyone.
 
 import { AI_LIMITS } from '@donotdev/core/server';
 import type { CallerIdentity, ListRequest, ListResult } from '@donotdev/core/server';
+import * as v from 'valibot';
 import { beforeEach, describe, expect, it } from 'vitest';
 
+import { defineCapability } from '../define';
 import { listFor } from '../list';
 import type { AITurn, MemoryAIStores } from '../stores';
 import {
   clock,
+  contact,
+  faq,
   frameworkTexts,
   freshStores,
   guest,
+  openCart,
+  orders,
   other,
+  parcelLabel,
+  problem,
+  secret,
   shopAI,
   user,
 } from './aiFixture';
@@ -121,6 +132,22 @@ describe('listFor', () => {
     expect(names(result)).toEqual(['faq', 'problem', 'orders', 'contact', 'openCart']);
   });
 
+  it("the editor's published welcome buttons replace a variant's, by its id; its when and text stay the code's", async () => {
+    stores = freshStores({
+      disabled: [],
+      approval: {},
+      texts: {},
+      retentionDays: null,
+      welcome: { member: [{ name: 'contact' }, { name: 'faq', title: 'welcome.askUs' }] },
+    });
+    expect((await list(user)).welcome).toEqual({
+      text: 'Welcome back',
+      actions: [{ name: 'contact', title: 'contact title' }, { name: 'faq', title: 'Ask us' }],
+    });
+    // a variant the override does not name keeps the code's buttons
+    expect((await list(guest)).welcome).toEqual({ text: 'Hello', actions: [{ name: 'faq', title: 'Ask us' }] });
+  });
+
   it('cards: client fills only (fact fills are the server\'s), localized title', async () => {
     const result = await list(user);
     const problemCard = result.capabilities.find((c) => c.name === 'problem')!;
@@ -137,6 +164,33 @@ describe('listFor', () => {
     const problemCard = result.capabilities.find((c) => c.name === 'problem')!;
     expect(problemCard.outputSchema).toMatchObject({ type: 'object' });
     expect(result.capabilities.find((c) => c.name === 'openCart')!.outputSchema).toBeUndefined();
+  });
+
+  it('a person-only capability: listed to a person, never to an agent (act)', async () => {
+    const settle = defineCapability({
+      name: 'settle',
+      inputSchema: v.object({}),
+      outputSchema: v.object({}),
+      annotations: { readOnlyHint: true },
+      personOnly: true,
+      handler: async () => ({ resultType: 'complete', structuredContent: {} }),
+    });
+    const ai = shopAI({
+      capabilities: [faq, problem, orders, secret, contact, openCart, settle],
+      messages: { en: { 'capability.settle.title': 'Settle' } },
+    });
+    expect(names(await list(user, null, ai))).toContain('settle');
+    expect(names(await list({ ...user, act: { sub: 'agent-1' } }, null, ai))).not.toContain('settle');
+  });
+
+  it('an api capability: never a card (chat or screens), nor a button, even to its allowed caller or an agent', async () => {
+    stores = freshStores({ disabled: [], approval: {}, texts: {}, retentionDays: null, welcome: { member: [{ name: 'parcelLabel' }, { name: 'orders' }] } });
+    const ai = shopAI({ capabilities: [faq, problem, orders, secret, contact, openCart, parcelLabel] });
+    // u1 holds orders:view: parcelLabel's when holds for them
+    const result = await list(user, null, ai, true);
+    expect(names(result)).not.toContain('parcelLabel');
+    expect(result.welcome.actions.map((a) => a.name)).toEqual(['orders']);
+    expect(names(await list({ ...user, act: { sub: 'agent-1' } }, null, ai))).not.toContain('parcelLabel');
   });
 
   it('disabled by the editor: hidden, also from actions', async () => {

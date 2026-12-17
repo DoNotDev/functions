@@ -4,7 +4,7 @@
  * @fileoverview Paging of list capabilities: the CRUD contract and cursor
  * @description A list capability pages like a CRUD list: input `limit` and `startAfter`
  * (`QueryOptions`), output `hasMore` and `lastVisible` (`PaginatedQueryResult`), the cursor
- * being the CRUD keyset cursor (`shared/crud/cursor.ts`). Their texts are shared by every
+ * being the CRUD keyset cursor (core `encodeKeysetCursor`). Their texts are shared by every
  * capability: `capability.paging.<field>.title` / `.description` (`describe`).
  *
  * @version 0.1.0
@@ -14,8 +14,8 @@
 
 import * as v from 'valibot';
 
-import { decodeCursor, encodeCursor } from '../../crud/cursor.js';
-import type { Cursor } from '../../crud/cursor.js';
+import { decodeKeysetCursor, DoNotDevError, encodeKeysetCursor, keysetCursorValue } from '@donotdev/core/server';
+import type { KeysetCursor } from '@donotdev/core/server';
 
 /** Most rows of one page, and the page size when `limit` is not given. */
 export const PAGE_MAX = 100;
@@ -51,7 +51,7 @@ export const PAGING_FIELDS: ReadonlySet<string> = new Set([
 /** What a store reads for one page: at most `limit` rows after the `after` row (keyset). */
 export interface PageRequest {
   limit: number;
-  after: Cursor | null;
+  after: KeysetCursor | null;
 }
 
 /**
@@ -66,9 +66,9 @@ export interface PageRequest {
 export async function readPage<T>(
   input: { limit: number; startAfter?: string | null },
   read: (page: PageRequest) => Promise<readonly T[]>,
-  cursorOf: (row: T) => Cursor
+  cursorOf: (row: T) => KeysetCursor
 ): Promise<{ rows: T[]; hasMore: boolean; lastVisible: string | null }> {
-  const after = input.startAfter ? decodeCursor(input.startAfter) : null;
+  const after = input.startAfter ? decodeKeysetCursor(input.startAfter) : null;
   const fetched = await read({ limit: input.limit + 1, after });
   const hasMore = fetched.length > input.limit;
   const rows = fetched.slice(0, input.limit);
@@ -77,6 +77,46 @@ export async function readPage<T>(
   return {
     rows,
     hasMore,
-    lastVisible: cursor && encodeCursor(cursor.id, cursor.orderBy),
+    lastVisible: cursor && encodeKeysetCursor(cursor),
   };
+}
+
+/** A sort key of {@link pageOf}: the order field's value, then the row id. */
+export type RowKey = readonly [string | number, string];
+
+/** A cursor's order value as a sort key: a string or a number (what the in-memory lists order by). */
+function sortValue(value: unknown): string | number {
+  if (typeof value === 'string' || typeof value === 'number') return value;
+  throw new DoNotDevError('Invalid cursor: the order value is not a string or a number', 'invalid-argument');
+}
+
+const compare = (a: string | number, b: string | number) => (a < b ? -1 : a > b ? 1 : 0);
+
+/**
+ * One page of rows held in memory, by the keyset rule of the Postgres stores (`keysetFilter`):
+ * ordered by `key` (its value ascending or not, then the id ascending), after `page.after`,
+ * `page.limit` rows. The in-memory stores and the lists computed on the server (the admin's texts
+ * and capabilities) page with it.
+ *
+ * @param rows - Every row
+ * @param page - The store read ({@link readPage} asks one row more than the page)
+ * @param field - The order field the cursor carries
+ * @param key - A row's sort key
+ * @param ascending - Order of the field's values (ids always ascend)
+ * @returns The rows of the page
+ */
+export function pageOf<T>(
+  rows: readonly T[],
+  page: PageRequest,
+  field: string,
+  key: (row: T) => RowKey,
+  ascending: boolean
+): T[] {
+  const order = (a: RowKey, b: RowKey) => (ascending ? 1 : -1) * compare(a[0], b[0]) || compare(a[1], b[1]);
+  const after = page.after;
+  const from: RowKey | null = after && [sortValue(keysetCursorValue(after, field)), after.id];
+  return [...rows]
+    .sort((a, b) => order(key(a), key(b)))
+    .filter((row) => from === null || order(key(row), from) > 0)
+    .slice(0, page.limit);
 }

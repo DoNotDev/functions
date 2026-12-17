@@ -15,10 +15,11 @@ import type {
 } from 'firebase-functions/v2/https';
 import * as v from 'valibot';
 
-import { filterVisibleFields, isReadableBy } from '@donotdev/core/server';
-import type { EntityOwnershipConfig, UserRole } from '@donotdev/core/server';
+import { assertCanRead, filterVisibleFields } from '@donotdev/core/server';
+import type { Caller, Entity, UserRole } from '@donotdev/core/server';
 import { getFirebaseAdminFirestore } from '@donotdev/firebase/server';
 
+import { writeDescriptorOf } from '../../shared/crud/access.js';
 import { transformFirestoreData } from '../../shared/index.js';
 import { DoNotDevError } from '../../shared/utils.js';
 import { createBaseFunction } from '../baseFunction.js';
@@ -29,22 +30,33 @@ export type GetEntityRequest = { id: string };
 /**
  * Generic business logic for getting entities
  * Base function handles: validation, auth, rate limiting, monitoring
+ *
+ * @param collection - The Firestore collection name
+ * @param documentSchema - The Valibot schema for field visibility (its metadata names the owner fields of `owner` visibility)
+ * @param entity - Entity whose read rule decides (`assertCanRead`); else the one registered for the collection (none: throws at creation)
+ * @returns The callable logic (exported for unit tests)
+ * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
+ *
+ * @version 0.2.0
+ * @since 0.0.1
  */
-function getEntityLogicFactory(
+export function getEntityLogicFactory(
   collection: string,
   documentSchema: v.GenericSchema,
-  ownership?: EntityOwnershipConfig
+  entity?: Entity
 ) {
+  const descriptor = writeDescriptorOf(collection, entity);
   return async function getEntityLogic(
     data: GetEntityRequest,
     context: {
       uid: string;
       userRole: UserRole;
+      caller: Caller;
       request: CallableRequest<GetEntityRequest>;
     }
   ) {
     const { id } = data;
-    const { userRole, uid } = context;
+    const { caller } = context;
 
     // Get the document reference
     const db = getFirebaseAdminFirestore();
@@ -58,23 +70,14 @@ function getEntityLogicFactory(
       throw new DoNotDevError('Entity not found', 'not-found');
     }
 
-    // CRUD rule 4 (core/schemas crud/read): hidden statuses never reach non-admins
-    const docData = doc.data();
-    if (!isReadableBy(docData, userRole)) {
-      throw new DoNotDevError('Entity not found', 'not-found');
-    }
+    const rawData = doc.data() || {};
 
-    const rawData = docData || {};
-    const visibilityOptions =
-      ownership && uid ? { documentData: rawData, uid, ownership } : undefined;
+    // The read rule (core/schemas crud/read): owners read theirs; below admin, no hidden
+    // status (not-found otherwise). The admin SDK skips the database rules: the only check.
+    assertCanRead(descriptor, { caller, row: transformFirestoreData(rawData), at: new Date() });
 
-    // Filter fields based on visibility and user role (and ownership for visibility: 'owner')
-    const filteredData = filterVisibleFields(
-      rawData,
-      documentSchema,
-      userRole,
-      visibilityOptions
-    );
+    // The fields whose visibility admits the caller on this row
+    const filteredData = filterVisibleFields(rawData, documentSchema, caller);
 
     // Transform the document data back to the application format
     return transformFirestoreData({
@@ -90,8 +93,9 @@ function getEntityLogicFactory(
  * @param documentSchema - The Valibot schema for document validation
  * @param requiredRole - Minimum role required for this operation
  * @param customSchema - Optional custom request schema
- * @param ownership - Optional ownership config for visibility: 'owner' field masking
+ * @param entity - Entity whose read rule (hidden statuses, `access.read`, owners) decides; else the one registered for the collection (none: throws at creation)
  * @returns Firebase callable function
+ * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
  */
 export const getEntity = (
   collection: string,
@@ -100,7 +104,7 @@ export const getEntity = (
   requiredRole: UserRole,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
   customSchema?: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
-  ownership?: EntityOwnershipConfig
+  entity?: Entity
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
 ): CallableFunction<GetEntityRequest, Promise<any>> => {
   const requestSchema =
@@ -113,7 +117,7 @@ export const getEntity = (
     CRUD_READ_CONFIG,
     requestSchema,
     'get_entity',
-    getEntityLogicFactory(collection, documentSchema, ownership),
+    getEntityLogicFactory(collection, documentSchema, entity),
     requiredRole
   );
 };

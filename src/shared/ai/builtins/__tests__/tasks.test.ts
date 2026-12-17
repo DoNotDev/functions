@@ -1,15 +1,18 @@
 // packages/functions/src/shared/ai/builtins/__tests__/tasks.test.ts
-// Approval: a manual-approval call returns a task; taskStatus is read-only and for the requester
-// only (another caller's task reads like an unknown one); expiry ends a task as failed, on read;
-// approve (the app's when) runs the stored input as the requester, once (compare-and-set);
-// refuse settles it failed and nothing runs; a settled or expired task cannot be approved.
+// Approval: a manual-approval call returns a task; expiry ends a task as failed, on read;
+// the admin function's approve (its admin role checked by the adapter) runs the stored input as
+// the requester, once (compare-and-set); refuse settles it failed and nothing runs; a settled or
+// expired task cannot be approved. Approval needs a person (D14): approve and refuse are refused
+// to an agent (`act`), the task staying open; a person may settle their own request. They are not
+// capabilities: the `ai` function knows no such path. The mode: the editor's setting, else the
+// code's default (D9).
 
 import * as v from 'valibot';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { defineCapability } from '../../capabilities/define';
-import { approve, refuse, taskStatus } from '../tasks';
-import { ADMIN, clock, guest, harness, other, staff, t, user } from './builtinsFixture';
+import { readTask } from '../../capabilities/tasks';
+import { clock, harness, staff, t, user } from './builtinsFixture';
 
 const HOUR = 3_600_000;
 const refundHandler = vi.fn(async (input: { amount: number }, ctx: { caller: { sub: string | null }; idempotencyKey: string | null }) => ({
@@ -33,7 +36,7 @@ let taskId: string;
 
 beforeEach(async () => {
   refundHandler.mockClear();
-  h = harness([refund, taskStatus(), approve({ when: ADMIN }), refuse({ when: ADMIN })], {}, {
+  h = harness([refund], {}, {
     disabled: [],
     approval: { refund: 'manual' },
     texts: {},
@@ -45,35 +48,17 @@ beforeEach(async () => {
   expect(refundHandler).not.toHaveBeenCalled();
 });
 
-describe('taskStatus', () => {
-  it('the requester polls the task; read-only', async () => {
-    expect(h.ai.get('taskStatus')!.spec.annotations.readOnlyHint).toBe(true);
-    clock.at += HOUR;
-    expect((await h.run(user, requesterCtx, 'taskStatus', { taskId }, { key: null })).body).toMatchObject({
-      resultType: 'task',
-      task: { taskId, status: 'working', ttlMs: 47 * HOUR },
-    });
-  });
+const now = () => new Date(clock.at);
+const statusOf = async (id: string) => (await readTask(h.stores, id, now))!.status;
 
-  it("another caller's task answers exactly like an unknown one", async () => {
-    const ctx = await h.open(other);
-    const strip = (b: unknown) => ({ ...(b as object), _meta: undefined });
-    const foreign = await h.run(other, ctx, 'taskStatus', { taskId });
-    const unknown = await h.run(other, ctx, 'taskStatus', { taskId: 'nope' });
-    expect(strip(foreign.body)).toEqual(strip(unknown.body));
-    expect(foreign.body).toMatchObject({ isError: true, issues: [{ path: 'taskId', message: t('capability.taskStatus.unknown') }] });
-    const guestCtx = await h.open(guest);
-    expect((await h.run(guest, guestCtx, 'taskStatus', { taskId })).body).toMatchObject({ isError: true });
-  });
-
+describe('task expiry', () => {
   it('expiry ends the task as failed, on read; it can no longer be approved', async () => {
-    clock.at += 48 * HOUR + 1;
-    expect((await h.run(user, requesterCtx, 'taskStatus', { taskId })).body).toMatchObject({
-      task: { status: 'failed', ttlMs: 0 },
-    });
+    clock.at += HOUR;
+    expect(await statusOf(taskId)).toBe('working');
+    clock.at += 47 * HOUR + 1;
+    expect(await statusOf(taskId)).toBe('failed');
     expect((await h.stores.tasks.get(taskId))!.status).toBe('failed');
-    const ctx = await h.open(staff);
-    expect((await h.run(staff, ctx, 'approve', { taskId })).body).toMatchObject({
+    expect((await h.admin(staff, 'approve', { taskId })).body).toMatchObject({
       isError: true,
       issues: [{ message: t('capability.approve.settled') }],
     });
@@ -82,30 +67,30 @@ describe('taskStatus', () => {
 });
 
 describe('approve and refuse', () => {
-  it("are gated by the app's when", async () => {
-    for (const name of ['approve', 'refuse'])
-      expect((await h.run(user, requesterCtx, name, { taskId })).status).toBe(403);
+  it('are not capabilities: the ai function knows no such path', async () => {
+    for (const name of ['approve', 'refuse']) {
+      expect(h.ai.get(name)).toBeUndefined();
+      expect((await h.run(user, requesterCtx, name, { taskId })).status).toBe(404);
+    }
   });
 
   it('approve runs the stored input as the requester, the task id as key, once', async () => {
-    const ctx = await h.open(staff);
-    expect((await h.run(staff, ctx, 'approve', { taskId })).body).toMatchObject({
+    expect((await h.admin(staff, 'approve', { taskId })).body).toMatchObject({
       structuredContent: { taskId, status: 'completed' },
     });
     expect(refundHandler).toHaveBeenCalledTimes(1);
     expect(refundHandler.mock.calls[0]![0]).toEqual({ amount: 12 });
     expect(refundHandler.mock.calls[0]![1]).toMatchObject({ caller: { sub: 'u1' }, idempotencyKey: taskId, contextId: requesterCtx });
-    expect((await h.run(staff, ctx, 'approve', { taskId })).body).toMatchObject({ isError: true });
-    expect((await h.run(staff, ctx, 'refuse', { taskId })).body).toMatchObject({ isError: true });
+    expect((await h.admin(staff, 'approve', { taskId })).body).toMatchObject({ isError: true });
+    expect((await h.admin(staff, 'refuse', { taskId })).body).toMatchObject({ isError: true });
     expect(refundHandler).toHaveBeenCalledTimes(1);
-    expect((await h.run(user, requesterCtx, 'taskStatus', { taskId })).body).toMatchObject({ task: { status: 'completed' } });
+    expect(await statusOf(taskId)).toBe('completed');
   });
 
   it('two approvals at once settle the task once', async () => {
-    const ctx = await h.open(staff);
     const [a, b] = await Promise.all([
-      h.run(staff, ctx, 'approve', { taskId }),
-      h.run(staff, ctx, 'approve', { taskId }),
+      h.admin(staff, 'approve', { taskId }),
+      h.admin(staff, 'approve', { taskId }),
     ]);
     const settled = [a.body, b.body].filter((body) => 'structuredContent' in (body as object));
     expect(settled).toHaveLength(1);
@@ -113,22 +98,96 @@ describe('approve and refuse', () => {
   });
 
   it("a requester no longer allowed: the approved run is refused, the task fails", async () => {
-    const ctx = await h.open(staff);
     const task = (await h.stores.tasks.get(taskId))!;
     // the requester's account lost its permission since the request
     Object.assign(task, { requester: { sub: 'gone' } });
-    expect((await h.run(staff, ctx, 'approve', { taskId })).body).toMatchObject({
+    expect((await h.admin(staff, 'approve', { taskId })).body).toMatchObject({
       structuredContent: { status: 'failed' },
     });
     expect(refundHandler).not.toHaveBeenCalled();
   });
 
   it('refuse settles the task failed; nothing runs', async () => {
-    const ctx = await h.open(staff);
-    expect((await h.run(staff, ctx, 'refuse', { taskId })).body).toMatchObject({
+    expect((await h.admin(staff, 'refuse', { taskId })).body).toMatchObject({
       structuredContent: { taskId, status: 'failed' },
     });
-    expect((await h.run(user, requesterCtx, 'taskStatus', { taskId })).body).toMatchObject({ task: { status: 'failed' } });
+    expect(await statusOf(taskId)).toBe('failed');
     expect(refundHandler).not.toHaveBeenCalled();
+  });
+});
+
+describe('approval needs a person', () => {
+  it('approve and refuse are refused to an agent (act); the task stays working', async () => {
+    const agent = { sub: 'a1', act: { sub: 'agent-1' } };
+    for (const name of ['approve', 'refuse'])
+      expect((await h.admin(agent, name, { taskId })).body, name).toMatchObject({
+        isError: true,
+        issues: [{ message: t('capability.personOnly.refused') }],
+      });
+    expect((await h.stores.tasks.get(taskId))!.status).toBe('working');
+    expect(refundHandler).not.toHaveBeenCalled();
+    // a person then settles it
+    expect((await h.admin(staff, 'approve', { taskId })).body).toMatchObject({
+      structuredContent: { taskId, status: 'completed' },
+    });
+  });
+
+  it('a person may approve their own request (no act); the run is on the approver\'s channel', async () => {
+    const ctx = await h.open(staff);
+    const own = await h.run(staff, ctx, 'refund', { amount: 7 });
+    const ownTask = (own.body as { task: { taskId: string } }).task.taskId;
+    expect((await h.admin(staff, 'approve', { taskId: ownTask })).body).toMatchObject({
+      structuredContent: { taskId: ownTask, status: 'completed' },
+    });
+    expect(refundHandler).toHaveBeenCalledTimes(1);
+    expect(refundHandler.mock.calls[0]![1]).toMatchObject({ caller: { sub: 'a1' }, channel: 'http' });
+  });
+});
+
+describe('approval mode: the editor over the code default', () => {
+  const payoutHandler = vi.fn(async (input: { amount: number }) => ({
+    resultType: 'complete' as const,
+    structuredContent: { paid: input.amount },
+  }));
+  const payout = defineCapability({
+    name: 'payout',
+    inputSchema: v.object({ amount: v.number() }),
+    outputSchema: v.object({ paid: v.number() }),
+    annotations: { readOnlyHint: false, destructiveHint: true },
+    when: { fact: 'can:signed-in', op: 'truthy' },
+    approval: { ttlMs: HOUR, default: 'manual' },
+    handler: payoutHandler,
+  });
+
+  it('a code default of manual waits for a person until the editor sets it automatic', async () => {
+    payoutHandler.mockClear();
+    const manual = harness([payout]);
+    const ctx = await manual.open(user);
+    expect((await manual.run(user, ctx, 'payout', { amount: 3 })).body).toMatchObject({
+      resultType: 'task',
+      task: { status: 'working' },
+    });
+    expect(payoutHandler).not.toHaveBeenCalled();
+
+    const trusted = harness([payout], {}, { disabled: [], approval: { payout: 'auto' }, texts: {}, retentionDays: null });
+    const trustedCtx = await trusted.open(user);
+    expect((await trusted.run(user, trustedCtx, 'payout', { amount: 3 })).body).toMatchObject({
+      resultType: 'complete',
+      structuredContent: { paid: 3 },
+    });
+    expect(payoutHandler).toHaveBeenCalledTimes(1);
+  });
+
+  it('defineAI refuses an approval default that is neither auto nor manual', () => {
+    const odd = defineCapability({
+      name: 'odd',
+      inputSchema: v.object({}),
+      outputSchema: v.object({}),
+      annotations: { readOnlyHint: false },
+      // why: a JS caller may pass anything; the definition check is the guard
+      approval: { ttlMs: HOUR, default: 'sometimes' as 'manual' },
+      handler: async () => ({ resultType: 'complete', structuredContent: {} }),
+    });
+    expect(() => harness([odd])).toThrow(/approval default must be "auto" or "manual"/);
   });
 });

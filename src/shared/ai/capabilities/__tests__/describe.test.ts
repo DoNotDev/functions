@@ -1,13 +1,16 @@
 // packages/functions/src/shared/ai/capabilities/__tests__/describe.test.ts
 // The description: MCP tool fields in the request language, fact-filled fields hidden, enums as
-// titled oneOf, browser capabilities and capabilities whose when is false (or disabled) absent;
+// titled oneOf, browser and chat-only capabilities (the chat window's own: `chatOnly`, `widget`)
+// and capabilities whose when is false (or disabled) absent, a capability over tables present
+// while one of its tables is on (its when, its switch "<verb>.<table>"),
+// API-only ones (`api`) present with their lists and nested objects, texts at every depth;
 // the OpenAPI mapping (path /ai/<name>, operationId, summary, Idempotency-Key on writes,
 // arguments = inputSchema, structuredContent = outputSchema).
 
 import * as v from 'valibot';
 import { describe, expect, it } from 'vitest';
 
-import type { Caller } from '@donotdev/core/server';
+import type { CapabilityCaller } from '@donotdev/core/server';
 
 import { defineAI, defineBrowserCapability, defineCapability } from '../define';
 import { describeTools, toOpenApi } from '../describe';
@@ -42,8 +45,8 @@ const ai = defineAI({
   capabilities: [problem, faq, defineBrowserCapability({ name: 'openCart' })],
   permissions: ['orders:view'],
   can: async () => false,
-  facts: { tier: { type: 'number', resolve: async () => 1 } },
-  welcome: [{ text: 'Hi' }],
+  facts: { tier: { type: 'number', condition: 'fact.tier', resolve: async () => 1 } },
+  welcome: [{ id: 'all', text: 'Hi' }],
   jev: { model: 'jev-test' },
   messages: {
     fr: {
@@ -57,7 +60,7 @@ const ai = defineAI({
 });
 
 const texts = await createTexts('fr', 'en', { framework: () => undefined, app: ai.definition.messages });
-const caller = (can: boolean): Caller => ({
+const caller = (can: boolean): CapabilityCaller => ({
   sub: 'u1',
   facts: { 'can:orders:view': can },
 });
@@ -94,8 +97,102 @@ describe('describeTools', () => {
     expect(describeTools(ai, caller(true), texts, ['faq']).map((t) => t.name)).toEqual(['problem']);
   });
 
+  it("the chat window's own capabilities are absent; a capability over tables while one table is on", async () => {
+    const pressed = defineCapability({
+      name: 'pressed',
+      inputSchema: v.object({}),
+      outputSchema: v.object({}),
+      annotations: { readOnlyHint: true },
+      chatOnly: true,
+      handler: async () => ({ resultType: 'complete', structuredContent: {} }),
+    });
+    const rows = defineCapability({
+      name: 'browse',
+      inputSchema: v.object({ table: v.picklist(['orders', 'stock']) }),
+      outputSchema: v.object({}),
+      annotations: { readOnlyHint: true },
+      tables: {
+        orders: { chat: true, when: { fact: 'can:orders:view', op: 'truthy' } },
+        stock: { chat: false, when: { fact: 'can:admin', op: 'truthy' } },
+      },
+      handler: async () => ({ resultType: 'complete', structuredContent: {} }),
+    });
+    const both = defineAI({ ...ai.definition, capabilities: [faq, pressed, rows], messages: {} });
+    const plain = await createTexts('fr', 'en', {
+      framework: () => ({ 'capability.faq.title': 'Questions', 'capability.browse.title': 'Lister' }),
+    });
+    expect(describeTools(both, caller(true), plain).map((t) => t.name)).toEqual(['faq', 'browse']);
+    // orders off by its when, stock by its when too: no table on
+    expect(describeTools(both, caller(false), plain).map((t) => t.name)).toEqual(['faq']);
+    // orders switched off by the editor
+    expect(describeTools(both, caller(true), plain, ['browse.orders']).map((t) => t.name)).toEqual(['faq']);
+    expect(describeTools(both, { sub: 'u1', facts: { 'can:admin': true } }, plain).map((t) => t.name)).toEqual([
+      'faq',
+      'browse',
+    ]);
+  });
+
   it('without a caller: the catalogue of server capabilities', () => {
     expect(describeTools(ai, null, texts).map((t) => t.name)).toEqual(['problem', 'faq']);
+  });
+
+  it('an agent never sees a person-only capability; a person and the catalogue do', async () => {
+    const settle = defineCapability({
+      name: 'settle',
+      inputSchema: v.object({}),
+      outputSchema: v.object({}),
+      annotations: { readOnlyHint: false },
+      personOnly: true,
+      handler: async () => ({ resultType: 'complete', structuredContent: {} }),
+    });
+    const withSettle = defineAI({
+      ...ai.definition,
+      capabilities: [...ai.definition.capabilities, settle],
+      messages: { fr: { ...ai.definition.messages?.fr, 'capability.settle.title': 'Régler' } },
+    });
+    const settleTexts = await createTexts('fr', 'en', { framework: () => undefined, app: withSettle.definition.messages });
+    expect(describeTools(withSettle, caller(true), settleTexts, [], true).map((t) => t.name)).toEqual(['problem', 'faq']);
+    expect(describeTools(withSettle, caller(true), settleTexts).map((t) => t.name)).toEqual(['problem', 'faq', 'settle']);
+    expect(describeTools(withSettle, null, settleTexts).map((t) => t.name)).toEqual(['problem', 'faq', 'settle']);
+  });
+});
+
+describe('an api capability', () => {
+  it('is a tool and an OpenAPI operation like any server capability, nested fields titled', async () => {
+    const label = defineCapability({
+      name: 'parcelLabel',
+      inputSchema: v.object({
+        lineIds: v.array(v.string()),
+        box: v.object({ length: v.number() }),
+      }),
+      outputSchema: v.object({ labelId: v.string() }),
+      annotations: { readOnlyHint: false, destructiveHint: false },
+      api: true,
+      handler: async () => ({ resultType: 'complete', structuredContent: { labelId: 'L1' } }),
+    });
+    const withLabel = defineAI({ ...ai.definition, capabilities: [...ai.definition.capabilities, label] });
+    const labelTexts = await createTexts('fr', 'en', {
+      framework: () => undefined,
+      app: {
+        fr: {
+          ...ai.definition.messages?.fr,
+          'capability.parcelLabel.title': 'Étiquette de colis',
+          'capability.parcelLabel.input.box.fields.length.title': 'Longueur (cm)',
+        },
+      },
+    });
+    const tool = describeTools(withLabel, caller(true), labelTexts, [], true).find((t) => t.name === 'parcelLabel');
+    expect(tool?.inputSchema).toMatchObject({
+      required: ['lineIds', 'box'],
+      properties: {
+        lineIds: { type: 'array', items: { type: 'string' } },
+        box: { type: 'object', properties: { length: { type: 'number', title: 'Longueur (cm)' } } },
+      },
+    });
+    const paths = (toOpenApi(withLabel, { serverUrl: 'https://api.example.test/v1', texts: labelTexts }) as {
+      paths: Record<string, unknown>;
+    }).paths;
+    expect(Object.keys(paths)).toContain('/ai/parcelLabel');
   });
 });
 
@@ -118,7 +215,7 @@ describe('paging fields', () => {
       bot: 'shop',
       capabilities: [orders],
       can: async () => false,
-      welcome: [{ text: 'Hi' }],
+      welcome: [{ id: 'all', text: 'Hi' }],
       jev: { model: 'jev-test' },
       messages: {
         en: {

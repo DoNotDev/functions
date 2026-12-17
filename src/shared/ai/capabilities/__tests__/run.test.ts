@@ -3,15 +3,20 @@
 // same key + other input 422, same key while running 409, replay of the saved response (errors
 // included), 403 and validation failures not saved (retry with the same key works), key TTL =
 // max(24 h, approval TTL), a forged bot turn in history changes nothing, history capped, fact
-// fills set by the server, actions filtered by when, manual approval returns a task.
+// fills set by the server, actions filtered by when, manual approval returns a task, the editor's
+// approval mode over the code's default, the channel reaches the handler; a capability with a
+// file field: upload_required first (nothing logged), then the handler gets the stored files
+// once the bytes are there, a missing upload an issue, a bad state 400, a test write no upload.
 
 import * as v from 'valibot';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { AI_ERROR } from '@donotdev/core/server';
 import type { CallerIdentity } from '@donotdev/core/server';
 
 import { defineAI, defineBrowserCapability, defineCapability } from '../define';
 import type { AIDefinition, Capability } from '../define';
+import { aiFile } from '../files';
 import { runCapability } from '../run';
 import { fakeJev } from './aiFixture';
 import type { CapabilityRequest } from '../run';
@@ -68,19 +73,22 @@ const secret = defineCapability({
   handler: async () => ({ resultType: 'complete', structuredContent: {} }),
 });
 
-function registry(caps: Capability[] = [problem, orders, secret, defineBrowserCapability({ name: 'openCart' })]) {
+function registry(
+  caps: Capability[] = [problem, orders, secret, defineBrowserCapability({ name: 'openCart' })],
+  over: Partial<AIDefinition<unknown>> = {}
+) {
   const def: AIDefinition<unknown> = {
     bot: 'shop',
     capabilities: caps,
     permissions: ['orders:view'],
     can: async (permission) => granted.includes(permission),
-    facts: { orderCount: { type: 'number', resolve: async () => 2 } },
+    facts: { orderCount: { type: 'number', condition: 'fact.orderCount', resolve: async () => 2 } },
     formats: { orderNumber: { pattern: '^KB-\\d{3}$' } },
-    welcome: [{ text: 'Hi' }],
+    welcome: [{ id: 'all', text: 'Hi' }],
     jev: { model: 'jev-test' },
     messages: { fr: { 'capability.orders.title': 'Commandes', 'capability.openCart.title': 'Panier' } },
   };
-  return defineAI(def);
+  return defineAI({ ...def, ...over });
 }
 
 let stores: MemoryAIStores;
@@ -102,6 +110,7 @@ function call(
     body: { contextId, language: 'fr', arguments: args, ...(history ? { history } : {}) },
     idempotencyKey: 'k-1',
     identity: user,
+    channel: 'http',
     ...rest,
   };
 }
@@ -117,6 +126,37 @@ describe('runCapability', () => {
     problemHandler.mockClear();
     ordersHandler.mockClear();
     await setup();
+  });
+
+  it("filters a result's card buttons like its actions, titled, their fields kept", async () => {
+    const cards = defineCapability({
+      name: 'cards',
+      inputSchema: v.object({}),
+      outputSchema: v.object({ cards: v.looseObject({}) }),
+      annotations: { readOnlyHint: true },
+      handler: async () => ({
+        resultType: 'complete',
+        structuredContent: {
+          cards: {
+            kind: 'orders',
+            items: [{ id: 'o1' }],
+            actions: [
+              { name: 'orders', fields: { purchase: 'id' } },
+              { name: 'secret', fields: { purchase: 'id' } },
+            ],
+          },
+        },
+      }),
+    });
+    const res = await run(
+      call({}, { name: 'cards', idempotencyKey: null }),
+      registry([problem, orders, secret, cards, defineBrowserCapability({ name: 'openCart' })])
+    );
+    expect(res.body).toMatchObject({
+      structuredContent: {
+        cards: { items: [{ id: 'o1' }], actions: [{ name: 'orders', title: 'Commandes', fields: { purchase: 'id' } }] },
+      },
+    });
   });
 
   it('runs the handler with server-filled facts and filters actions by when', async () => {
@@ -139,6 +179,32 @@ describe('runCapability', () => {
     expect(stores.log[0]).toMatchObject({ capability: 'problem', status: 200, resultType: 'complete', sub: 'u1' });
   });
 
+  it('the handler gets the entry the call came through (channel), as the adapter set it', async () => {
+    await run(call(GOOD));
+    await run(call(GOOD, { channel: 'mcp', idempotencyKey: 'k-2' }));
+    const channels = problemHandler.mock.calls.map((c) => (c[1] as unknown as { channel: string }).channel);
+    expect(channels).toEqual(['http', 'mcp']);
+  });
+
+  it('approval mode: the editor setting wins over the code default; absent both, automatic', async () => {
+    const payoutHandler = vi.fn(async () => ({ resultType: 'complete' as const, structuredContent: {} }));
+    const payout = defineCapability({
+      name: 'payout',
+      inputSchema: v.object({}),
+      outputSchema: v.object({}),
+      annotations: { readOnlyHint: false },
+      approval: { ttlMs: DAY, default: 'manual' },
+      handler: payoutHandler,
+    });
+    const ai = registry([payout]);
+    const press = (key: string) => call({}, { name: 'payout', idempotencyKey: key });
+    expect((await run(press('p-1'), ai)).body).toMatchObject({ resultType: 'task' });
+    expect(payoutHandler).not.toHaveBeenCalled();
+    await setup({ disabled: [], approval: { payout: 'auto' }, texts: {}, retentionDays: null });
+    expect((await run(press('p-2'), ai)).body).toMatchObject({ resultType: 'complete' });
+    expect(payoutHandler).toHaveBeenCalledTimes(1);
+  });
+
   it("a chat turn keeps the answer as sent (no _meta), an error its body; the widget's own calls keep none", async () => {
     const res = await run(call({ ...GOOD }));
     if (res.status !== 200) throw new Error(`answered ${res.status}`);
@@ -158,7 +224,7 @@ describe('runCapability', () => {
       widget: true,
       handler: rated,
     });
-    const widget = { name: 'rate', body: { contextId, language: 'fr', arguments: {} }, idempotencyKey: null, identity: user };
+    const widget = { name: 'rate', body: { contextId, language: 'fr', arguments: {} }, idempotencyKey: null, identity: user, channel: 'http' as const };
     expect((await run(widget, registry([problem, rate]))).status).toBe(200);
     expect(stores.log[2]).toMatchObject({ capability: 'rate', message: null });
   });
@@ -176,10 +242,33 @@ describe('runCapability', () => {
       body: { contextId, language: 'fr', arguments: {}, label: 'Je cherche des produits' },
       idempotencyKey: null,
       identity: user,
+      channel: 'http' as const,
     };
     expect((await run(press, registry([problem, browse]))).status).toBe(200);
     expect(stores.log.at(-1)).toMatchObject({ capability: 'browse', text: 'Je cherche des produits' });
     expect((await run({ ...press, body: { ...press.body, label: 'x'.repeat(301) } }, registry([problem, browse]))).status).toBe(400);
+  });
+
+  it("a press on a capability whose field takes typed text (faq's question) keeps the press's label; a typed text keeps the text", async () => {
+    const ask = defineCapability({
+      name: 'ask',
+      inputSchema: v.object({ entry: v.optional(v.string()), question: v.optional(v.string()) }),
+      outputSchema: v.object({ text: v.string() }),
+      annotations: { readOnlyHint: true },
+      fill: { question: 'message' },
+      handler: async () => ({ resultType: 'complete' as const, structuredContent: { text: 'Answer' } }),
+    });
+    const press = {
+      name: 'ask',
+      body: { contextId, language: 'fr', arguments: { entry: 'origin' }, label: 'Les produits sont-ils vraiment coréens ?' },
+      idempotencyKey: null,
+      identity: user,
+      channel: 'http' as const,
+    };
+    expect((await run(press, registry([problem, ask]))).status).toBe(200);
+    expect(stores.log.at(-1)).toMatchObject({ capability: 'ask', text: 'Les produits sont-ils vraiment coréens ?' });
+    expect((await run({ ...press, body: { contextId, language: 'fr', arguments: { question: 'origine ?' } } }, registry([problem, ask]))).status).toBe(200);
+    expect(stores.log.at(-1)).toMatchObject({ capability: 'ask', text: 'origine ?' });
   });
 
   it('unknown or browser capability: 404; malformed body: 400', async () => {
@@ -311,6 +400,7 @@ describe('runCapability', () => {
       facts: {
         orderCount: {
           type: 'number',
+          condition: 'fact.orderCount',
           resolve: async () => {
             throw new Error('db');
           },
@@ -386,5 +476,93 @@ describe('runCapability', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     problemHandler.mockResolvedValueOnce({ resultType: 'complete', structuredContent: { nope: 1 } } as never);
     expect((await run(call(GOOD))).status).toBe(500);
+  });
+  describe('file arguments', () => {
+    const seen = vi.fn();
+    const snap = defineCapability({
+      name: 'snap',
+      inputSchema: v.object({ photo: aiFile({ accept: ['image/jpeg'], maxSize: 100 }) }),
+      outputSchema: v.object({}),
+      annotations: { readOnlyHint: false, destructiveHint: false },
+      files: 'ai_reports',
+      handler: async (input) => {
+        seen(input);
+        return { resultType: 'complete', structuredContent: {} };
+      },
+    });
+    const TEXTS = {
+      'capability.files.failed': 'File failed',
+      'capability.testMode.blocked': 'Blocked',
+      'capability.snap.title': 'Snap',
+    };
+    const runSnap = (req: CapabilityRequest) =>
+      runCapability(registry([snap], { testers: { fact: 'can:orders:view', op: 'truthy' } }), req, {
+        stores,
+        platform: null,
+        frameworkTexts: () => TEXTS,
+        jev: fakeJev().jev,
+        spend: async () => true,
+        now,
+      });
+    const photo = { id: 'p1', name: 'a.jpg', mimeType: 'image/jpeg', size: 5 };
+    const snapCall = (requestState?: string, extra: Record<string, unknown> = {}): CapabilityRequest => {
+      const req = call({ photo }, { name: 'snap' });
+      return { ...req, body: { ...(req.body as object), ...(requestState ? { requestState } : {}), ...extra } };
+    };
+    const pathOf = (target: { url: string }) => target.url.replace('memory://upload/', '');
+    type Uploading = { uploads: { fileId: string; url: string; headers: unknown; credentials: string }[]; requestState: string };
+
+    beforeEach(() => seen.mockClear());
+
+    it('the first call answers upload_required: nothing runs, nothing is logged; the same call with the state, once the bytes are put, reaches the handler with the stored file', async () => {
+      const first = await runSnap(snapCall());
+      expect(first).toMatchObject({
+        status: 200,
+        body: {
+          resultType: 'upload_required',
+          uploads: [{ fileId: 'p1', headers: { 'Content-Type': 'image/jpeg' }, credentials: 'omit' }],
+          requestState: expect.any(String),
+        },
+      });
+      expect(seen).not.toHaveBeenCalled();
+      expect(stores.log).toHaveLength(0);
+      const { uploads, requestState } = first.body as unknown as Uploading;
+      const path = pathOf(uploads[0]!);
+      expect(path).toMatch(/^ai_reports\/u1\/[0-9a-f-]{36}\.jpg$/);
+
+      stores.fileRows.set(path, { mimeType: 'image/jpeg', bytes: new Uint8Array(5) });
+      const second = await runSnap(snapCall(requestState));
+      expect(second.body).toMatchObject({ resultType: 'complete', structuredContent: {} });
+      expect(seen).toHaveBeenCalledTimes(1);
+      expect(seen).toHaveBeenCalledWith({
+        photo: { private: true, path, filename: 'a.jpg', size: 5, mimeType: 'image/jpeg', uploadedAt: new Date(clock).toISOString() },
+      });
+      expect(stores.log).toHaveLength(1);
+    });
+
+    it('a file not uploaded is an issue on its field (the handler never runs); once put, the same call and key go through', async () => {
+      const { uploads, requestState } = (await runSnap(snapCall())).body as unknown as Uploading;
+      const lacking = await runSnap(snapCall(requestState));
+      expect(lacking.body).toMatchObject({ resultType: 'complete', isError: true, issues: [{ path: 'photo', message: 'File failed' }] });
+      expect(seen).not.toHaveBeenCalled();
+      stores.fileRows.set(pathOf(uploads[0]!), { mimeType: 'image/jpeg', bytes: new Uint8Array(5) });
+      expect((await runSnap(snapCall(requestState))).body).toMatchObject({ resultType: 'complete', structuredContent: {} });
+      expect(seen).toHaveBeenCalledTimes(1);
+    });
+
+    it('a state that is not this caller\'s for this call is 400 request-state-invalid', async () => {
+      expect(await runSnap(snapCall('forged'))).toMatchObject({ status: 400, body: { code: AI_ERROR.REQUEST_STATE } });
+      const { requestState } = (await runSnap(snapCall())).body as unknown as Uploading;
+      clock += 2 * 60 * 60 * 1000 + 1;
+      expect(await runSnap(snapCall(requestState))).toMatchObject({ status: 400, body: { code: AI_ERROR.REQUEST_STATE } });
+      expect(seen).not.toHaveBeenCalled();
+    });
+
+    it('a test-mode write asks for no upload and runs no handler: it says what it would have done', async () => {
+      const res = await runSnap(snapCall(undefined, { test: { draft: false } }));
+      expect(res.body).toMatchObject({ resultType: 'complete', structuredContent: { text: 'Blocked' } });
+      expect(seen).not.toHaveBeenCalled();
+      expect(stores.fileRows.size).toBe(0);
+    });
   });
 });

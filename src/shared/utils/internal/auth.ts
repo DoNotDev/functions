@@ -201,41 +201,19 @@ export async function verifyToken(
 }
 
 /**
- * Verify a Supabase JWT token using the Supabase admin client.
- * Requires SUPABASE_URL and SUPABASE_SECRET_KEY (or SUPABASE_SERVICE_ROLE_KEY) env vars.
+ * Verify a Supabase access token locally: signature against the project's published keys,
+ * issuer, audience, expiry (`verifyAccessToken`; no call to Auth). Needs `SUPABASE_URL`.
+ * `@supabase/supabase-js` and `jose` load on first use only (Firebase deployments never do).
  *
- * @version 0.1.0
+ * @version 0.2.0
  * @since 0.5.0
  * @author AMBROISE PARK Consulting
  */
 async function verifySupabaseToken(token: string): Promise<{ uid: string }> {
-  // Lazy import to avoid pulling in @supabase/supabase-js when using Firebase
-  const { createClient } = await import('@supabase/supabase-js');
-
-  const supabaseUrl = process.env.SUPABASE_URL;
-  const secretKey =
-    process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-  if (!supabaseUrl || !secretKey) {
-    throw new Error(
-      'Missing SUPABASE_URL or SUPABASE_SECRET_KEY/SUPABASE_SERVICE_ROLE_KEY environment variables'
-    );
-  }
-
-  const supabaseAdmin = createClient(supabaseUrl, secretKey, {
-    auth: { autoRefreshToken: false, persistSession: false },
-  });
-
-  const {
-    data: { user },
-    error,
-  } = await supabaseAdmin.auth.getUser(token);
-
-  if (error || !user) {
-    throw new Error('Invalid or expired token');
-  }
-
-  return { uid: user.id };
+  const { verifyAccessToken } = await import('../../../supabase/caller.js');
+  const { caller } = await verifyAccessToken(token);
+  if (!caller.uid) throw new Error('Invalid or expired token');
+  return { uid: caller.uid };
 }
 
 /**

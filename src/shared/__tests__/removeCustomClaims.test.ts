@@ -16,6 +16,9 @@ vi.mock('../../firebase/baseFunction.js', () => ({
 vi.mock('../../supabase/baseFunction.js', () => ({
   createSupabaseHandler: (_name: string, _schema: unknown, handler: unknown) => handler,
 }));
+vi.mock('../../supabase/serviceClient.js', () => ({
+  createAdminClient: () => ({ auth: { admin: { getUserById, updateUserById } } }),
+}));
 
 import { removeCustomClaims } from '../../firebase/auth/removeCustomClaims.js';
 import { createRemoveCustomClaims } from '../../supabase/auth/removeCustomClaims.js';
@@ -58,7 +61,6 @@ for (const provider of ['firebase', 'supabase'] as const) {
       : createRemoveCustomClaims()) as unknown as Handler;
     const context = {
       uid: 'user-1',
-      supabaseAdmin: { auth: { admin: { getUserById, updateUserById } } },
     };
 
     it.each(protectedKeys)('rejects protected %s removal before accessing the provider', async (key) => {

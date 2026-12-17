@@ -27,6 +27,7 @@ import {
 } from '@donotdev/core/server';
 import type { BulkRequest, BulkResponse } from '@donotdev/core/server';
 
+import { roleCaller } from '../../../shared/crud/access.js';
 import { executeBulk } from '../../../shared/crud/bulkCore.js';
 import {
   DoNotDevError,
@@ -134,8 +135,7 @@ export default async function handler(
       // advertise 'user' across the three buckets (the surrounding auth layer
       // has already verified the token).
       access: { create: 'user', update: 'user', delete: 'user' },
-      uid,
-      userRole: 'user',
+      caller: roleCaller({ uid, userRole: 'user' }),
       // Stored rows of the updated ids (the status rule reads their status).
       readStored: async (ids) => {
         const db = getFirebaseAdminFirestore();

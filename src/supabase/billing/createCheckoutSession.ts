@@ -17,6 +17,7 @@ import { createCheckoutAlgorithm } from '../../shared/billing/createCheckout.js'
 import type { StripeSessionProvider } from '../../shared/billing/createCheckout.js';
 import { initStripe, stripe, validateStripeEnvironment } from '../../shared/billing/stripeClient.js';
 import { createSupabaseHandler } from '../baseFunction.js';
+import { createAdminClient } from '../serviceClient.js';
 import { createSupabaseAuthProvider } from '../helpers/authProvider.js';
 
 // =============================================================================
@@ -40,7 +41,7 @@ export function createCheckoutSession(billingConfig: StripeBackConfig) {
       initStripe(getStripeKey());
       validateStripeEnvironment();
 
-      const authProvider = createSupabaseAuthProvider(ctx.supabaseAdmin);
+      const authProvider = createSupabaseAuthProvider(createAdminClient());
 
       const stripeProvider: StripeSessionProvider = {
         async createStripeSession(params) {

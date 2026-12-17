@@ -14,6 +14,7 @@ import * as v from 'valibot';
 import type { OAuthPurpose } from '@donotdev/core/server';
 
 import { createSupabaseHandler } from '../baseFunction.js';
+import { createAdminClient } from '../serviceClient.js';
 import type { SupabaseHandlerContext } from '../baseFunction.js';
 
 const getConnectionsSchema = v.object({
@@ -43,7 +44,7 @@ export function createGetConnections() {
     'get-connections',
     getConnectionsSchema,
     async (data: { purpose?: OAuthPurpose }, ctx: SupabaseHandlerContext) => {
-      let query = ctx.supabaseAdmin
+      let query = createAdminClient()
         .from('oauth_connections')
         .select('*')
         .eq('user_id', ctx.uid);

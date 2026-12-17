@@ -71,6 +71,21 @@ export function flattenMessages(tree: unknown, prefix = ''): Record<string, stri
   return out;
 }
 
+/** i18next's plural suffixes (cardinal and ordinal): `key_one`, `key_ordinal_few`. */
+const PLURAL_SUFFIX = /_(?:ordinal_)?(?:zero|one|two|few|many|other)$/;
+
+/**
+ * The key a text is looked up by, without its plural suffix: i18next resolves `t(key, { count })`
+ * to `key_one`, `key_other`... in each language's own plural forms, so `key`, `key_one` and
+ * `key_few` are one text (a language may need a form another lacks: Polish `_few`).
+ *
+ * @param key - A text key as a layer holds it
+ * @returns The key without its plural suffix
+ */
+export function textKeyBase(key: string): string {
+  return key.replace(PLURAL_SUFFIX, '');
+}
+
 function languageChain(language: string, fallback: string): string[] {
   const base = language.split('-')[0] ?? language;
   return [...new Set([language, base, fallback])];

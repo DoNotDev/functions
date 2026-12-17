@@ -13,6 +13,7 @@
 import * as v from 'valibot';
 
 import { createSupabaseHandler } from '../baseFunction.js';
+import { createAdminClient } from '../serviceClient.js';
 
 // =============================================================================
 // Schema
@@ -86,10 +87,11 @@ export function createRemoveCustomClaims() {
       }
 
       // Get current app_metadata
+      const supabaseAdmin = createAdminClient();
       const {
         data: { user },
         error: getUserError,
-      } = await ctx.supabaseAdmin.auth.admin.getUserById(ctx.uid);
+      } = await supabaseAdmin.auth.admin.getUserById(ctx.uid);
       if (getUserError || !user) {
         throw new Error('User not found');
       }
@@ -109,7 +111,7 @@ export function createRemoveCustomClaims() {
         data.claimsToRemove.map((key) => [key, null])
       );
       const { error: updateError } =
-        await ctx.supabaseAdmin.auth.admin.updateUserById(ctx.uid, {
+        await supabaseAdmin.auth.admin.updateUserById(ctx.uid, {
           app_metadata: removals,
         });
       if (updateError) throw updateError;

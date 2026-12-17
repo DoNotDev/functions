@@ -21,5 +21,16 @@ export {
   type PreparedUpdate,
   type BulkRowSchema,
 } from './bulkCore.js';
-export { writtenOf } from './written.js';
-export { callerUid, writeDescriptorOf } from './access.js';
+export { assertStoredRow, writtenOf } from './written.js';
+export {
+  assertFieldsReadable,
+  assertReadAudience,
+  callerUid,
+  entityOf,
+  isEntity,
+  ownershipFilterOf,
+  roleCaller,
+  visibleRow,
+  writeDescriptorOf,
+} from './access.js';
+export type { CrudCaller } from './access.js';

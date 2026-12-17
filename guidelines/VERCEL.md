@@ -84,7 +84,8 @@ In **Vercel Dashboard > Project > Settings > Environment Variables**, add your a
 
 **Server-side (Vercel Functions only):**
 - `STRIPE_SECRET_KEY` (if using billing)
-- `SUPABASE_SERVICE_ROLE_KEY` (if using Supabase)
+- `SUPABASE_URL` (if using Supabase): caller tokens are verified locally against the project's published keys, no call to Auth
+- `SUPABASE_SECRET_KEY` (if using Supabase): the service client, for the rate-limit counters and billing only (`SERVICE_CLIENT_MODULES`)
 
 For Next.js apps, replace the `VITE_` prefix with `NEXT_PUBLIC_` (same var names, different prefix).
 

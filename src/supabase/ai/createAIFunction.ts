@@ -4,21 +4,25 @@
  * @fileoverview The `ai` function - Supabase Edge Function adapter (thin)
  * @description One deployed function `ai` (`AI_ROUTE.FUNCTION`), one path per endpoint
  * (`POST ai/list`, `ai/route`, `ai/<capability>`; `GET ai/describe`,
- * `ai/openapi.json`; `ai/mcp`, the MCP wrapper for agents). This file only adapts Supabase to the provider-free core
+ * `ai/openapi.json`, `ai/agents` (the MCP server's public summary for the site's llms.txt, with
+ * `mcp` only); `ai/mcp`, the MCP wrapper for agents). This file only adapts Supabase to the provider-free core
  * (`shared/ai/capabilities`): it reads the request, names the operation (`aiOperation`, before any
  * auth), lets `createSupabaseHandler` authenticate (guests included) and rate-limit each POST path
  * on its own counter (`ai-<name>`, its limits), takes the caller's `sub` from the session the
- * handler verified (or the app's `resolveCaller`), builds the Postgres stores, the Jev client
+ * handler verified (or the app's `resolveCaller`; its calls run on the `http` channel, `ai/mcp`'s
+ * on `mcp`: `AIChannel`), builds the Postgres stores, the Jev client
  * (the router's and the built-ins' questions, one secret) and the router's counters (the framework's rate limiter, per account else client IP), and writes the core's
  * status and body. GET paths need no caller. Every path is rate-limited and its body capped
  * (`MAX_BODY_BYTES`): POST paths by `createSupabaseHandler`, GET paths and `ai/mcp` per client IP
  * before anything else (the agent's token is checked after). It reuses the base function's env,
  * admin client and CORS / JSON helpers. `ai/mcp` has its own auth: the agent's bearer token,
  * by default a token of the project's Supabase Auth (its OAuth 2.1 server issues them to
- * agents), checked with `auth.getUser` (`supabaseAgentToken`), else the app's `mcp.verifyToken`;
- * it is never forwarded. An agent call's handler context has the user as `uid` and no user
- * client (`supabaseCaller` throws: read with `supabaseAdmin` and check ownership in the
- * handler); its calls count on the same rate limiter, per user. Framework texts are the core package's
+ * agents), checked locally against the project's keys (`supabaseAgentToken`), else the app's
+ * `mcp.verifyToken`; it is never sent outside the project. An agent call's handler context has
+ * the user as `uid` and `principal` (read through the admin client once per request,
+ * `callerById`: role, effective tier; the agent has exactly its user's rights) and a database
+ * client acting as that user (`supabaseCaller`, `asCaller`: row policies and grants decide as
+ * for the user's session); its calls count on the same rate limiter, per user. A call on the `http` paths has the session's role (`createSupabaseHandler`). Framework texts are the core package's
  * `ai_<lang>.json` (`capability.*`), imported as JSON modules (Deno resolves them through the
  * package's `./locales/*` export).
  *
@@ -49,9 +53,8 @@ import {
   getClientIp,
   JEV,
   rateLimitKey,
-  readJwtPayload,
 } from '@donotdev/core/server';
-import type { RequestCaller } from '@donotdev/core/server';
+import type { CallerIdentity, RequestCaller } from '@donotdev/core/server';
 
 import type { AIRegistry } from '../../shared/ai/capabilities/define.js';
 import {
@@ -64,15 +67,16 @@ import type { AIHttpResponse } from '../../shared/ai/capabilities/dispatch.js';
 import { handleMcp } from '../../shared/ai/capabilities/mcp.js';
 import type { AgentToken } from '../../shared/ai/capabilities/mcp.js';
 import type { ChatRouteJev } from '../../shared/ai/capabilities/route.js';
+import type { RunDeps } from '../../shared/ai/capabilities/run.js';
 import { flattenMessages } from '../../shared/ai/capabilities/translate.js';
 import type { Messages } from '../../shared/ai/capabilities/translate.js';
 import { callJev } from '../../shared/ai/jev.js';
 import { httpError } from '../../shared/errorHandling.js';
 import { logger } from '../../shared/logger.js';
+import { callerById } from '../auth/databaseRole.js';
 import {
   bodyTooLarge,
   corsPreflight,
-  createAdminClient,
   createSupabaseHandler,
   getEnv,
   jsonResponse,
@@ -80,6 +84,9 @@ import {
   readJsonBody,
 } from '../baseFunction.js';
 import type { SupabaseHandlerContext } from '../baseFunction.js';
+import { asCaller, verifyAccessToken } from '../caller.js';
+import { createAdminClient } from '../serviceClient.js';
+import type { VisitorOptions } from '../visitor.js';
 import { checkRateLimitWithPostgres, isRateLimitBlocked } from '../utils/rateLimiter.js';
 import { createPostgresAIStores } from './postgresStores.js';
 
@@ -87,6 +94,12 @@ import { createPostgresAIStores } from './postgresStores.js';
 export interface AIFunctionOptions {
   /** The app's AI (`defineAI`), on the Supabase handler context. */
   ai: AIRegistry<SupabaseHandlerContext>;
+  /**
+   * Site visitors (a chat widget on the tenants' sites): a call without a user session that
+   * carries a site key runs as a visitor of the key's tenant (`dndev_visitor`), so the entity
+   * capabilities read only that tenant's rows. See `VisitorOptions`.
+   */
+  visitors?: VisitorOptions;
   /** Jev client, injectable for tests. Default `callJev`. */
   call?: ChatRouteJev['call'];
   /**
@@ -96,8 +109,10 @@ export interface AIFunctionOptions {
   mcp?: {
     /**
      * The public URL clients call (e.g. `https://shop.example/mcp`, rewritten by the app's host
-     * to `<SUPABASE_URL>/functions/v1/ai/mcp`): the protected-resource metadata's `resource`, and
-     * its base in the 401 `WWW-Authenticate` (`<resource>/.well-known/oauth-protected-resource`).
+     * to `<SUPABASE_URL>/functions/v1/ai/mcp`; a Next app's build writes those rewrites itself
+     * when it finds this option): the protected-resource metadata's `resource`, its base in the
+     * 401 `WWW-Authenticate` (`<resource>/.well-known/oauth-protected-resource`), and the
+     * `resource` of `GET ai/agents`, which the site's llms.txt checks against its own URL.
      */
     resource: string;
     /** Authorization servers issuing agent tokens. Default: `[<SUPABASE_URL>/auth/v1]`. */
@@ -108,27 +123,22 @@ export interface AIFunctionOptions {
 }
 
 /**
- * Verifies a token of the project's Supabase Auth with `auth.getUser`: Auth checks it on the
- * server, session included, so a revoked grant or a signed-out session stops at once, whatever
- * the project's signing keys. The agent is the token's `client_id` claim (OAuth 2.1 server
- * tokens carry it), read once the token is verified; a session token without it is the user's
- * own (no agent).
+ * Verifies a token of the project's Supabase Auth locally (`verifyAccessToken`: signature
+ * against the project's keys, issuer, audience, expiry; no call to Auth). The agent is the
+ * token's `client_id` claim (OAuth 2.1 server tokens carry it); a session token without it is
+ * the user's own (no agent). A revoked grant stops when its token expires.
  *
- * @param supabaseAdmin - The admin client
  * @param token - The bearer token
- * @returns The user and the agent, or null when Auth refuses the token
+ * @returns The user and the agent, or null when the token is refused
  */
-export async function supabaseAgentToken(
-  supabaseAdmin: SupabaseClient,
-  token: string
-): Promise<AgentToken | null> {
-  const {
-    data: { user },
-    error,
-  } = await supabaseAdmin.auth.getUser(token);
-  if (error || !user) return null;
-  const clientId = readJwtPayload(token)?.client_id;
-  return { sub: user.id, clientId: typeof clientId === 'string' && clientId ? clientId : null };
+export async function supabaseAgentToken(token: string): Promise<AgentToken | null> {
+  try {
+    const { caller, clientId } = await verifyAccessToken(token);
+    if (!caller.uid) return null;
+    return { sub: caller.uid, clientId: clientId ?? null };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -177,6 +187,67 @@ export function aiFrameworkTexts(language: string): Messages | undefined {
   return flattened.get(language);
 }
 
+/**
+ * The Jev client of the app's AI (the router's and the built-ins' questions), its key read per
+ * call. Shared by the `ai` function and the admin function (an approved task's handler may ask
+ * Jev).
+ *
+ * @param ai - The app's AI
+ * @param call - The Jev call, injectable for tests; default `callJev`
+ * @returns The client
+ */
+export function aiJev<P>(ai: AIRegistry<P>, call: ChatRouteJev['call'] = callJev): ChatRouteJev {
+  return { call, apiKey: jevApiKey, model: ai.definition.jev.model };
+}
+
+/**
+ * Who calls, as the capabilities read it: the app's `resolveCaller` when it has one, else the
+ * session's account (`sub`; null for a guest). Shared by the `ai` function and the admin function.
+ *
+ * @param ai - The app's AI
+ * @param ctx - The handler context `createSupabaseHandler` verified
+ * @returns The caller
+ */
+export async function aiCaller(
+  ai: AIRegistry<SupabaseHandlerContext>,
+  ctx: SupabaseHandlerContext
+): Promise<CallerIdentity> {
+  return ai.definition.resolveCaller ? ai.definition.resolveCaller(ctx) : { sub: ctx.guest ? null : ctx.uid };
+}
+
+/**
+ * What a run needs on Supabase (`RunDeps`): the Postgres stores of the app's bot, the handler
+ * context as the platform, the framework texts, Jev, and the caller's counter on the framework's
+ * rate limiter (per account, else client IP). Shared by the `ai` function and the admin function.
+ *
+ * @param ai - The app's AI
+ * @param ctx - The handler context
+ * @param jev - The Jev client ({@link aiJev})
+ * @returns The run's dependencies
+ */
+export function aiRunDeps(
+  ai: AIRegistry<SupabaseHandlerContext>,
+  ctx: SupabaseHandlerContext,
+  jev: ChatRouteJev
+): RunDeps<SupabaseHandlerContext> {
+  // the AI system tables (conversations, tasks, FAQ) and the counters: system module
+  const supabaseAdmin = createAdminClient();
+  return {
+    stores: createPostgresAIStores(supabaseAdmin, ai.definition.bot),
+    platform: ctx,
+    frameworkTexts: aiFrameworkTexts,
+    jev,
+    spend: async (operation, limits) =>
+      (
+        await checkRateLimitWithPostgres(
+          supabaseAdmin,
+          rateLimitKey(operation, ctx.caller),
+          ctx.guest ? limits.guest : limits.user
+        )
+      ).allowed,
+  };
+}
+
 /** The JSON response of the core, with CORS. */
 function write(response: AIHttpResponse): Response {
   return jsonResponse(response.body, response.status, response.headers);
@@ -202,11 +273,7 @@ function write(response: AIHttpResponse): Response {
  */
 export function createAIFunction(options: AIFunctionOptions): (req: Request) => Promise<Response> {
   const { ai } = options;
-  const jev: ChatRouteJev = {
-    call: options.call ?? callJev,
-    apiKey: jevApiKey,
-    model: ai.definition.jev.model,
-  };
+  const jev = aiJev(ai, options.call);
   // one handler per POST path: each its own rate-limit counter and limits
   const handlers = new Map<string, (req: Request) => Promise<Response>>();
 
@@ -246,7 +313,7 @@ export function createAIFunction(options: AIFunctionOptions): (req: Request) => 
           ai,
           resource: o.resource,
           authorizationServers: o.authorizationServers ?? [`${getEnv('SUPABASE_URL')}/auth/v1`],
-          verifyToken: o.verifyToken ?? ((token) => supabaseAgentToken(supabaseAdmin, token)),
+          verifyToken: o.verifyToken ?? supabaseAgentToken,
           stores: createPostgresAIStores(supabaseAdmin, ai.definition.bot),
           frameworkTexts: aiFrameworkTexts,
           jev,
@@ -254,17 +321,24 @@ export function createAIFunction(options: AIFunctionOptions): (req: Request) => 
             const key = rateLimitKey(operation, { kind: 'user', uid: agent.sub });
             return (await checkRateLimitWithPostgres(supabaseAdmin, key, limit)).allowed;
           },
-          platform: (agent): SupabaseHandlerContext => ({
-            uid: agent.sub,
-            userRole: 'user',
-            guest: false,
-            caller: { kind: 'user', uid: agent.sub },
-            supabaseAdmin,
-            supabaseCaller: () => {
-              throw new Error('ai/mcp: an agent call has no user session (no token passthrough)');
-            },
-            headers: req.headers,
-          }),
+          // the agent has exactly its user's rights: the user read once per call (role, effective
+          // tier), and its database client acts as that user (`asCaller`: the database decides);
+          // the minted token keeps the agent's OAuth client (`client_id`: audit, attribution)
+          platform: async (agent): Promise<SupabaseHandlerContext> => {
+            const user = await callerById(agent.sub, supabaseAdmin);
+            const session = agent.clientId ? { ...user, clientId: agent.clientId } : user;
+            const db = asCaller(session);
+            return {
+              uid: agent.sub,
+              userRole: session.caller.role,
+              guest: false,
+              caller: { kind: 'user', uid: agent.sub },
+              principal: session.caller,
+              session,
+              supabaseCaller: () => db,
+              headers: req.headers,
+            };
+          },
         }
       )
     );
@@ -286,6 +360,7 @@ export function createAIFunction(options: AIFunctionOptions): (req: Request) => 
           stores: createPostgresAIStores(supabaseAdmin, ai.definition.bot),
           frameworkTexts: aiFrameworkTexts,
           serverUrl: `${getEnv('SUPABASE_URL')}/functions/v1`,
+          mcpResource: options.mcp ? options.mcp.resource : null,
         })
       );
 
@@ -295,33 +370,20 @@ export function createAIFunction(options: AIFunctionOptions): (req: Request) => 
         op.operation,
         v.unknown(),
         async (body, ctx) => {
-          const identity = ai.definition.resolveCaller
-            ? await ai.definition.resolveCaller(ctx)
-            : { sub: ctx.guest ? null : ctx.uid };
+          const supabaseAdmin = createAdminClient();
           const response = await dispatchAI(
             ai,
             op,
-            { headers: ctx.headers, body, identity },
+            { headers: ctx.headers, body, identity: await aiCaller(ai, ctx) },
             {
-              stores: createPostgresAIStores(ctx.supabaseAdmin, ai.definition.bot),
-              platform: ctx,
-              frameworkTexts: aiFrameworkTexts,
-              jev,
-              spend: async (operation, limits) =>
-                (
-                  await checkRateLimitWithPostgres(
-                    ctx.supabaseAdmin,
-                    rateLimitKey(operation, ctx.caller),
-                    ctx.guest ? limits.guest : limits.user
-                  )
-                ).allowed,
+              ...aiRunDeps(ai, ctx, jev),
               counters: {
                 blocked: (operation) =>
-                  isRateLimitBlocked(ctx.supabaseAdmin, rateLimitKey(operation, ctx.caller)),
+                  isRateLimitBlocked(supabaseAdmin, rateLimitKey(operation, ctx.caller)),
                 count: async (operation, limit) =>
                   (
                     await checkRateLimitWithPostgres(
-                      ctx.supabaseAdmin,
+                      supabaseAdmin,
                       rateLimitKey(operation, ctx.caller),
                       limit
                     )
@@ -333,7 +395,11 @@ export function createAIFunction(options: AIFunctionOptions): (req: Request) => 
         },
         'guest',
         undefined,
-        { rateLimit: op.limits.user, guests: { rateLimit: op.limits.guest } }
+        {
+          rateLimit: op.limits.user,
+          guests: { rateLimit: op.limits.guest },
+          ...(options.visitors ? { visitors: options.visitors } : {}),
+        }
       );
       handlers.set(op.name, handler);
     }

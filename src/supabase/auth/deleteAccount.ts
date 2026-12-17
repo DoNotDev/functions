@@ -13,6 +13,7 @@
 import * as v from 'valibot';
 
 import { createSupabaseHandler } from '../baseFunction.js';
+import { createAdminClient } from '../serviceClient.js';
 import type { SupabaseHandlerContext } from '../baseFunction.js';
 
 // =============================================================================
@@ -110,7 +111,7 @@ export function createDeleteAccount(options: DeleteAccountOptions = {}) {
         }
       }
 
-      const { error } = await ctx.supabaseAdmin.auth.admin.deleteUser(ctx.uid);
+      const { error } = await createAdminClient().auth.admin.deleteUser(ctx.uid);
       if (error) throw error;
 
       return { success: true };

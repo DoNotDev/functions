@@ -1,0 +1,316 @@
+// packages/functions/src/shared/ai/admin/__tests__/operations.test.ts
+// The admin function's operations, run through runAIAdmin as the adapter runs them once the
+// admin role passed (approve / refuse: tasks.test.ts; reportReply: reports.test.ts; the publish
+// checks, botCapabilities, botTexts, botScript and the approval rules: adminBot.test.ts):
+// - the door: an unknown operation 404, a malformed body 400, a caller without account 403, a
+//   write without key 400, an input refused on its fields (nothing run), an answer outside the
+//   output schema 500, a write replayed by its key; none of them is a capability (the ai function
+//   answers 404);
+// - stats: KPIs against the previous period of equal length, open reports, unanswered texts
+//   grouped (a question flagged handled leaves them until it is asked again);
+// - publish: a note is required; each publish is a version (settings, note, author, date), the
+//   last ones kept, in the same store step; the draft changes nothing until published;
+// - restore: a version into the draft only; the draft keeps its approval modes unless asked.
+
+import * as v from 'valibot';
+import { describe, expect, it } from 'vitest';
+
+import { AI_ADMIN_OPERATIONS, AI_LIMITS, DEFAULT_BOT_SETTINGS } from '@donotdev/core/server';
+
+import { greeting } from '../../builtins/reply';
+import { clock, fakeMail, frameworkTexts, guest, harness, now, staff, user } from '../../builtins/__tests__/builtinsFixture';
+import { defineCapability } from '../../capabilities/define';
+import type { AITurn } from '../../capabilities/stores';
+import { aiAdminOperations } from '../operations';
+import type { AIAdminOperation } from '../operations';
+import { runAIAdmin } from '../run';
+
+const content = (res: { body: unknown }) =>
+  (res.body as { structuredContent: Record<string, unknown> }).structuredContent;
+
+/** Logs a turn straight into the store (a route with no outcome unless `over` says). */
+const logTurn = (h: ReturnType<typeof harness>, contextId: string, at: string, over: Partial<AITurn> = {}) =>
+  h.stores.turns.append({
+    contextId,
+    at,
+    kind: 'route',
+    capability: null,
+    sub: null,
+    actor: null,
+    language: 'en',
+    status: 200,
+    resultType: null,
+    code: null,
+    text: null,
+    reply: null,
+    message: null,
+    ...over,
+  });
+
+/** A report filed in `contextId`. */
+const fileReport = (h: ReturnType<typeof harness>, contextId: string, createdAt: string) =>
+  h.stores.reports.create({
+    kind: 'bug',
+    contextId,
+    sub: null,
+    language: 'en',
+    email: null,
+    text: 'broken',
+    purchase: null,
+    purchaseTitle: null,
+    items: null,
+    page: null,
+    appVersion: null,
+    createdAt,
+  });
+
+/** A writing capability manual approval is possible for. */
+const refund = defineCapability({
+  name: 'refund',
+  inputSchema: v.object({}),
+  outputSchema: v.object({ ok: v.literal(true) }),
+  annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+  approval: { ttlMs: 60_000 },
+  handler: async () => ({ resultType: 'complete' as const, structuredContent: { ok: true as const } }),
+});
+
+describe('the admin function door', () => {
+  it('every operation of the wire contract, reportReply only with the app\'s report mail, faqSync only with its sitemap', () => {
+    const mail = { email: fakeMail().email, addresses: async () => ({ from: 'a@x.test', to: 'b@x.test' }) };
+    const faqSync = { sitemap: 'https://shop.test/sitemap.xml' };
+    expect([...aiAdminOperations({ reportReply: { mail }, faqSync }).keys()]).toEqual([...AI_ADMIN_OPERATIONS]);
+    expect([...aiAdminOperations().keys()]).toEqual(
+      AI_ADMIN_OPERATIONS.filter((name) => name !== 'reportReply' && name !== 'faqSync')
+    );
+  });
+
+  it('none is a capability: the ai function answers 404', async () => {
+    const h = harness([]);
+    const ctx = await h.open(staff);
+    for (const name of AI_ADMIN_OPERATIONS)
+      expect((await h.run(staff, ctx, name, {}, { key: 'k' })).status, name).toBe(404);
+  });
+
+  it('unknown operation 404, malformed body 400, no account 403, a write without key 400', async () => {
+    const h = harness([]);
+    expect((await h.admin(staff, 'nope')).status).toBe(404);
+    expect((await h.admin(guest, 'stats', { days: 7 })).status).toBe(403);
+    expect((await h.admin(staff, 'unansweredHandled', { text: 'x', language: 'en' }, { key: null })).status).toBe(400);
+    const malformed = await h.admin(staff, 'stats', {}, { body: { arguments: { days: 7 } } });
+    expect(malformed.status).toBe(400);
+  });
+
+  it('an answer outside the output schema is a bug: 500, nothing of it sent', async () => {
+    const h = harness([]);
+    const broken: AIAdminOperation<unknown> = {
+      name: 'stats',
+      inputSchema: v.object({}),
+      outputSchema: v.object({ days: v.number() }),
+      write: false,
+      personOnly: false,
+      run: async () => ({ resultType: 'complete', structuredContent: { days: 'seven' } }),
+    };
+    const res = await runAIAdmin(
+      h.ai,
+      new Map([['stats', broken]]),
+      { name: 'stats', body: { language: 'en', arguments: {} }, idempotencyKey: null, identity: staff, channel: 'http' },
+      { stores: h.stores, platform: null, frameworkTexts, jev: h.jev, spend: h.spend, now }
+    );
+    expect(res.status).toBe(500);
+    expect(JSON.stringify(res.body)).not.toContain('seven');
+  });
+
+  it('an input refused on its fields runs nothing; a write is replayed by its key', async () => {
+    const h = harness([]);
+    expect((await h.admin(staff, 'stats', { days: 0 })).body).toMatchObject({ isError: true, issues: [{ path: 'days' }] });
+    expect((await h.admin(staff, 'botSettingsPublish', { note: 'one' }, { key: 'k1' })).status).toBe(200);
+    expect((await h.admin(staff, 'botSettingsPublish', { note: 'one' }, { key: 'k1' })).status).toBe(200);
+    expect(h.stores.versionRows).toHaveLength(1);
+    // the same key with another input
+    expect((await h.admin(staff, 'botSettingsPublish', { note: 'two' }, { key: 'k1' })).status).toBe(422);
+  });
+});
+
+describe('stats and unanswered questions', () => {
+  it('stats: KPIs against the previous period of equal length, open reports, unanswered texts grouped', async () => {
+    const h = harness([]);
+    const a = crypto.randomUUID();
+    const b = crypto.randomUUID();
+    const old = crypto.randomUUID();
+    // the last 7 days: [2026-12-02T10:00, 2026-12-09T10:00)
+    await logTurn(h, a, '2026-12-08T10:00:00.000Z', { outcome: 'offtopic', text: 'Do you ship to  Canada?' });
+    await logTurn(h, b, '2026-12-09T09:00:00.000Z', { outcome: 'offtopic', text: ' do you ship to canada? ', language: 'fr' });
+    await logTurn(h, b, '2026-12-09T09:01:00.000Z', { outcome: 'offtopic', text: 'Gift wrap?' });
+    await logTurn(h, b, '2026-12-09T09:02:00.000Z', { outcome: 'abuse', text: 'idiot' });
+    await logTurn(h, b, '2026-12-09T09:03:00.000Z', { outcome: 'offtopic', text: '   ' });
+    await logTurn(h, b, '2026-12-09T09:04:00.000Z', { kind: 'call', capability: 'greeting', status: 500 });
+    // the 7 days before: [2026-11-25T10:00, 2026-12-02T10:00)
+    await logTurn(h, old, '2026-11-30T10:00:00.000Z', { kind: 'call', capability: 'greeting' });
+    await logTurn(h, old, '2026-11-30T10:01:00.000Z', { outcome: 'offtopic', text: 'Old question' });
+    await h.stores.turns.rate(old, 1, 'up');
+    const replied = await fileReport(h, a, '2026-12-08T10:00:00.000Z');
+    await fileReport(h, b, '2026-12-09T09:00:00.000Z');
+    await h.stores.reports.reply(replied.reportId, 'fixed', '2026-12-08T11:00:00.000Z');
+    const counted = content(await h.admin(staff, 'stats', { days: 7 }));
+    expect(counted).toMatchObject({
+      since: '2026-12-02T10:00:00.000Z',
+      until: '2026-12-09T10:00:00.000Z',
+      conversations: 2,
+      calls: 1,
+      routes: 5,
+      errors: 1,
+      ratingsUp: 0,
+      openReports: 1,
+      previous: {
+        since: '2026-11-25T10:00:00.000Z',
+        until: '2026-12-02T10:00:00.000Z',
+        conversations: 1,
+        calls: 1,
+        routes: 1,
+        errors: 0,
+        ratingsUp: 1,
+      },
+    });
+    // grouped by the text normalized (case, spaces) and the language: the same question in two languages is two rows
+    expect(counted.unanswered).toEqual([
+      { text: 'Gift wrap?', count: 1, lastAt: '2026-12-09T09:01:00.000Z', contextId: b, language: 'en' },
+      { text: ' do you ship to canada? ', count: 1, lastAt: '2026-12-09T09:00:00.000Z', contextId: b, language: 'fr' },
+      { text: 'Do you ship to  Canada?', count: 1, lastAt: '2026-12-08T10:00:00.000Z', contextId: a, language: 'en' },
+    ]);
+    // the store caps the groups
+    expect(await h.stores.turns.unanswered('2026-12-02T10:00:00.000Z', '2026-12-09T10:00:00.000Z', 1)).toHaveLength(1);
+  });
+
+  it("unansweredHandled: flags the question's turns (same key, same language), it leaves the list and comes back on a new ask", async () => {
+    const h = harness([]);
+    const a = crypto.randomUUID();
+    const b = crypto.randomUUID();
+    await logTurn(h, a, '2026-12-08T10:00:00.000Z', { outcome: 'offtopic', text: 'Do you ship to  Canada?' });
+    await logTurn(h, b, '2026-12-08T11:00:00.000Z', { outcome: 'offtopic', text: ' do you ship to canada? ' });
+    // same text, another language: another question
+    await logTurn(h, b, '2026-12-08T12:00:00.000Z', { outcome: 'offtopic', text: 'Do you ship to Canada?', language: 'fr' });
+    // same text, answered: never an unanswered turn
+    await logTurn(h, b, '2026-12-08T13:00:00.000Z', { capability: 'faq', text: 'do you ship to canada?' });
+    await logTurn(h, b, '2026-12-08T14:00:00.000Z', { outcome: 'offtopic', text: 'Gift wrap?' });
+    const listed = async () =>
+      (content(await h.admin(staff, 'stats', { days: 7 })).unanswered as { text: string; count: number; language: string }[]).map(
+        (u) => `${u.language}:${u.text.trim().toLowerCase()}:${u.count}`
+      );
+    expect(await listed()).toEqual(['en:do you ship to canada?:2', 'en:gift wrap?:1', 'fr:do you ship to canada?:1']);
+
+    // any wording of it marks every turn of that key and language, once
+    const marked = await h.admin(staff, 'unansweredHandled', { text: 'DO YOU SHIP TO CANADA?', language: 'en' });
+    expect(marked.status).toBe(200);
+    expect(content(marked)).toEqual({ handled: 2 });
+    expect(content(await h.admin(staff, 'unansweredHandled', { text: 'Do you ship to Canada?', language: 'en' }))).toEqual({
+      handled: 0,
+    });
+    expect(await listed()).toEqual(['en:gift wrap?:1', 'fr:do you ship to canada?:1']);
+
+    // asked again: a new turn, so it comes back, counted from there
+    await logTurn(h, a, '2026-12-09T09:00:00.000Z', { outcome: 'offtopic', text: 'do you ship to canada?' });
+    expect(await listed()).toEqual(['en:do you ship to canada?:1', 'en:gift wrap?:1', 'fr:do you ship to canada?:1']);
+
+    // a blank text is refused on its field
+    expect((await h.admin(staff, 'unansweredHandled', { text: '  ', language: 'en' })).body).toMatchObject({
+      isError: true,
+      issues: [{ path: 'text' }],
+    });
+  });
+
+  it('stats reads the turn log the ai function writes: ratings and calls per capability', async () => {
+    const h = harness([greeting()]);
+    const a = await h.open(user);
+    await h.run(user, a, 'greeting');
+    await h.run(user, a, 'greeting');
+    await h.stores.turns.rate(a, 2, 'up');
+    const b = await h.open(user);
+    await h.run(user, b, 'greeting');
+    await h.stores.turns.rate(b, 1, 'down');
+    // the period is [since, now): read a minute after the turns were logged
+    clock.at += 60_000;
+    const counted = content(await h.admin(staff, 'stats', { days: 7 }));
+    expect(counted).toMatchObject({ ratingsUp: 1, ratingsDown: 1 });
+    expect(counted.capabilities).toEqual(expect.arrayContaining([{ capability: 'greeting', calls: 3, errors: 0 }]));
+  });
+});
+
+describe('publish and restore', () => {
+  it('a draft edit changes nothing until published; the published retention is what the server applies', async () => {
+    const h = harness([]);
+    await h.stores.settings.saveDraft({ ...DEFAULT_BOT_SETTINGS, retentionDays: 90, disabled: ['joke'] });
+    expect((await h.stores.settings.published('shop')).retentionDays).toBeNull();
+    const published = content(await h.admin(staff, 'botSettingsPublish', { note: 'Keep 90 days' }));
+    expect(published.publishedAt).toBe('2026-12-09T10:00:00.000Z');
+    expect(await h.stores.settings.published('shop')).toMatchObject({ retentionDays: 90, disabled: ['joke'] });
+  });
+
+  it('publish: a note is required; each publish is a version (settings, note, author, date), the last ones kept', async () => {
+    const h = harness([]);
+    expect((await h.admin(staff, 'botSettingsPublish')).body).toMatchObject({
+      isError: true,
+      issues: [{ path: 'note' }],
+    });
+    expect((await h.admin(staff, 'botSettingsPublish', { note: '   ' })).body).toMatchObject({ isError: true });
+    expect(h.stores.versionRows).toHaveLength(0);
+    expect(await h.stores.settings.read()).toMatchObject({ published: null });
+
+    await h.stores.settings.saveDraft({ ...DEFAULT_BOT_SETTINGS, retentionDays: 30 });
+    const first = content(await h.admin(staff, 'botSettingsPublish', { note: ' Keep 30 days ' }));
+    // the published settings and the version are one store step
+    expect(h.stores.versionRows).toEqual([
+      {
+        versionId: first.versionId,
+        note: 'Keep 30 days',
+        author: 'a1',
+        publishedAt: first.publishedAt,
+        settings: expect.objectContaining({ retentionDays: 30 }),
+      },
+    ]);
+    expect(await h.stores.settings.read()).toMatchObject({
+      published: { retentionDays: 30 },
+      publishedAt: first.publishedAt,
+    });
+
+    for (let i = 0; i < AI_LIMITS.BOT_VERSIONS_KEPT + 3; i += 1) {
+      clock.at += 60_000;
+      await h.admin(staff, 'botSettingsPublish', { note: `n${i}` });
+    }
+    expect(h.stores.versionRows).toHaveLength(AI_LIMITS.BOT_VERSIONS_KEPT);
+    expect(h.stores.versionRows.map((r) => r.versionId)).not.toContain(first.versionId);
+  });
+
+  it('restore: a version into the draft only; the draft keeps its approval modes unless asked', async () => {
+    const h = harness([refund]);
+    await h.stores.settings.saveDraft({ ...DEFAULT_BOT_SETTINGS, retentionDays: 30, approval: { refund: 'auto' } });
+    const v1 = content(await h.admin(staff, 'botSettingsPublish', { note: 'v1' }));
+    clock.at += 60_000;
+    await h.stores.settings.saveDraft({ ...DEFAULT_BOT_SETTINGS, retentionDays: 90, approval: { refund: 'manual' } });
+    await h.admin(staff, 'botSettingsPublish', { note: 'v2' });
+
+    // the manual approval stays: a restore never turns it back to automatic silently
+    expect(content(await h.admin(staff, 'botSettingsRestore', { versionId: v1.versionId }))).toEqual({
+      restored: true,
+      approvalDiffers: true,
+    });
+    expect(await h.stores.settings.read()).toMatchObject({
+      draft: { retentionDays: 30, approval: { refund: 'manual' } },
+      // a restore never publishes
+      published: { retentionDays: 90, approval: { refund: 'manual' } },
+    });
+    expect(h.stores.versionRows).toHaveLength(2);
+
+    // asked: the version's approval modes too
+    expect(content(await h.admin(staff, 'botSettingsRestore', { versionId: v1.versionId, approval: true }))).toEqual({
+      restored: true,
+      approvalDiffers: false,
+    });
+    expect((await h.stores.settings.read()).draft.approval).toEqual({ refund: 'auto' });
+
+    // an unknown version
+    expect((await h.admin(staff, 'botSettingsRestore', { versionId: crypto.randomUUID() })).body).toMatchObject({
+      isError: true,
+      issues: [{ path: 'versionId' }],
+    });
+  });
+});

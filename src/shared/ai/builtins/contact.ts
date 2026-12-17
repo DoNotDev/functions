@@ -2,13 +2,14 @@
 
 /**
  * @fileoverview The `contact` built-in: the hand-over to a person
- * @description Two channels, one name (`contact`, what `route` and every « nothing found »
- * result offer):
- *   - `mailto`: a browser capability. A button only: the visitor's press runs the host's handler
- *     (the widget's hand-over e-mail); typed text never opens their mail app, and agents never see it.
- *   - `form`: a write (summary, [Envoyer], idempotency key) of the visitor's e-mail and message (the typed
- *     message `route` picked it from, else asked), stored as a report then mailed to the app's recipient (`notify`: the framework's e-mail
- *     provider, sender, recipient).
+ * @description A button only (owner decision D7, 2026-12-14): what the router's off-topic,
+ * unavailable and blocked replies and every « nothing found » result offer, never a router
+ * candidate, never in MCP, `describe` or OpenAPI (`chatOnly`). Two channels, one name (`contact`):
+ *   - `mailto`: a browser capability. The visitor's press runs the host's handler (the widget's
+ *     hand-over e-mail); typed text never opens their mail app, and agents never see it.
+ *   - `form`: a write (summary, [Envoyer], idempotency key) of the visitor's e-mail and message
+ *     (asked), stored as a report then mailed to the app's recipient (`notify`: the framework's
+ *     e-mail provider, sender, recipient).
  * The hand-over statistics are the turn log of this capability.
  *
  * @version 0.1.0
@@ -39,9 +40,11 @@ export type ContactOptions<P> =
  * @returns The capability
  */
 export function contact<P = unknown>(o: ContactOptions<P>): Capability<P> {
-  if (o.channel === 'mailto') return defineBrowserCapability({ name: CONTACT_CAPABILITY, when: o.when });
+  if (o.channel === 'mailto') return defineBrowserCapability({ name: CONTACT_CAPABILITY, when: o.when, framework: true });
   const { notify } = o;
   return defineCapability({
+    framework: true,
+    chatOnly: true,
     name: CONTACT_CAPABILITY,
     when: o.when,
     inputSchema: v.object({
@@ -50,7 +53,6 @@ export function contact<P = unknown>(o: ContactOptions<P>): Capability<P> {
     }),
     outputSchema: ReceivedOutputSchema,
     annotations: REPORT_WRITE,
-    fill: { text: 'message' },
     handler: async (input, ctx) => {
       await fileReport(ctx, notify, { kind: 'contact', email: input.email, text: input.text });
       return RECEIVED;

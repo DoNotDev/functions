@@ -6,17 +6,19 @@
  * calls (`sub`, `act`) and what they may do (its `can()`), the framework only evaluates `when`
  * over those facts. A `can:<p>` fact is the app's `can(p)`; an agent gets its user's answer.
  * Facts are resolved lazily (only those a condition or fill names), once per call; a resolver
- * that throws or returns the wrong type yields `UNRESOLVED`, which denies.
+ * that throws or returns the wrong type yields `UNRESOLVED`, which denies. In the admin's test
+ * mode a persona's preset facts stand for the caller's (`createPersonaResolver`), the identity
+ * staying the tester's. Whether a person or an agent calls is `byAgent`.
  *
  * @version 0.1.0
  * @since 0.5.0
  * @author AMBROISE PARK Consulting
  */
 
-import type { Caller, CallerIdentity, FactValue } from '@donotdev/core/server';
+import type { CapabilityCaller, CallerIdentity, FactValue } from '@donotdev/core/server';
 
 import { logger } from '../../logger.js';
-import type { AIRegistry } from './define.js';
+import type { AIChannel, AIPersona, AIRegistry } from './define.js';
 import { UNRESOLVED } from './when.js';
 import type { FactMap } from './when.js';
 
@@ -25,7 +27,7 @@ export interface FactResolver {
   /** Resolves the named facts (each at most once per call) and returns every fact resolved so far. */
   resolve(names: Iterable<string>): Promise<FactMap>;
   /** The caller with the facts resolved so far (unresolved ones absent). */
-  caller(): Caller;
+  caller(): CapabilityCaller;
 }
 
 /**
@@ -81,6 +83,48 @@ export function createFactResolver<P>(
         waits.push(wait);
       }
       await Promise.all(waits);
+      return resolved;
+    },
+    caller() {
+      const facts: Record<string, FactValue> = {};
+      for (const [name, value] of resolved) if (value !== UNRESOLVED) facts[name] = value;
+      return { ...identity, facts };
+    },
+  };
+}
+
+/**
+ * Whether an agent makes the call: it came through MCP, or it carries an actor (`act`: an agent
+ * acting for its user, whatever the channel). What only a person may do (settle an approval task,
+ * lower an approval mode, use the test mode) is refused then. A person's own OpenAPI client (their
+ * own session token, no `act`) is the person.
+ *
+ * @param channel - The entry the call came through
+ * @param identity - The caller
+ * @returns True for an agent
+ */
+export function byAgent(channel: AIChannel, identity: CallerIdentity): boolean {
+  return channel === 'mcp' || identity.act !== undefined;
+}
+
+/**
+ * The fact resolver of a test call made as a persona: the persona's preset facts stand for the
+ * caller's (each `when`, fact fill and held permission reads them); a fact the persona leaves
+ * unset is `UNRESOLVED`, so a condition naming it is false (fail-closed, as everywhere). The
+ * identity stays the tester's: no call ever reads another account's data.
+ *
+ * @param identity - The tester
+ * @param persona - The persona (`AIDefinition.personas`, its facts checked by `defineAI`)
+ * @returns The resolver
+ */
+export function createPersonaResolver(identity: CallerIdentity, persona: AIPersona): FactResolver {
+  const resolved = new Map<string, FactValue | typeof UNRESOLVED>();
+  return {
+    async resolve(names) {
+      for (const name of names) {
+        const value = Object.hasOwn(persona.facts, name) ? persona.facts[name] : undefined;
+        resolved.set(name, value === undefined ? UNRESOLVED : value);
+      }
       return resolved;
     },
     caller() {

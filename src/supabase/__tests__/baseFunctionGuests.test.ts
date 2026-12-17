@@ -3,20 +3,26 @@
  * caller needs a user session (unchanged); with `guests` a caller with no session (no bearer, or
  * the project's anon / publishable key) is a guest rate-limited per client IP with the guest
  * limit, while a user token is still verified (401 when invalid) and limited per account (the
- * handler's `rateLimit` when given, else the operation's default).
+ * handler's `rateLimit` when given, else the operation's default). With `visitors`, a guest
+ * call carrying a site key is a visitor of the key's tenant, also counted per site.
  */
 
 import * as v from 'valibot';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
-const getUser = vi.fn();
+const verify = vi.fn();
 const rpc = vi.fn();
 
 vi.mock('@supabase/supabase-js', () => ({
-  createClient: vi.fn(() => ({ auth: { getUser }, rpc })),
+  createClient: vi.fn(() => ({ rpc })),
+}));
+vi.mock('../caller.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../caller.js')>()),
+  verifyAccessToken: (token: string) => verify(token),
 }));
 
 import { createSupabaseHandler } from '../baseFunction.js';
+import { sessionOfClaims } from '../caller.js';
 
 const ENV = {
   SUPABASE_URL: 'https://example.supabase.co',
@@ -25,7 +31,7 @@ const ENV = {
 
 const GUEST_LIMIT = { maxAttempts: 10, windowMs: 60_000, blockDurationMs: 60_000 };
 
-/** An unsigned JWT with this payload (the handler never trusts it without `getUser`). */
+/** An unsigned JWT with this payload (the handler never trusts it without `verifyAccessToken`). */
 function jwt(payload: Record<string, unknown>): string {
   const part = (value: unknown) =>
     Buffer.from(JSON.stringify(value)).toString('base64url');
@@ -48,12 +54,14 @@ function request(authorization?: string): Request {
 }
 
 const seen = vi.fn();
+const seenPrincipal = vi.fn();
 function handler(guests: boolean) {
   return createSupabaseHandler(
     'op',
     v.object({}),
     async (_data, ctx) => {
       seen({ uid: ctx.uid, userRole: ctx.userRole, guest: ctx.guest, caller: ctx.caller });
+      seenPrincipal(ctx.principal);
       return { ok: true };
     },
     guests ? 'guest' : 'user',
@@ -64,9 +72,10 @@ function handler(guests: boolean) {
 
 describe('createSupabaseHandler guests', () => {
   beforeEach(() => {
-    getUser.mockReset();
+    verify.mockReset();
     rpc.mockReset();
     seen.mockReset();
+    seenPrincipal.mockReset();
     rpc.mockResolvedValue({
       data: {
         allowed: true,
@@ -76,11 +85,10 @@ describe('createSupabaseHandler guests', () => {
       },
       error: null,
     });
-    getUser.mockImplementation(async (token: string) =>
-      token === USER_TOKEN
-        ? { data: { user: { id: 'u1', app_metadata: {} } }, error: null }
-        : { data: { user: null }, error: new Error('invalid JWT') }
-    );
+    verify.mockImplementation(async (token: string) => {
+      if (token !== USER_TOKEN) throw new Error('invalid JWT');
+      return sessionOfClaims({ sub: 'u1', app_metadata: {} });
+    });
     Object.assign(process.env, ENV);
     vi.spyOn(console, 'error').mockImplementation(() => {});
   });
@@ -100,7 +108,7 @@ describe('createSupabaseHandler guests', () => {
   it('without guests: no session = 401, as before (no header, anon key)', async () => {
     expect((await handler(false)(request())).status).toBe(401);
     expect((await handler(false)(request(`Bearer ${ANON_KEY}`))).status).toBe(401);
-    expect(getUser).toHaveBeenCalledWith(ANON_KEY);
+    expect(verify).toHaveBeenCalledWith(ANON_KEY);
     expect(seen).not.toHaveBeenCalled();
   });
 
@@ -111,7 +119,7 @@ describe('createSupabaseHandler guests', () => {
   ])('with guests: %s is a guest, limited per client IP', async (_label, auth) => {
     const res = await handler(true)(request(auth));
     expect(res.status).toBe(200);
-    expect(getUser).not.toHaveBeenCalled();
+    expect(verify).not.toHaveBeenCalled();
     expect(seen).toHaveBeenCalledWith({
       uid: 'guest',
       userRole: 'guest',
@@ -182,5 +190,51 @@ describe('createSupabaseHandler guests', () => {
     const res = await handler(true)(request());
     expect(res.status).toBe(429);
     expect(seen).not.toHaveBeenCalled();
+  });
+
+  describe('visitors', () => {
+    const SITE_LIMIT = { maxAttempts: 50, windowMs: 60_000, blockDurationMs: 60_000 };
+    const VISITOR = '0b0e4a5e-1c2d-4e3f-8a9b-0c1d2e3f4a5b';
+    const visitorHandler = createSupabaseHandler(
+      'op',
+      v.object({}),
+      async (_data, ctx) => {
+        seenPrincipal(ctx.principal);
+        return { ok: true };
+      },
+      'guest',
+      undefined,
+      {
+        guests: { rateLimit: GUEST_LIMIT },
+        visitors: { resolveSiteKey: async (key) => (key === 'site-a' ? 'tenant-a' : null), rateLimit: SITE_LIMIT },
+      }
+    );
+    const visit = (siteKey: string) =>
+      new Request('https://example.supabase.co/functions/v1/op', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-dndev-site-key': siteKey, 'x-dndev-visitor': VISITOR },
+        body: '{}',
+      });
+
+    it('a site key makes the guest a visitor of its tenant, counted per site', async () => {
+      expect((await visitorHandler(visit('site-a'))).status).toBe(200);
+      expect(seenPrincipal).toHaveBeenCalledWith(
+        expect.objectContaining({ uid: null, role: 'guest', visitor: { tenantId: 'tenant-a', visitorId: VISITOR } })
+      );
+      expect(rpc).toHaveBeenCalledWith('rate_limit_check', expect.objectContaining({ p_key: 'op_site_ip_tenant-a', p_max_attempts: 50 }));
+    });
+
+    it('an unknown site key is refused', async () => {
+      expect((await visitorHandler(visit('nope'))).status).toBe(401);
+      expect(seenPrincipal).not.toHaveBeenCalled();
+    });
+
+    it('visitors need guests', () => {
+      expect(() =>
+        createSupabaseHandler('op', v.object({}), async () => ({}), 'guest', undefined, {
+          visitors: { resolveSiteKey: async () => null, rateLimit: SITE_LIMIT },
+        })
+      ).toThrow(/needs options.guests/);
+    });
   });
 });

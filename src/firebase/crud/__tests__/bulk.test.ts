@@ -109,9 +109,12 @@ const access = {
   delete: 'user' as const,
 };
 
+const callerOf = (role: 'user' | 'admin') => ({ uid: 'tester-uid', role, tier: 'free', memberships: [] });
+
 const ctx = {
   uid: 'tester-uid',
   userRole: 'admin' as const,
+  caller: callerOf('admin'),
   request: {} as any,
 };
 
@@ -308,7 +311,7 @@ describe('bulkEntityLogicFactory', () => {
           inserts: [{ name: 'OK' }],
           deletes: ['d1'],
         },
-        { ...ctx, userRole: 'user' as const } // cannot delete.
+        { ...ctx, userRole: 'user' as const, caller: callerOf('user') } // cannot delete.
       )
     ).rejects.toThrow(/Access denied for bulk delete/);
 

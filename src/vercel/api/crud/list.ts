@@ -14,6 +14,7 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { filterVisibleFields, hiddenStatusesFor } from '@donotdev/core/server';
 import type { ListEntityData } from '@donotdev/core/server';
 
+import { roleCaller } from '../../../shared/crud/access.js';
 import { DoNotDevError, handleError } from '../../../shared/errorHandling.js';
 import { transformFirestoreData } from '../../../shared/firebase.js';
 import { verifyAuthToken } from '../../../shared/utils/internal/auth.js';
@@ -68,13 +69,14 @@ export default async function handler(
 
     const snapshot = await query.get();
 
-    // Transform the documents
+    // Core visibility rule; the verified caller is treated as 'user' (non-admin)
+    const caller = roleCaller({ uid, userRole: 'user' });
     const documents = snapshot.docs.map((doc) => {
       const documentData = transformFirestoreData({
         id: doc.id,
         ...doc.data(),
       });
-      return filterVisibleFields(documentData, schema, 'user');
+      return filterVisibleFields(documentData, schema, caller);
     });
 
     return res.status(200).json({

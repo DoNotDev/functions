@@ -13,11 +13,34 @@
  */
 
 
-import { DoNotDevError } from '@donotdev/core/server';
+import { DEFAULT_SUBSCRIPTION, DoNotDevError, resolveUserSubscription } from '@donotdev/core/server';
 import type { OAuthPartnerId, UserRole } from '@donotdev/core/server';
 
 // Re-export DoNotDevError for external use
 export { DoNotDevError };
+
+/**
+ * The tier a user's subscription claims grant now: the tier while the subscription is active
+ * and not past its end, else the free tier. Malformed claims grant the free tier (fail closed).
+ *
+ * @param subscription - The `subscription` claim (Supabase `app_metadata.subscription`, Firebase custom claim)
+ * @param now - The time of the check
+ * @returns The effective tier
+ *
+ * @version 0.1.0
+ * @since 0.6.0
+ */
+export function effectiveTier(subscription: unknown, now: Date): string {
+  try {
+    const resolved = resolveUserSubscription('', subscription);
+    const live =
+      resolved.isActive &&
+      (resolved.subscriptionEnd === null || Date.parse(resolved.subscriptionEnd) > now.getTime());
+    return live ? resolved.tier : DEFAULT_SUBSCRIPTION.tier;
+  } catch {
+    return DEFAULT_SUBSCRIPTION.tier;
+  }
+}
 
 /**
  * Get user role from Firebase auth context

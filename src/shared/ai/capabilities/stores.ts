@@ -8,7 +8,7 @@
  * caller continues), turns (the log with what the server sent back, its ratings, the owner's past
  * and current conversations), idempotency keys (the framework's, `shared/idempotency`),
  * approval tasks, faq entries (filtered by permission in the store),
- * reports and the bot's published settings. Each adapter brings its durable stores; the in-memory ones here
+ * reports, the bot's settings and their published versions. Each adapter brings its durable stores; the in-memory ones here
  * serve tests and follow the same rules.
  *
  * @version 0.1.0
@@ -16,23 +16,33 @@
  * @author AMBROISE PARK Consulting
  */
 
-import { AI_FAQ, AI_LIMITS } from '@donotdev/core/server';
+import { AI_FAQ, AI_LIMITS, DEFAULT_BOT_SETTINGS, HIDDEN_STATUSES, REMOVED_STATUS } from '@donotdev/core/server';
 import type {
   Action,
   AIFaqFeeder,
-  AIReportKind,
+  BotSettings,
+  BotSettingsRead,
+  BotVersionRow,
   CallerIdentity,
   CapabilityResult,
+  CapabilityUse,
   ChatRating,
   ChatTurn,
   ChatTurnMessage,
+  ConversationRow,
+  HiddenStatus,
+  ReportRow,
   RouterOutcome,
+  RouterOutcomeCount,
+  StatsCounts,
   TaskStatus,
+  UnansweredRow,
 } from '@donotdev/core/server';
 
-import { cursorValue } from '../../crud/cursor.js';
 import { memoryIdempotencyKeys } from '../../idempotency/index.js';
 import type { IdempotencyKeys } from '../../idempotency/index.js';
+import { sha256Base64Url } from './files.js';
+import { pageOf } from './paging.js';
 import type { PageRequest } from './paging.js';
 import type { MessagesByLanguage } from './translate.js';
 
@@ -63,12 +73,12 @@ export interface AITurn {
    * reading History): no message, no act.
    */
   message: ChatTurnMessage | null;
-}
-
-/** A logged turn as an admin reads it (`conversation`): the turn, its number and rating. */
-export interface AITurnRow extends AITurn {
-  seq: number;
-  rating: ChatRating | null;
+  /**
+   * An admin's test turn (`AITestMode`): out of the stats, the unanswered texts, the inbox and
+   * the account's History, and it never marks the context acted (a test conversation never
+   * becomes the tester's own). Absent: a live turn.
+   */
+  test?: true;
 }
 
 /** An approval task: a manual-approval capability's validated input, waiting for an approver. */
@@ -94,24 +104,21 @@ export interface TaskStore {
   create(task: Omit<AITask, 'taskId' | 'status'>): Promise<string>;
   /** The task as stored (expiry is applied by `readTask`, tasks.ts). */
   get(taskId: string): Promise<AITask | null>;
-  /** The `working` tasks not yet expired at `now`, newest first (`createdAt`, then `taskId`), one page. */
-  pending(now: string, page: PageRequest): Promise<readonly AITask[]>;
   /** Moves the task from `from` to `to`; false when it was not in `from` (or does not exist). */
   transition(taskId: string, from: TaskStatus, to: TaskStatus): Promise<boolean>;
 }
 
-/** One conversation as an admin lists it: its context, owner, size and the ratings of its answers. */
-export interface AIConversation {
-  contextId: string;
-  /** The account; null for a guest's. */
-  sub: string | null;
-  startedAt: string;
-  lastAt: string;
-  turns: number;
-  routes: number;
-  ratingsUp: number;
-  ratingsDown: number;
-}
+/** One conversation as the store summarizes it (`history`): the conversations view's row (`ConversationRow` without its reports count). */
+export type AIConversation = Omit<ConversationRow, 'reports'>;
+
+/** The normalized form unanswered texts are grouped by: lower-cased, trimmed, inner spaces collapsed (as `ai_turn_unanswered`). */
+export const unansweredKey = (text: string): string => text.trim().replace(/\s+/g, ' ').toLowerCase();
+
+/**
+ * A typed text the router did not take (`offtopic`), grouped by {@link unansweredKey}
+ * and its language: the wire row (`UnansweredRow`, `@donotdev/core`).
+ */
+export type AIUnanswered = UnansweredRow;
 
 /** One exchange of a past conversation as its owner reads it (`history`): its turn and rating. */
 export interface AIMessage {
@@ -130,17 +137,12 @@ export interface AIPastConversation {
   messages: readonly AIMessage[];
 }
 
-/** The turn log of a period, counted (`stats`). */
-export interface AIStats {
-  conversations: number;
-  calls: number;
-  routes: number;
-  ratingsUp: number;
-  ratingsDown: number;
+/** The turn log of a period, counted (`stats`): the KPI counts, calls per capability, routes per router outcome. */
+export interface AIStats extends StatsCounts {
   /** Calls per capability, with those that did not answer 200. */
-  capabilities: readonly { capability: string; calls: number; errors: number }[];
+  capabilities: readonly CapabilityUse[];
   /** Routes per router outcome (a typed text no capability took). */
-  outcomes: readonly { outcome: RouterOutcome; count: number }[];
+  outcomes: readonly RouterOutcomeCount[];
 }
 
 /** A faq entry as a caller reads it: the answer and the follow-up actions (filtered by `when` on the way out). */
@@ -165,13 +167,16 @@ export interface FaqRow extends FaqEntry {
   hash: string;
 }
 
-/** A stored faq entry as an admin reads it: the row and who wrote it. */
+/** A stored faq entry as the admin function reads it: the row and who wrote it. */
 export interface FaqStoredRow extends Omit<FaqRow, 'hash'> {
   feeder: AIFaqFeeder;
 }
 
-/** A faq entry the editor writes (`faqEntrySave`). */
-export type FaqEditorRow = Omit<FaqRow, 'source' | 'hash'>;
+/**
+ * Whether the bot serves a stored faq entry of this CRUD `status`: a live one only, never a draft
+ * or a deleted one (`HIDDEN_STATUSES`; `ai_faq_read` and the stores' lists filter alike).
+ */
+export const faqServed = (status: string): boolean => !(HIDDEN_STATUSES as readonly string[]).includes(status);
 
 /** What one `faqSync` feeder run did. */
 export interface FaqSyncResult {
@@ -182,7 +187,9 @@ export interface FaqSyncResult {
 
 /**
  * Faq entries. Reads filter on the caller's permissions IN the store (SQL for Postgres): a row the
- * caller may not read never leaves the database.
+ * caller may not read never leaves the database. Reads serve live rows only ({@link faqServed}):
+ * the admin's CRUD may leave a draft or delete an entry. The admin writes entries through the
+ * `ai_faq_entries` CRUD; the store writes the crawl's.
  */
 export interface FaqStore {
   /**
@@ -197,36 +204,21 @@ export interface FaqStore {
   /**
    * Replaces the crawl's whole set atomically: new rows inserted, rows whose hash changed
    * updated, the rest left, the crawl's rows missing from `rows` deleted. Throws when a row's
-   * identity (language, key) belongs to another feeder.
+   * identity (language, key) belongs to another feeder's entry not deleted.
    */
   sync(feeder: 'crawl', rows: readonly FaqRow[]): Promise<FaqSyncResult>;
-  /** Every entry (of `language` when given), by language then key, one page. */
-  list(language: string | null, page: PageRequest): Promise<readonly FaqStoredRow[]>;
-  /** Creates or replaces an editor entry; false when its identity (language, key) is another feeder's. */
-  save(row: FaqEditorRow): Promise<boolean>;
-  /** Deletes an editor entry; false when there is no editor entry of that identity. */
-  remove(language: string, key: string): Promise<boolean>;
+  /**
+   * Every live entry, by language then key, one page; `language` / `key` (non-null) narrow to
+   * that language / that key exactly.
+   */
+  list(
+    filter: { language: string | null; key: string | null },
+    page: PageRequest
+  ): Promise<readonly FaqStoredRow[]>;
 }
 
-/** A report (contact form, problem, bug) as stored: who sent it, about what, and the reply. */
-export interface AIReport {
-  reportId: string;
-  kind: AIReportKind;
-  contextId: string;
-  /** The account; null for a guest. */
-  sub: string | null;
-  language: string;
-  email: string | null;
-  text: string;
-  /** The purchase it is about (`problem`), as the app's `purchases` / `findGuestOrder` named it. */
-  purchase: string | null;
-  page: string | null;
-  appVersion: string | null;
-  status: 'open' | 'replied';
-  createdAt: string;
-  reply: string | null;
-  repliedAt: string | null;
-}
+/** A report (contact form, problem, bug) as stored, who sent it, about what, and the reply: the wire row (`ReportRow`, `@donotdev/core`). */
+export type AIReport = ReportRow;
 
 /** What a built-in gives to store a new report. */
 export type AIReportInput = Omit<AIReport, 'reportId' | 'status' | 'reply' | 'repliedAt'>;
@@ -237,31 +229,46 @@ export interface ReportStore {
   get(reportId: string): Promise<AIReport | null>;
   /** Records a reply; false when the report does not exist. */
   reply(reportId: string, text: string, at: string): Promise<boolean>;
-  /** The reports (in `status` when given), newest first (`createdAt`, then `reportId`), one page. */
-  list(status: AIReport['status'] | null, page: PageRequest): Promise<readonly AIReport[]>;
+  /** How many reports wait for a reply (`open`). */
+  openCount(): Promise<number>;
 }
 
-/** Approval mode of a capability, per tenant: `manual` returns a task instead of running. */
-export type ApprovalMode = 'auto' | 'manual';
-
-/** A bot's published settings (the editor's last publish). */
-export interface BotSettings {
-  /** Capabilities the editor turned off: called, they answer 403 like a false `when`. */
-  disabled: readonly string[];
-  /** Approval mode per capability (absent = `auto`). */
-  approval: Readonly<Record<string, ApprovalMode>>;
-  /** Text overrides per language, the last text layer. */
-  texts: MessagesByLanguage;
-  /** Days the turns (the conversations' texts) are kept; null: kept until deleted. Purged daily in SQL. */
-  retentionDays: number | null;
+/**
+ * The files a call uploads (`upload_required`, `files.ts`), in the app's private bucket: the
+ * server names each path, signs its upload, then checks what arrived before the handler runs.
+ */
+export interface FileStore {
+  /** A URL a `PUT` of the bytes of `path` goes to: this path only, valid `AI_LIMITS.UPLOAD_TTL_MS`. */
+  signUpload(path: string): Promise<string>;
+  /** The stored file's size and type; null when nothing is stored at `path`. */
+  stat(path: string): Promise<{ size: number; mimeType: string } | null>;
+  /** The SHA-256 of its bytes, base64url without padding; null when nothing is stored at `path`. */
+  sha256(path: string): Promise<string | null>;
+  /** Removes stored files (one that did not arrive as declared); a missing path is no error. */
+  remove(paths: readonly string[]): Promise<void>;
 }
 
-/** A bot's settings as the editor sees them: the draft it edits and the published ones. */
-export interface BotSettingsRecord {
-  draft: BotSettings;
-  /** Null until the first publish. */
-  published: BotSettings | null;
-  publishedAt: string | null;
+// A bot's settings, the draft edits and the approval vocabulary are the admin wire types
+// (`@donotdev/core`, `types/src/ai/admin.ts`), re-exported for the package's public API.
+export type { ApprovalMode, ApprovalSource, BotDraftEdits, BotSettings } from '@donotdev/core/server';
+
+/** A bot's settings as the editor sees them, the draft it edits and the published ones: `botSettings`' output (`BotSettingsRead`, `@donotdev/core`). */
+export type BotSettingsRecord = BotSettingsRead;
+
+/** One publish of the bot's settings as stored: the history row (`BotVersionRow`, `@donotdev/core`). */
+export type AIBotVersion = BotVersionRow;
+
+/** One publish with the settings it published. */
+export interface AIBotVersionRecord extends AIBotVersion {
+  settings: BotSettings;
+}
+
+/** What a publish records: the checked settings, the note, the author and the time. */
+export interface BotRelease {
+  settings: BotSettings;
+  note: string;
+  author: string | null;
+  at: string;
 }
 
 /** Every store the capability endpoints use. */
@@ -285,8 +292,8 @@ export interface AIStores {
   };
   turns: {
     /**
-     * Logs a turn; returns its `seq`, the context's next number (1, 2, 3…). A turn with a
-     * `message` marks the context acted.
+     * Logs a turn; returns its `seq`, the context's next number (1, 2, 3…). A live turn with a
+     * `message` marks the context acted (a test turn never does).
      */
     append(turn: AITurn): Promise<number>;
     /**
@@ -305,42 +312,61 @@ export interface AIStores {
       value: ChatRating | null,
       owner?: string
     ): Promise<boolean>;
-    /** The account's conversations with their exchanges, newest first, at most `limit`. */
+    /** The account's conversations with their exchanges (live turns), newest first, at most `limit`. */
     history(sub: string, limit: number): Promise<readonly AIPastConversation[]>;
+    /** The live turns of [`since`, `until`), counted (test turns left out). */
+    stats(since: string, until: string): Promise<AIStats>;
     /**
-     * Every conversation of the bot, newest first (`lastAt`, then `contextId`), one page; with
-     * `rating: 'down'`, only those with a thumbs-down answer.
+     * The typed texts the router answered `offtopic` in [`since`, `until`) (live
+     * turns not flagged handled), grouped by {@link unansweredKey} and language: most frequent
+     * first (then latest, then key), at most `limit`.
      */
-    conversations(page: PageRequest, rating?: 'down'): Promise<readonly AIConversation[]>;
-    /** The turns of one context, in order (`seq`), one page; empty when it is not the bot's. */
-    conversation(contextId: string, page: PageRequest): Promise<readonly AITurnRow[]>;
-    /** The turn log since `since`, counted. */
-    stats(since: string): Promise<AIStats>;
+    unanswered(since: string, until: string, limit: number): Promise<readonly AIUnanswered[]>;
+    /**
+     * Flags handled every live turn `unanswered` would group under `text` (its
+     * {@link unansweredKey}) and `language`, not flagged yet (Postgres: one
+     * `ai_turn_unanswered_handled` call); returns how many. They leave the list; a later ask is
+     * a new turn, so the question comes back, counted from there.
+     */
+    markHandled(text: string, language: string): Promise<number>;
   };
   /** The framework's idempotency keys (`shared/idempotency`), the same store CRUD writes use. */
   idempotency: IdempotencyKeys;
   tasks: TaskStore;
   faq: FaqStore;
   reports: ReportStore;
+  files: FileStore;
   /** This bot's settings (`published` names the bot; the others are the store's own bot). */
   settings: {
     published(bot: string): Promise<BotSettings>;
     /** The draft and the published settings (a bot never edited: the defaults as draft). */
     read(): Promise<BotSettingsRecord>;
-    /** Replaces the draft. */
+    /** Replaces the draft (`botSettingsRestore`). */
     saveDraft(draft: BotSettings): Promise<void>;
-    /** Publishes the draft as it is, at `at`. */
-    publish(at: string): Promise<void>;
+    /**
+     * Publishes `release.settings` (the draft the caller checked) and records the version, in
+     * one transaction; keeps the last `AI_LIMITS.BOT_VERSIONS_KEPT` versions. Returns the
+     * version's id.
+     */
+    publish(release: BotRelease): Promise<string>;
+    /** One published version with its settings; null when the bot has none of that id. */
+    version(versionId: string): Promise<AIBotVersionRecord | null>;
   };
 }
 
-/** The settings of a bot never published: everything on, automatic approval, no overrides. */
-export const DEFAULT_BOT_SETTINGS: BotSettings = {
-  disabled: [],
-  approval: {},
-  texts: {},
-  retentionDays: null,
-};
+/**
+ * The settings a request of the bot's endpoints is served with: the published ones, or the
+ * editor's draft in the admin's test mode (`AITestMode.draft`). The one read of the served
+ * settings (`list`, `route`, `runCapability`, MCP `tools/list`, `describe`).
+ *
+ * @param stores - The AI stores
+ * @param bot - The bot (`AIDefinition.bot`)
+ * @param draft - The draft (test mode only), else the published settings
+ * @returns The settings
+ */
+export async function settingsFor(stores: AIStores, bot: string, draft: boolean): Promise<BotSettings> {
+  return draft ? (await stores.settings.read()).draft : stores.settings.published(bot);
+}
 
 /** In-memory stores plus what tests inspect. */
 export interface MemoryAIStores extends AIStores {
@@ -348,29 +374,21 @@ export interface MemoryAIStores extends AIStores {
   readonly log: AITurn[];
   /** Ratings by `<contextId>#<seq>`. */
   readonly ratings: Map<string, ChatRating>;
-  /** Every stored faq row, with its feeder. */
-  readonly faqRows: (FaqRow & { feeder: 'editor' | 'crawl' })[];
+  /** The turns flagged handled (`turns.markHandled`). */
+  readonly handled: Set<AITurn>;
+  /** Every stored faq row, with its feeder and CRUD status (a test sets `draft` / `deleted` as the CRUD would). */
+  readonly faqRows: (FaqRow & { feeder: 'editor' | 'crawl'; status: 'available' | HiddenStatus })[];
+  /** Every task by id (the rows the admin's CRUD reads). */
+  readonly taskRows: ReadonlyMap<string, AITask>;
   /** Every stored report. */
   readonly reportRows: AIReport[];
-}
-
-/** A sort key: the order field's value, then the row id. */
-type RowKey = readonly [string | number, string];
-
-const compare = (a: string | number, b: string | number) => (a < b ? -1 : a > b ? 1 : 0);
-
-/**
- * One page of rows, by the keyset rule of the Postgres stores (`keysetFilter`): ordered by
- * `key` (its value ascending or not, then the id ascending), after `page.after`, `page.limit` rows.
- */
-function pageOf<T>(rows: readonly T[], page: PageRequest, field: string, key: (row: T) => RowKey, ascending: boolean): T[] {
-  const order = (a: RowKey, b: RowKey) => (ascending ? 1 : -1) * compare(a[0], b[0]) || compare(a[1], b[1]);
-  const after = page.after;
-  const from: RowKey | null = after && [cursorValue(after, field), after.id];
-  return [...rows]
-    .sort((a, b) => order(key(a), key(b)))
-    .filter((row) => from === null || order(key(row), from) > 0)
-    .slice(0, page.limit);
+  /**
+   * The files stored by path (a test puts what the caller uploaded; `signUpload` gives
+   * `memory://upload/<path>`).
+   */
+  readonly fileRows: Map<string, { mimeType: string; bytes: Uint8Array<ArrayBuffer> }>;
+  /** Every kept version, oldest first. */
+  readonly versionRows: AIBotVersionRecord[];
 }
 
 /**
@@ -386,23 +404,33 @@ export function createMemoryAIStores(options?: {
 }): MemoryAIStores {
   const now = options?.now ?? (() => new Date());
   const uuid = options?.uuid ?? (() => crypto.randomUUID());
+  const REMOVED: HiddenStatus = REMOVED_STATUS;
   /** `acted`: the order of the visitor's last act in it (0: only opened). */
   const contexts = new Map<string, { sub: string | null; seenAt: number; acted: number }>();
   let acts = 0;
   const tasks = new Map<string, AITask>();
   const log: AITurn[] = [];
   const ratings = new Map<string, ChatRating>();
+  const handled = new Set<AITurn>();
   const faqRows: MemoryAIStores['faqRows'] = [];
   const reportRows: AIReport[] = [];
+  const fileRows: MemoryAIStores['fileRows'] = new Map();
+  const versionRows: AIBotVersionRecord[] = [];
   const bot: BotSettingsRecord = {
     draft: options?.settings ?? DEFAULT_BOT_SETTINGS,
     published: options?.settings ?? null,
     publishedAt: null,
   };
-  /** Every conversation of the log, newest first. */
+  /** A turn's rating, by its context and number. */
+  const ratingOf = (contextId: string, seq: number) => ratings.get(`${contextId}#${seq}`) ?? null;
+  /** Every conversation of the log (live turns), newest first. */
   const summaries = (): AIConversation[] => {
     const byContext = new Map<string, AIConversation>();
+    const seqs = new Map<string, number>();
     for (const turn of log) {
+      const seq = (seqs.get(turn.contextId) ?? 0) + 1;
+      seqs.set(turn.contextId, seq);
+      if (turn.test) continue;
       const found =
         byContext.get(turn.contextId) ??
         {
@@ -419,20 +447,27 @@ export function createMemoryAIStores(options?: {
       found.turns += 1;
       found.lastAt = turn.at;
       if (turn.kind === 'route') found.routes += 1;
-      const rating = ratings.get(`${turn.contextId}#${found.turns}`);
+      const rating = ratingOf(turn.contextId, seq);
       if (rating === 'up') found.ratingsUp += 1;
       if (rating === 'down') found.ratingsDown += 1;
     }
     return [...byContext.values()].sort((a, b) => b.lastAt.localeCompare(a.lastAt));
   };
+  /** A live turn the router answered `offtopic`, not flagged handled. */
+  const unansweredTurn = (t: AITurn) =>
+    !t.test && t.kind === 'route' && t.outcome === 'offtopic' && !handled.has(t);
   const alive = (c: { sub: string | null; seenAt: number }) =>
     c.sub !== null || now().getTime() - c.seenAt <= AI_LIMITS.GUEST_CONTEXT_IDLE_MS;
 
   return {
     log,
     ratings,
+    handled,
     faqRows,
+    taskRows: tasks,
     reportRows,
+    fileRows,
+    versionRows,
     contexts: {
       async open(identity, requested) {
         const found = requested ? contexts.get(requested) : undefined;
@@ -470,7 +505,7 @@ export function createMemoryAIStores(options?: {
       async append(turn) {
         log.push(turn);
         const context = contexts.get(turn.contextId);
-        if (context && turn.message !== null) context.acted = ++acts;
+        if (context && turn.message !== null && !turn.test) context.acted = ++acts;
         return log.filter((t) => t.contextId === turn.contextId).length;
       },
       async recent(contextId, limit) {
@@ -502,28 +537,17 @@ export function createMemoryAIStores(options?: {
           lastAt,
           messages: log
             .filter((t) => t.contextId === contextId)
-            .map(({ at, text, reply }, i) => ({
-              at,
-              seq: i + 1,
-              text,
-              reply,
-              rating: ratings.get(`${contextId}#${i + 1}`) ?? null,
-            }))
-            .filter((m) => m.text !== null || m.reply !== null),
+            // a test turn is never History; seq counts every turn of the context
+            .flatMap(({ at, text, reply, test }, i) =>
+              test || (text === null && reply === null)
+                ? []
+                : [{ at, seq: i + 1, text, reply, rating: ratings.get(`${contextId}#${i + 1}`) ?? null }]
+            ),
         }));
       },
-      async conversations(page, rating) {
-        const rows = rating ? summaries().filter((c) => c.ratingsDown > 0) : summaries();
-        return pageOf(rows, page, 'lastAt', (c) => [c.lastAt, c.contextId], false);
-      },
-      async conversation(contextId, page) {
-        const turns = log
-          .filter((t) => t.contextId === contextId)
-          .map((turn, i) => ({ ...turn, seq: i + 1, rating: ratings.get(`${contextId}#${i + 1}`) ?? null }));
-        return pageOf(turns, page, 'seq', (t) => [t.seq, String(t.seq)], true);
-      },
-      async stats(since) {
-        const turns = log.filter((t) => t.at >= since);
+      async stats(since, until) {
+        const within = (t: AITurn) => !t.test && t.at >= since && t.at < until;
+        const turns = log.filter(within);
         const calls = turns.filter((t) => t.kind === 'call');
         const routes = turns.filter((t) => t.kind === 'route');
         const counted = <K extends string>(keys: K[]) =>
@@ -532,13 +556,14 @@ export function createMemoryAIStores(options?: {
         const rated = log.flatMap((t) => {
           const seq = (seqs.get(t.contextId) ?? 0) + 1;
           seqs.set(t.contextId, seq);
-          const rating = ratings.get(`${t.contextId}#${seq}`);
-          return t.at >= since && rating ? [rating] : [];
+          const rating = ratingOf(t.contextId, seq);
+          return within(t) && rating ? [rating] : [];
         });
         return {
           conversations: new Set(turns.map((t) => t.contextId)).size,
           calls: calls.length,
           routes: routes.length,
+          errors: calls.filter((t) => t.status !== 200).length,
           ratingsUp: rated.filter((r) => r === 'up').length,
           ratingsDown: rated.filter((r) => r === 'down').length,
           capabilities: counted(calls.map((t) => t.capability!)).map(([capability, n]) => ({
@@ -552,6 +577,35 @@ export function createMemoryAIStores(options?: {
           })),
         };
       },
+      async unanswered(since, until, limit) {
+        const groups = new Map<string, AIUnanswered>();
+        for (const t of log) {
+          if (!unansweredTurn(t) || t.at < since || t.at >= until || t.text === null || t.text.trim() === '') continue;
+          const key = `${unansweredKey(t.text)}\u0000${t.language}`;
+          const found = groups.get(key);
+          const latest = { text: t.text, lastAt: t.at, contextId: t.contextId, language: t.language };
+          if (!found) groups.set(key, { ...latest, count: 1 });
+          else {
+            found.count += 1;
+            if (t.at >= found.lastAt) Object.assign(found, latest);
+          }
+        }
+        return [...groups.entries()]
+          .sort(
+            ([ka, a], [kb, b]) =>
+              b.count - a.count || b.lastAt.localeCompare(a.lastAt) || (ka < kb ? -1 : ka > kb ? 1 : 0)
+          )
+          .slice(0, limit)
+          .map(([, group]) => group);
+      },
+      async markHandled(text, language) {
+        const key = unansweredKey(text);
+        const marked = log.filter(
+          (t) => unansweredTurn(t) && t.language === language && t.text !== null && unansweredKey(t.text) === key
+        );
+        for (const t of marked) handled.add(t);
+        return marked.length;
+      },
     },
     idempotency: memoryIdempotencyKeys({ now }),
     tasks: {
@@ -562,10 +616,6 @@ export function createMemoryAIStores(options?: {
       },
       async get(taskId) {
         return tasks.get(taskId) ?? null;
-      },
-      async pending(at, page) {
-        const working = [...tasks.values()].filter((t) => t.status === 'working' && t.expiresAt > at);
-        return pageOf(working, page, 'createdAt', (t) => [t.createdAt, t.taskId], false);
       },
       async transition(taskId, from, to) {
         const found = tasks.get(taskId);
@@ -579,6 +629,7 @@ export function createMemoryAIStores(options?: {
         return faqRows
           .filter(
             (row) =>
+              faqServed(row.status) &&
               row.language === language &&
               faqReadable(row.permission, permissions) &&
               (key === undefined || row.key === key)
@@ -589,7 +640,9 @@ export function createMemoryAIStores(options?: {
       async sync(feeder, rows) {
         const id = (r: { language: string; key: string }) => `${r.language}\u0000${r.key}`;
         const incoming = new Map(rows.map((row) => [id(row), row]));
-        if (faqRows.some((row) => row.feeder !== feeder && incoming.has(id(row))))
+        // a deleted entry is gone (the partial unique index): its key is free
+        const kept = (row: (typeof faqRows)[number]) => row.status !== REMOVED;
+        if (faqRows.some((row) => kept(row) && row.feeder !== feeder && incoming.has(id(row))))
           throw new Error('faq sync: an entry key belongs to another feeder');
         let deleted = 0;
         let written = 0;
@@ -599,33 +652,24 @@ export function createMemoryAIStores(options?: {
             deleted += 1;
           }
         for (const row of rows) {
-          const at = faqRows.findIndex((r) => id(r) === id(row));
+          const at = faqRows.findIndex((r) => kept(r) && id(r) === id(row));
           if (at >= 0 && faqRows[at]!.hash === row.hash) continue;
           written += 1;
-          if (at >= 0) faqRows[at] = { ...row, feeder };
-          else faqRows.push({ ...row, feeder });
+          if (at >= 0) faqRows[at] = { ...faqRows[at]!, ...row, feeder };
+          else faqRows.push({ ...row, feeder, status: 'available' });
         }
         return { written, unchanged: rows.length - written, deleted };
       },
-      async list(language, page) {
+      async list({ language, key }, page) {
         const rows = faqRows
-          .filter((row) => language === null || row.language === language)
-          .map(({ hash: _hash, ...row }) => row);
+          .filter(
+            (row) =>
+              faqServed(row.status) &&
+              (language === null || row.language === language) &&
+              (key === null || row.key === key)
+          )
+          .map(({ hash: _hash, status: _status, ...row }) => row);
         return pageOf(rows, page, 'language', (r) => [r.language, r.key], true);
-      },
-      async save(row) {
-        const at = faqRows.findIndex((r) => r.language === row.language && r.key === row.key);
-        if (at >= 0 && faqRows[at]!.feeder !== 'editor') return false;
-        const stored = { ...row, source: null, hash: '', feeder: 'editor' as const };
-        if (at >= 0) faqRows[at] = stored;
-        else faqRows.push(stored);
-        return true;
-      },
-      async remove(language, key) {
-        const at = faqRows.findIndex((r) => r.language === language && r.key === key && r.feeder === 'editor');
-        if (at < 0) return false;
-        faqRows.splice(at, 1);
-        return true;
       },
     },
     reports: {
@@ -649,9 +693,24 @@ export function createMemoryAIStores(options?: {
         Object.assign(found, { status: 'replied', reply: text, repliedAt: at });
         return true;
       },
-      async list(status, page) {
-        const rows = reportRows.filter((r) => status === null || r.status === status);
-        return pageOf(rows, page, 'createdAt', (r) => [r.createdAt, r.reportId], false);
+      async openCount() {
+        return reportRows.filter((r) => r.status === 'open').length;
+      },
+    },
+    files: {
+      async signUpload(path) {
+        return `memory://upload/${path}`;
+      },
+      async stat(path) {
+        const file = fileRows.get(path);
+        return file ? { size: file.bytes.byteLength, mimeType: file.mimeType } : null;
+      },
+      async sha256(path) {
+        const file = fileRows.get(path);
+        return file ? sha256Base64Url(file.bytes) : null;
+      },
+      async remove(paths) {
+        for (const path of paths) fileRows.delete(path);
       },
     },
     settings: {
@@ -664,9 +723,27 @@ export function createMemoryAIStores(options?: {
       async saveDraft(draft) {
         bot.draft = draft;
       },
-      async publish(at) {
-        bot.published = bot.draft;
+      async publish({ settings, note, author, at }) {
+        // one step, as `ai_bot_publish`: the checked settings, the version, the cap
+        bot.published = settings;
         bot.publishedAt = at;
+        const versionId = uuid();
+        versionRows.push({ versionId, note, author, publishedAt: at, settings });
+        const kept = new Set(
+          pageOf(
+            versionRows,
+            { limit: AI_LIMITS.BOT_VERSIONS_KEPT, after: null },
+            'publishedAt',
+            (r) => [r.publishedAt, r.versionId],
+            false
+          ).map((r) => r.versionId)
+        );
+        for (let i = versionRows.length - 1; i >= 0; i -= 1)
+          if (!kept.has(versionRows[i]!.versionId)) versionRows.splice(i, 1);
+        return versionId;
+      },
+      async version(versionId) {
+        return versionRows.find((r) => r.versionId === versionId) ?? null;
       },
     },
   };

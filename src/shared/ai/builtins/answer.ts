@@ -19,7 +19,7 @@
 import * as v from 'valibot';
 
 import { AI_LIMITS, AI_ROUTE } from '@donotdev/core/server';
-import type { Caller, JevRequest, When } from '@donotdev/core/server';
+import type { CapabilityCaller, JevRequest, When } from '@donotdev/core/server';
 
 import { defineCapability } from '../capabilities/define.js';
 import type { Capability } from '../capabilities/define.js';
@@ -49,7 +49,7 @@ export type AnswerLLM = (request: AnswerLLMRequest) => Promise<{ text: string }>
 /** What `answer` needs from the app. */
 export interface AnswerOptions<P> {
   /** The passages a question may be answered from, for this caller. */
-  retrieve: (question: string, caller: Caller, platform: P) => Promise<readonly Passage[]>;
+  retrieve: (question: string, caller: CapabilityCaller, platform: P) => Promise<readonly Passage[]>;
   llm: AnswerLLM;
   /** The model id (the app resolves its tier, e.g. `resolveModelForTier`). */
   model: string;
@@ -117,6 +117,7 @@ export function answer<P = unknown>(o: AnswerOptions<P>): Capability<P> {
   const maxTokens = o.maxTokens ?? ANSWER_DEFAULTS.MAX_TOKENS;
   const timeoutMs = o.timeoutMs ?? ANSWER_DEFAULTS.TIMEOUT_MS;
   return defineCapability({
+    framework: true,
     name: 'answer',
     when: o.when,
     inputSchema: v.object({

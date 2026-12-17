@@ -1,399 +1,176 @@
 // packages/functions/src/supabase/crud/list.ts
 
 /**
- * @fileoverview Generic handler to list entities from Supabase with pagination, filtering, and sorting.
- * @description Provides a reusable implementation for listing documents from PostgreSQL with advanced query capabilities.
+ * @fileoverview Supabase function listing entity rows as their caller
+ * @description The list runs with the caller's client (`asCaller`): the database's policies
+ * decide which rows (owners, tenants, statuses, read conditions), its grants which fields (a
+ * filter or sort on a column the caller may not read is refused). Keyset paging (core
+ * `encodeKeysetCursor`: the order fields' values and the id, keyed by entity field), the legacy
+ * offset, and an exact count only on request (`count: true`).
  *
- * @version 0.1.0
+ * @version 0.2.0
  * @since 0.5.0
  * @author AMBROISE PARK Consulting
  */
 
 import * as v from 'valibot';
 
-import {
-  filterVisibleFields,
-  hasRoleAccess,
-  readFilterOf,
-} from '@donotdev/core/server';
-import type {
-  Entity,
-  EntityOwnershipConfig,
-  EntityOwnershipPublicCondition,
-  UserRole,
-} from '@donotdev/core/server';
-import {
-  applyWhereClause,
-  createEntityAwareMapper,
-  defaultFieldMapper,
-  getEntityFieldNames,
-} from '@donotdev/supabase/server';
+import { decodeKeysetCursor, DoNotDevError, encodeKeysetCursor, getListCardFieldNames } from '@donotdev/core/server';
+import type { AnyEntity } from '@donotdev/core/server';
+import { applyWhereClause, keysetFilter } from '@donotdev/supabase/server';
+import type { KeysetOrder } from '@donotdev/supabase/server';
 
-import { callerUid, writeDescriptorOf } from '../../shared/crud/access.js';
-import {
-  decodeCursor,
-  encodeCursor,
-  keysetFilter,
-} from '../../shared/crud/cursor.js';
-import { DoNotDevError } from '../../shared/utils.js';
-import { createSupabaseHandler } from '../baseFunction.js';
-import type { Filterable } from './entityStore.js';
-
-/** Field mapper: app (camelCase) ↔ backend (snake_case). Single boundary for list handler. */
-const mapper = defaultFieldMapper;
-
-/** Ensure we only pass strings to the mapper (entity listFields/ownership can be mis-typed at runtime). */
-function toBackendColumn(field: unknown): string {
-  return mapper.toBackendField(
-    typeof field === 'string' ? field : String(field)
-  );
-}
+import { crudFunction } from './handler.js';
+import type { CrudFunctionOptions } from './handler.js';
+import { crudTargetOf, databaseError, rowOf, selectOf } from './rows.js';
+import type { CrudTarget } from './rows.js';
+import type { WriteActor } from './write.js';
 
 /** Request payload for listing entities with filtering, sorting, and pagination. */
 export interface ListEntityRequest {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported request type; consumers reading where values would get unknown (breaking)
-  where?: Array<[string, any, any]>;
+  where?: Array<[string, string, unknown]>;
   orderBy?: Array<[string, 'asc' | 'desc']>;
   limit?: number;
-  startAfterId?: string; // Offset-based pagination (legacy)
-  startAfterCursor?: string; // Keyset pagination (cursor-based)
-  search?: {
-    field: string;
-    query: string;
-  };
+  /** Offset-based pagination (legacy) */
+  startAfterId?: string;
+  /** Keyset pagination (cursor-based) */
+  startAfterCursor?: string;
+  search?: { field: string; query: string };
+  /** Also count every matching row (exact; costs a scan): only when the page shows it */
+  count?: boolean;
 }
 
-// G66: Validate field names — allow alphanumeric, underscore only. Reject prototype pollution vectors.
-const SAFE_FIELD_NAME = /^[a-zA-Z][a-zA-Z0-9_]*$/;
-
-/** Apply a where clause; column must already be backend (snake_case) name. */
-function applyOperator<Q extends Filterable>(
-  query: Q,
-  column: string,
-  operator: string,
-  value: unknown
-): Q {
-  if (!SAFE_FIELD_NAME.test(column)) {
-    throw new DoNotDevError(
-      `Invalid field name: '${column}'`,
-      'invalid-argument'
-    );
-  }
-  return applyWhereClause(query, column, operator, value);
+/** A page of rows. */
+export interface ListEntityPage {
+  items: Record<string, unknown>[];
+  lastVisible: string | null;
+  count?: number;
+  hasMore: boolean;
 }
 
-function applyPublicCondition<Q extends Filterable>(
-  query: Q,
-  publicCondition: EntityOwnershipPublicCondition[]
-): Q {
-  let q = query;
-  for (const c of publicCondition) {
-    q = applyOperator(q, toBackendColumn(c.field), c.op, c.value);
+/** The column of an entity field named by a request: only the entity's fields, `id` and `status`. */
+function columnOf(target: CrudTarget, field: string, use: string): string {
+  if (field !== 'id' && field !== 'status' && !(field in target.entity.fields)) {
+    throw new DoNotDevError(`${use} field '${field}' is not allowed`, 'invalid-argument');
   }
-  return q;
+  return target.mapper.toBackendField(field);
+}
+
+/** A picture field of a list: the first picture's thumbnail (lists show one); any other value as it is. */
+function listPicture(value: unknown, type: string | undefined): unknown {
+  const first = Array.isArray(value) ? value[0] : value;
+  // why: only `images` stores pictures as plain URLs; a multiselect is a list of strings too
+  if (typeof first === 'string' && type === 'images') return first;
+  if (typeof first === 'object' && first !== null && 'thumbUrl' in first && 'fullUrl' in first) {
+    const picture = first as { thumbUrl?: unknown; fullUrl?: unknown };
+    return picture.thumbUrl || picture.fullUrl || null;
+  }
+  return value;
 }
 
 /**
- * Create a Supabase Edge Function handler for listing entities.
+ * Lists rows as the caller (see the file header).
  *
- * @param collection - The Supabase table name
- * @param documentSchema - The Valibot schema for document validation
- * @param requiredRole - Minimum role required for this operation
- * @param listFields - Optional array of field names to include (plus id)
- * @param ownership - Optional ownership config for list constraints and visibility: 'owner' masking
- * @param isListCard - When true and ownership is set, applies public condition; when false, applies "mine" filter
- * @param entity - Entity whose read rule (hidden statuses, `access.readWhen`) filters the list; else the one registered for the collection (none: throws at creation)
- * @returns A `(req: Request) => Promise<Response>` handler for Deno.serve
- * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
+ * @param target - The entity's target
+ * @param actor - The caller and its client
+ * @param data - Filters, order, limit, cursor, search, count
+ * @param fields - The list's fields (absent: every field the caller sees)
+ * @returns The page
+ * @throws {DoNotDevError} `invalid-argument` (a field the entity lacks, a bad cursor), `permission-denied` (a column the caller may not read), `internal`
+ *
+ * @version 0.2.0
+ * @since 0.5.0
  */
-export function createSupabaseListEntities(
-  collection: string,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  documentSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
-  requiredRole: UserRole,
-  listFields?: string[],
-  ownership?: EntityOwnershipConfig,
-  isListCard?: boolean,
-  entity?: Entity
-) {
-  const descriptor = writeDescriptorOf(collection, entity);
-  const requestSchema = v.object({
-    where: v.optional(v.array(v.tuple([v.string(), v.unknown(), v.unknown()]))),
-    orderBy: v.optional(
-      v.array(
-        v.tuple([
-          v.pipe(v.string(), v.minLength(1)),
-          v.picklist(['asc', 'desc']),
-        ])
-      )
-    ),
-    limit: v.optional(v.pipe(v.number(), v.minValue(1))),
-    startAfterId: v.optional(v.string()), // Offset-based (legacy)
-    startAfterCursor: v.optional(v.string()), // Keyset pagination
-    search: v.optional(
-      v.object({
-        field: v.string(),
-        query: v.string(),
-      })
-    ),
+export async function listEntities(
+  target: CrudTarget,
+  actor: WriteActor,
+  data: ListEntityRequest,
+  fields?: readonly string[]
+): Promise<ListEntityPage> {
+  const { where = [], orderBy = [], limit = 1000, startAfterId, startAfterCursor, search } = data;
+  const select = selectOf(target, actor.caller, fields);
+  let query = data.count
+    ? actor.db.from(target.collection).select(select, { count: 'exact' })
+    : actor.db.from(target.collection).select(select);
+
+  if (search) {
+    const escaped = search.query.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+    query = query.ilike(columnOf(target, search.field, 'Search'), `%${escaped}%`);
+  }
+  for (const [field, operator, value] of where) {
+    query = applyWhereClause(query, columnOf(target, field, 'Where'), operator, value);
+  }
+  // The order: the request's fields, then the id ascending (the keyset tie-break)
+  const order: KeysetOrder[] = orderBy.map(([field, direction]) => ({
+    column: columnOf(target, field, 'Order'),
+    key: field,
+    ascending: direction === 'asc',
+  }));
+  if (!order.some((o) => o.column === 'id')) order.push({ column: 'id', key: 'id', ascending: true });
+  for (const { column, ascending } of order) query = query.order(column, { ascending });
+
+  if (startAfterCursor) {
+    query = query.or(keysetFilter(order, decodeKeysetCursor(startAfterCursor), 'id')).limit(limit);
+  } else {
+    const offset = startAfterId ? Number.parseInt(startAfterId, 10) : 0;
+    if (Number.isNaN(offset)) throw new DoNotDevError('Invalid startAfterId', 'invalid-argument');
+    query = query.range(offset, offset + limit - 1);
+  }
+
+  const { data: rows, error, count } = await query;
+  if (error) throw databaseError(error, target, 'list');
+  // why: a runtime select string types rows as a parser-error type; they are plain objects
+  const items = ((rows ?? []) as unknown as Record<string, unknown>[]).map((raw) => {
+    const row = rowOf(target, raw);
+    return Object.fromEntries(Object.entries(row).map(([key, value]) => [key, listPicture(value, target.entity.fields[key]?.type)]));
   });
 
-  return createSupabaseHandler(
-    isListCard ? `listCard_${collection}` : `list_${collection}`,
-    requestSchema,
-    async (data: ListEntityRequest, ctx) => {
-      const {
-        where = [],
-        orderBy = [],
-        limit = 1000,
-        startAfterId,
-        startAfterCursor,
-        search,
-      } = data;
-      const { userRole, uid, supabaseAdmin } = ctx;
+  const hasMore = items.length === limit;
+  const last = items[items.length - 1];
+  let lastVisible: string | null = null;
+  if (hasMore && last) {
+    // a keyset page continues with a cursor; an offset page (the first included) with the next offset
+    lastVisible = startAfterCursor
+      ? encodeKeysetCursor({
+          id: last.id,
+          orderBy: Object.fromEntries(orderBy.map(([field]) => [field, last[field] ?? null])),
+        })
+      : String((startAfterId ? Number.parseInt(startAfterId, 10) : 0) + items.length);
+  }
+  return { items, lastVisible, hasMore, ...(typeof count === 'number' ? { count } : {}) };
+}
 
-      const isAdmin = hasRoleAccess(userRole, 'admin');
+const listRequestSchema = v.object({
+  where: v.optional(v.array(v.tuple([v.string(), v.string(), v.unknown()]))),
+  orderBy: v.optional(v.array(v.tuple([v.pipe(v.string(), v.minLength(1)), v.picklist(['asc', 'desc'])]))),
+  limit: v.optional(v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(1000))),
+  startAfterId: v.optional(v.string()),
+  startAfterCursor: v.optional(v.string()),
+  search: v.optional(v.object({ field: v.string(), query: v.string() })),
+  count: v.optional(v.boolean()),
+});
 
-      // Build query - select fields (listFields + id + status, or *). Only use string entries (entity may be mis-typed).
-      const safeListFields = listFields?.filter(
-        (f): f is string => typeof f === 'string'
-      );
-      const selectFields =
-        safeListFields && safeListFields.length > 0
-          ? safeListFields.map((f) => toBackendColumn(f)).join(', ') +
-            ', id, status'
-          : '*';
-
-      let query = supabaseAdmin
-        .from(collection)
-        .select(selectFields, { count: 'exact' });
-
-      // The read rule (core/schemas crud/read): below admin, no hidden status, every read
-      // condition (access.readWhen) holding now; the service role skips the database's policy
-      for (const clause of readFilterOf(descriptor, { role: userRole, uid: callerUid(ctx) }, new Date())) {
-        query = applyOperator(query, toBackendColumn(clause.field), clause.operator, clause.value);
-      }
-
-      // Ownership: when set and not admin, listCard = public condition, list = mine filter
-      if (ownership && !isAdmin) {
-        if (
-          isListCard &&
-          ownership.publicCondition &&
-          ownership.publicCondition.length > 0
-        ) {
-          query = applyPublicCondition(query, ownership.publicCondition);
-        } else if (!isListCard && ownership.ownerFields.length > 0) {
-          const firstOwnerField = ownership.ownerFields[0];
-          query = query.eq(toBackendColumn(firstOwnerField), uid);
-        }
-      }
-
-      if (search) {
-        // Validate search.field against entity schema (listFields as allowlist)
-        if (safeListFields && safeListFields.length > 0) {
-          if (!safeListFields.includes(search.field)) {
-            throw new DoNotDevError(
-              `Search field '${search.field}' is not allowed`,
-              'invalid-argument'
-            );
-          }
-        } else if (search.field.startsWith('_') || search.field.includes('.')) {
-          // No schema available — reject obviously unsafe field names
-          throw new DoNotDevError(
-            `Search field '${search.field}' is not allowed`,
-            'invalid-argument'
-          );
-        }
-        // Escape SQL ILIKE wildcards to prevent wildcard injection
-        const escapedQuery = search.query
-          .replace(/%/g, '\\%')
-          .replace(/_/g, '\\_');
-        query = query.ilike(toBackendColumn(search.field), `%${escapedQuery}%`);
-      }
-
-      // Validate where clause fields against entity schema
-      for (const [field, operator, value] of where) {
-        if (safeListFields && safeListFields.length > 0) {
-          if (
-            !safeListFields.includes(field) &&
-            field !== 'status' &&
-            field !== 'id'
-          ) {
-            throw new DoNotDevError(
-              `Where field '${field}' is not allowed`,
-              'invalid-argument'
-            );
-          }
-        } else if (field.startsWith('_') || field.includes('.')) {
-          throw new DoNotDevError(
-            `Where field '${field}' is not allowed`,
-            'invalid-argument'
-          );
-        }
-        query = applyOperator(query, toBackendColumn(field), operator, value);
-      }
-
-      const hasIdInOrderBy = orderBy.some(
-        ([field]) => toBackendColumn(field) === 'id'
-      );
-      for (const [field, direction] of orderBy) {
-        query = query.order(toBackendColumn(field), {
-          ascending: direction === 'asc',
-        });
-      }
-      // Add id as tiebreaker if not already in orderBy
-      if (!hasIdInOrderBy && orderBy.length > 0) {
-        query = query.order('id', { ascending: true });
-      }
-
-      // Pagination: keyset (cursor-based) or offset-based (legacy)
-      let useKeysetPagination = false;
-      if (startAfterCursor) {
-        // Keyset pagination (preferred): the rows after the cursor's (order value, then id)
-        useKeysetPagination = true;
-        const cursor = decodeCursor(startAfterCursor);
-        if (orderBy.length === 0) {
-          query = query.gt('id', cursor.id);
-        } else {
-          const [firstOrderFieldApp, firstOrderDirection] = orderBy[0];
-          query = query.or(
-            keysetFilter(
-              toBackendColumn(firstOrderFieldApp),
-              firstOrderDirection === 'asc',
-              firstOrderFieldApp,
-              cursor
-            )
-          );
-        }
-        query = query.limit(limit);
-      } else if (startAfterId) {
-        // Offset-based pagination (legacy)
-        const offset = parseInt(startAfterId, 10);
-        if (isNaN(offset)) {
-          throw new DoNotDevError('Invalid startAfterId', 'invalid-argument');
-        }
-        query = query.range(offset, offset + limit - 1);
-      } else {
-        // First page
-        query = query.range(0, limit - 1);
-      }
-
-      // Execute query
-      const { data: rows, error, count } = await query;
-
-      if (error) {
-        throw new DoNotDevError(
-          `Failed to list entities: ${error.message}`,
-          'internal'
-        );
-      }
-
-      // why: non-literal select string types rows as GenericStringError[]; rows are plain objects
-      const items = (rows || []) as unknown as Record<string, unknown>[];
-
-      // Helper: Check if value is a Picture object
-      const isPictureObject = (
-        value: unknown
-      ): value is { thumbUrl: unknown; fullUrl: unknown } => {
-        return (
-          typeof value === 'object' &&
-          value !== null &&
-          'thumbUrl' in value &&
-          'fullUrl' in value
-        );
-      };
-
-      // Helper: Optimize picture fields for listCard (only return first picture's thumbUrl)
-      const optimizePictureField = (value: unknown): unknown => {
-        if (Array.isArray(value) && value.length > 0) {
-          const firstPicture = value[0];
-          if (isPictureObject(firstPicture)) {
-            return firstPicture.thumbUrl || firstPicture.fullUrl || null;
-          }
-          if (typeof firstPicture === 'string') {
-            return firstPicture;
-          }
-        } else if (isPictureObject(value)) {
-          return value.thumbUrl || value.fullUrl || null;
-        }
-        return value;
-      };
-
-      const visibilityOptions =
-        ownership && uid ? { uid, ownership } : undefined;
-
-      // Build entity-aware mapper from schema entries so fromBackendRow returns
-      // entity field names (not blind camelCase), matching filterVisibleFields expectations.
-      const entityFieldNames = getEntityFieldNames(documentSchema);
-      const entityMapper =
-        entityFieldNames.length > 0
-          ? createEntityAwareMapper(entityFieldNames)
-          : mapper;
-
-      // Filter document fields based on visibility and user role
-      const filteredItems = items.map((row) => {
-        const camelRow = entityMapper.fromBackendRow(row) as Record<
-          string,
-          unknown
-        >;
-        const visibleData = filterVisibleFields(
-          camelRow,
-          documentSchema,
-          userRole,
-          visibilityOptions
-            ? { ...visibilityOptions, documentData: camelRow }
-            : undefined
-        );
-
-        // If listFields specified, filter to only those fields (plus id always)
-        if (safeListFields && safeListFields.length > 0) {
-          const filtered: Record<string, unknown> = { id: camelRow.id };
-          for (const field of safeListFields) {
-            if (field in visibleData) {
-              const value = visibleData[field];
-              filtered[field] = optimizePictureField(value);
-            }
-          }
-          return filtered;
-        }
-
-        // No listFields restriction, return all visible fields (optimize pictures)
-        const optimizedData: Record<string, unknown> = { id: camelRow.id };
-        for (const [key, value] of Object.entries(visibleData)) {
-          optimizedData[key] = optimizePictureField(value);
-        }
-        return optimizedData;
-      });
-
-      const hasMore = items.length === limit;
-
-      // Generate cursor for keyset pagination or offset for legacy
-      let lastVisible: string | null = null;
-      if (hasMore && filteredItems.length > 0) {
-        const lastItem = filteredItems[filteredItems.length - 1];
-        if (useKeysetPagination && orderBy.length > 0) {
-          // Create cursor from last item's orderBy field + id
-          const firstOrderField = orderBy[0][0];
-          const orderByValue: Record<string, unknown> = {};
-          orderByValue[firstOrderField] = lastItem[firstOrderField];
-          lastVisible = encodeCursor(lastItem.id, orderByValue);
-        } else if (useKeysetPagination) {
-          // No orderBy: just use id
-          lastVisible = encodeCursor(lastItem.id, {});
-        } else {
-          // Offset-based: return offset + count
-          const offset = startAfterId ? parseInt(startAfterId, 10) : 0;
-          lastVisible = String(offset + items.length);
-        }
-      }
-
-      return {
-        items: filteredItems,
-        lastVisible,
-        count: count ?? undefined,
-        hasMore,
-      };
-    },
-    requiredRole
+/**
+ * Creates the `list_<collection>` function (the entity's list fields) or, with `card`, the
+ * `listCard_<collection>` one (its card fields). Both list the rows the caller may read.
+ *
+ * @param entity - The entity
+ * @param card - The card list
+ * @param options - The app's security context (PII)
+ * @returns A `(req: Request) => Promise<Response>` handler for Deno.serve
+ * @throws {DoNotDevError} `internal` at creation for an entity with PII fields and no security context
+ *
+ * @version 0.2.0
+ * @since 0.5.0
+ */
+export function createSupabaseListEntities(entity: AnyEntity, card = false, options: CrudFunctionOptions = {}) {
+  const target = crudTargetOf(entity, options.security);
+  const fields = card ? getListCardFieldNames(entity) : entity.listFields;
+  return crudFunction(
+    target,
+    'read',
+    `${card ? 'listCard' : 'list'}_${target.collection}`,
+    listRequestSchema,
+    (data: ListEntityRequest, actor) => listEntities(target, actor, data, fields && fields.length > 0 ? fields : undefined)
   );
 }

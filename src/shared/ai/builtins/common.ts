@@ -80,3 +80,24 @@ export function offerContact<P>(
 export function fieldError(path: string, message: string): CapabilityResult<never> {
   return { resultType: 'complete', isError: true, issues: [{ path, message }] };
 }
+
+/** `T` read-only at every depth: its shape alone, whatever its `readonly` modifiers ({@link SameShape}). */
+type Frozen<T> = T extends (...args: never[]) => unknown
+  ? T
+  : T extends readonly (infer U)[]
+    ? readonly Frozen<U>[]
+    : T extends object
+      ? { readonly [K in keyof T]: Frozen<T[K]> }
+      : T;
+
+/**
+ * `true` when `A` and `B` have exactly the same shape at every depth: the same fields, each
+ * optional or not, nullable or not, of the same type (`readonly` aside); else `false`. Ties a
+ * built-in's Valibot schema to its `@donotdev/core` wire type, both ways:
+ * `Expect<SameShape<v.InferOutput<typeof S>, T>>` fails the typecheck on any drift.
+ */
+export type SameShape<A, B> =
+  (<X>() => X extends Frozen<A> ? 1 : 2) extends <X>() => X extends Frozen<B> ? 1 : 2 ? true : false;
+
+/** Compiles only when `T` is `true` (a {@link SameShape} that holds). */
+export type Expect<T extends true> = T;

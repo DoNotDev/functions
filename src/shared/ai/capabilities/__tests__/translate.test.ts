@@ -6,7 +6,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { canonicalJson, inputFingerprint, sha256Hex } from '../../../idempotency/fingerprint';
-import { createTexts, flattenMessages } from '../translate';
+import { createTexts, flattenMessages, textKeyBase } from '../translate';
 
 const framework = (lang: string) =>
   ({
@@ -61,5 +61,17 @@ describe('fingerprint', () => {
     expect(await sha256Hex('abc')).toBe(
       'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'
     );
+  });
+});
+
+describe('textKeyBase', () => {
+  it('drops an i18next plural suffix (cardinal and ordinal), nothing else', () => {
+    expect(textKeyBase('capability.orders.count_one')).toBe('capability.orders.count');
+    expect(textKeyBase('capability.orders.count_few')).toBe('capability.orders.count');
+    expect(textKeyBase('place_ordinal_other')).toBe('place');
+    expect(textKeyBase('capability.conversation.output.turns.fields.resultType.options.input_required')).toBe(
+      'capability.conversation.output.turns.fields.resultType.options.input_required'
+    );
+    expect(textKeyBase('capability.bug.title')).toBe('capability.bug.title');
   });
 });

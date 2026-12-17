@@ -1,31 +1,34 @@
 // packages/functions/src/supabase/crud/aggregate.ts
 
 /**
- * @fileoverview Generic handler to aggregate entities in Supabase.
- * @description Provides aggregate operations (COUNT, SUM, AVG, MIN, MAX, GROUP BY) for PostgreSQL.
+ * @fileoverview Supabase function aggregating entity rows as their caller, in the database
+ * @description COUNT, SUM, AVG, MIN, MAX, grouped or not, computed by Postgres through the data
+ * API's aggregate functions (`select=g,value:amount.sum()`; PostgREST groups by the other
+ * selected columns), never by fetching rows. The caller's client (`asCaller`) runs it: its
+ * policies decide the rows, its grants the columns (a total, group or filter over a column the
+ * caller may not read is refused). Needs the data API's aggregates on
+ * (`pgrst.db_aggregates_enabled`, set by the generated SQL).
  *
- * @version 0.1.0
+ * @version 0.3.0
  * @since 0.5.0
  * @author AMBROISE PARK Consulting
  */
 
 import * as v from 'valibot';
 
-import { readFilterOf } from '@donotdev/core/server';
-import type { Entity, UserRole } from '@donotdev/core/server';
-import { applyWhereClause, defaultFieldMapper } from '@donotdev/supabase/server';
+import { DoNotDevError } from '@donotdev/core/server';
+import type { AnyEntity } from '@donotdev/core/server';
+import { applyWhereClause } from '@donotdev/supabase/server';
 
-import { callerUid, writeDescriptorOf } from '../../shared/crud/access.js';
-import { DoNotDevError } from '../../shared/utils.js';
-import { createSupabaseHandler } from '../baseFunction.js';
-import type { Filterable } from './entityStore.js';
-
-const mapper = defaultFieldMapper;
+import { crudFunction } from './handler.js';
+import type { CrudFunctionOptions } from './handler.js';
+import { crudTargetOf, databaseError } from './rows.js';
+import type { CrudTarget } from './rows.js';
+import type { WriteActor } from './write.js';
 
 /** Request payload for aggregate operations (COUNT, SUM, AVG, MIN, MAX) on entities. */
 export type AggregateEntityRequest = {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported request type; consumers reading where values would get unknown (breaking)
-  where?: Array<[string, any, any]>;
+  where?: Array<[string, string, unknown]>;
   aggregate: {
     field: string;
     operation: 'count' | 'sum' | 'avg' | 'min' | 'max';
@@ -33,143 +36,75 @@ export type AggregateEntityRequest = {
   groupBy?: string[];
 };
 
-/**
- * Aggregate one column over rows. `count` counts rows; the numeric operations
- * ignore null and non-numeric values and return 0 when none remain.
- */
-function reduceRows(
-  rows: Record<string, unknown>[],
-  operation: AggregateEntityRequest['aggregate']['operation'],
-  column: string
-): number {
-  if (operation === 'count') return rows.length;
+/** Alias of the aggregate in the select. */
+const VALUE = 'value';
 
-  const values = rows
-    .map((row) => row[column])
-    .filter((value) => value != null && !isNaN(Number(value)))
-    .map(Number);
-  if (values.length === 0) return 0;
-
-  switch (operation) {
-    case 'sum':
-      return values.reduce((a, b) => a + b, 0);
-    case 'avg':
-      return values.reduce((a, b) => a + b, 0) / values.length;
-    case 'min':
-      return Math.min(...values);
-    case 'max':
-      return Math.max(...values);
+/** The column of an entity field named by a request: only the entity's fields, `id` and `status`. */
+function columnOf(target: CrudTarget, field: string): string {
+  if (field !== 'id' && field !== 'status' && !(field in target.entity.fields)) {
+    throw new DoNotDevError(`Field '${field}' is not allowed`, 'invalid-argument');
   }
+  return target.mapper.toBackendField(field);
 }
 
 /**
- * Create a Supabase Edge Function handler for aggregating entities.
+ * Aggregates rows as the caller, in the database (see the file header).
  *
- * @param collection - The Supabase table name
- * @param documentSchema - The Valibot schema for document validation
- * @param requiredRole - Minimum role required for this operation
- * @param entity - Entity whose read rule (hidden statuses, `access.readWhen`) filters the rows; else the one registered for the collection (none: throws at creation)
- * @returns A `(req: Request) => Promise<Response>` handler for Deno.serve
- * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
+ * @param target - The entity's target
+ * @param actor - The caller and its client
+ * @param data - Filters, the operation and its field, the group fields
+ * @returns `{ value }`: a number, or a number per group key (`|`-joined group values)
+ * @throws {DoNotDevError} `invalid-argument` (a field the entity lacks), `permission-denied` (a column the caller may not read), `internal`
+ *
+ * @version 0.3.0
+ * @since 0.5.0
  */
-export function createSupabaseAggregateEntities(
-  collection: string,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  documentSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
-  requiredRole: UserRole,
-  entity?: Entity
-) {
-  const descriptor = writeDescriptorOf(collection, entity);
-  const requestSchema = v.object({
-    where: v.optional(v.array(v.tuple([v.string(), v.unknown(), v.unknown()]))),
-    aggregate: v.object({
-      field: v.string(),
-      operation: v.picklist(['count', 'sum', 'avg', 'min', 'max']),
+export async function aggregateEntities(
+  target: CrudTarget,
+  actor: WriteActor,
+  data: AggregateEntityRequest
+): Promise<{ value: number | Record<string, number> }> {
+  const { where = [], aggregate, groupBy = [] } = data;
+  const groups = groupBy.map((field) => columnOf(target, field));
+  const counted = aggregate.operation === 'count';
+  const table = actor.db.from(target.collection);
+
+  const total = counted ? `${VALUE}:count()` : `${VALUE}:${columnOf(target, aggregate.field)}.${aggregate.operation}()`;
+  let query = table.select([...groups, total].join(','));
+  for (const [field, operator, value] of where) query = applyWhereClause(query, columnOf(target, field), operator, value);
+  const { data: rows, error } = await query;
+  if (error) throw databaseError(error, target, 'aggregate');
+  // why: a runtime select string types rows as a parser-error type; they are plain objects
+  const results = (rows ?? []) as unknown as Record<string, unknown>[];
+  const numberOf = (row: Record<string, unknown> | undefined): number => Number(row?.[VALUE] ?? 0) || 0;
+  if (groups.length === 0) return { value: numberOf(results[0]) };
+  return {
+    value: Object.fromEntries(results.map((row) => [groups.map((column) => String(row[column])).join('|'), numberOf(row)])),
+  };
+}
+
+/**
+ * Creates the `aggregate_<collection>` function of an entity.
+ *
+ * @param entity - The entity
+ * @param options - The app's security context
+ * @returns A `(req: Request) => Promise<Response>` handler for Deno.serve
+ * @throws {DoNotDevError} `internal` at creation for an entity with PII fields and no security context
+ *
+ * @version 0.3.0
+ * @since 0.5.0
+ */
+export function createSupabaseAggregateEntities(entity: AnyEntity, options: CrudFunctionOptions = {}) {
+  const target = crudTargetOf(entity, options.security);
+  return crudFunction(
+    target,
+    'read',
+    `aggregate_${target.collection}`,
+    v.object({
+      where: v.optional(v.array(v.tuple([v.string(), v.string(), v.unknown()]))),
+      aggregate: v.object({ field: v.string(), operation: v.picklist(['count', 'sum', 'avg', 'min', 'max']) }),
+      groupBy: v.optional(v.array(v.string())),
     }),
-    groupBy: v.optional(v.array(v.string())),
-  });
-
-  return createSupabaseHandler(
-    `aggregate_${collection}`,
-    requestSchema,
-    async (data: AggregateEntityRequest, ctx) => {
-      const { where = [], aggregate, groupBy } = data;
-      const { supabaseAdmin, userRole } = ctx;
-
-      const aggregateColumn = mapper.toBackendField(aggregate.field);
-      const groupColumns = (groupBy ?? []).map((f) => mapper.toBackendField(f));
-      const isGrouped = groupColumns.length > 0;
-      const isUngroupedCount = !isGrouped && aggregate.operation === 'count';
-
-      // select() first: filters exist on the filter builder it returns, not on from().
-      // Ungrouped count needs no rows (head request); otherwise fetch only the
-      // group and aggregate columns and aggregate in JS (PostgREST has no GROUP BY).
-      const selectColumns = isUngroupedCount
-        ? '*'
-        : [
-            ...new Set([
-              ...groupColumns,
-              ...(aggregate.operation === 'count' ? [] : [aggregateColumn]),
-            ]),
-          ].join(', ');
-      let query = isUngroupedCount
-        ? supabaseAdmin
-            .from(collection)
-            .select(selectColumns, { count: 'exact', head: true })
-        : supabaseAdmin.from(collection).select(selectColumns);
-
-      // The read rule (core/schemas crud/read): below admin, the rows a list would return
-      for (const clause of readFilterOf(descriptor, { role: userRole, uid: callerUid(ctx) }, new Date())) {
-        query = applyWhereClause(query, mapper.toBackendField(clause.field), clause.operator, clause.value);
-      }
-      for (const [field, operator, value] of where) {
-        query = applyWhereClause(
-          query,
-          mapper.toBackendField(field),
-          operator,
-          value
-        );
-      }
-
-      const { data: rows, error, count } = await query;
-
-      if (error) {
-        throw new DoNotDevError(
-          `Failed to aggregate entities: ${error.message}`,
-          'internal'
-        );
-      }
-
-      if (isUngroupedCount) {
-        return { value: count ?? 0 };
-      }
-
-      // why: select() with a runtime column string types rows as a parser-error type
-      const typedRows = (rows ?? []) as unknown as Record<string, unknown>[];
-
-      if (!isGrouped) {
-        return {
-          value: reduceRows(typedRows, aggregate.operation, aggregateColumn),
-        };
-      }
-
-      const groups = new Map<string, Record<string, unknown>[]>();
-      for (const row of typedRows) {
-        const groupKey = groupColumns.map((c) => String(row[c])).join('|');
-        const groupRows = groups.get(groupKey);
-        if (groupRows) groupRows.push(row);
-        else groups.set(groupKey, [row]);
-      }
-      const grouped: Record<string, number> = {};
-      for (const [groupKey, groupRows] of groups) {
-        grouped[groupKey] = reduceRows(
-          groupRows,
-          aggregate.operation,
-          aggregateColumn
-        );
-      }
-      return { value: grouped };
-    },
-    requiredRole
+    (data: AggregateEntityRequest, actor) => aggregateEntities(target, actor, data)
   );
 }

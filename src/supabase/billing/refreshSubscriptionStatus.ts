@@ -14,6 +14,7 @@ import * as v from 'valibot';
 
 import { initStripe, stripe, validateStripeEnvironment } from '../../shared/billing/stripeClient.js';
 import { createSupabaseHandler } from '../baseFunction.js';
+import { createAdminClient } from '../serviceClient.js';
 import { createSupabaseAuthProvider } from '../helpers/authProvider.js';
 import { pinnedSubscriptionPeriod } from '../../shared/billing/stripePinned.js';
 
@@ -45,7 +46,7 @@ export function createRefreshSubscriptionStatus() {
       initStripe(getStripeKey());
       validateStripeEnvironment();
 
-      const authProvider = createSupabaseAuthProvider(ctx.supabaseAdmin);
+      const authProvider = createSupabaseAuthProvider(createAdminClient());
       const user = await authProvider.getUser(data.userId);
       const currentClaims = user.customClaims || {};
 

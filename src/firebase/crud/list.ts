@@ -19,10 +19,13 @@ import * as v from 'valibot';
 
 import {
   filterVisibleFields,
-  hasRoleAccess,
-  hiddenStatusesFor,
+  isAdminCaller,
+  readAccessRefusal,
+  readFilterOf,
 } from '@donotdev/core/server';
 import type {
+  Caller,
+  Entity,
   EntityOwnershipConfig,
   EntityOwnershipPublicCondition,
   UserRole,
@@ -30,10 +33,12 @@ import type {
 import type { Query } from '@donotdev/firebase/server';
 import { getFirebaseAdminFirestore } from '@donotdev/firebase/server';
 
+import { assertReadAudience, writeDescriptorOf } from '../../shared/crud/access.js';
 import { transformFirestoreData } from '../../shared/index.js';
 import { DoNotDevError } from '../../shared/utils.js';
 import { createBaseFunction } from '../baseFunction.js';
 import { CRUD_READ_CONFIG } from '../config/constants.js';
+import { firestoreWhereOp } from './whereOperator.js';
 
 export interface ListEntityRequest {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported request type; consumers reading where values would get unknown (breaking)
@@ -65,36 +70,58 @@ function applyPublicCondition(
 /**
  * Generic business logic for listing entities
  * Base function handles: validation, auth, rate limiting, monitoring
+ *
+ * A caller the read audience refuses outright is refused (`assertReadAudience`). Below admin
+ * the query carries `readFilterOf` (hidden statuses) as Firestore `where` clauses, so paging
+ * (`startAfter`, `hasMore`) stays exact; each returned row must still pass the read rule
+ * (`readAccessRefusal`: owner and tier rules of the audience), else it is dropped. `status
+ * not-in` with another field's `where` or `orderBy` needs a composite index.
+ *
+ * @param collection - The Firestore collection name
+ * @param documentSchema - The Valibot schema for field visibility
+ * @param listFields - Optional field names to include (plus id)
+ * @param ownership - Optional ownership config for list constraints
+ * @param isListCard - When true and ownership is set, applies public condition; when false, "mine" filter
+ * @param entity - Entity whose read rule filters the list; else the one registered for the collection (none: throws at creation)
+ * @returns The callable logic (exported for unit tests)
+ * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
+ *
+ * @version 0.2.0
+ * @since 0.0.1
  */
-function listEntitiesLogicFactory(
+export function listEntitiesLogicFactory(
   collection: string,
   documentSchema: v.GenericSchema,
   listFields?: string[],
   ownership?: EntityOwnershipConfig,
-  isListCard?: boolean
+  isListCard?: boolean,
+  entity?: Entity
 ) {
+  const descriptor = writeDescriptorOf(collection, entity);
   return async function listEntitiesLogic(
     data: ListEntityRequest,
     context: {
       uid: string;
       userRole: UserRole;
+      caller: Caller;
       request: CallableRequest<ListEntityRequest>;
     }
   ) {
     const { where = [], orderBy = [], limit, startAfterId, search } = data;
-    // Extract uid and userRole once (reused for all document masking)
-    const { userRole, uid } = context;
+    const { uid, caller } = context;
+    const at = new Date();
+    assertReadAudience(descriptor, caller);
 
-    const isAdmin = hasRoleAccess(userRole, 'admin'); // Uses role hierarchy
+    const isAdmin = isAdminCaller(caller);
 
     // Start with a Query (not a CollectionReference)
     const db = getFirebaseAdminFirestore();
     let query: Query = db.collection(collection);
 
-    // CRUD rule 4 (core/schemas crud/read): hidden statuses never reach non-admins
-    const hidden = hiddenStatusesFor(userRole);
-    if (hidden.length > 0) {
-      query = query.where('status', 'not-in', [...hidden]);
+    // The read rule (core/schemas crud/read): below admin, no hidden status. The admin SDK
+    // skips the database rules: the only check. A query clause, so paging stays exact.
+    for (const clause of readFilterOf(descriptor, caller, at)) {
+      query = query.where(clause.field, firestoreWhereOp(clause.field, clause.operator), clause.value);
     }
 
     // Ownership: when set and not admin, listCard = public condition, list = mine filter
@@ -160,7 +187,7 @@ function listEntitiesLogicFactory(
           'invalid-argument'
         );
       }
-      query = query.where(field, operator, value);
+      query = query.where(field, firestoreWhereOp(field, operator), value);
     }
 
     // Apply ordering
@@ -236,19 +263,13 @@ function listEntitiesLogicFactory(
       return value;
     };
 
-    const visibilityOptions = ownership && uid ? { uid, ownership } : undefined;
-
-    // Filter document fields based on visibility and user role (uid/userRole from context, once)
-    const docs = snapshot.docs.map((doc) => {
+    // The rows the read rule gives the caller, each with the fields it sees on that row
+    const readable = snapshot.docs.filter(
+      (doc) => readAccessRefusal(descriptor, { caller, row: transformFirestoreData(doc.data() || {}), at }) === null
+    );
+    const docs = readable.map((doc) => {
       const rawData = doc.data() || {};
-      const visibleData = filterVisibleFields(
-        rawData,
-        documentSchema,
-        userRole,
-        visibilityOptions
-          ? { ...visibilityOptions, documentData: rawData }
-          : undefined
-      );
+      const visibleData = filterVisibleFields(rawData, documentSchema, caller);
 
       // If listFields specified, filter to only those fields (plus id always)
       if (listFields && listFields.length > 0) {
@@ -276,7 +297,7 @@ function listEntitiesLogicFactory(
     return {
       items: transformFirestoreData(docs),
       lastVisible: snapshot.docs[snapshot.docs.length - 1]?.id || null,
-      count: snapshot.docs.length,
+      count: docs.length,
       hasMore: snapshot.docs.length === effectiveLimit,
     };
   };
@@ -289,9 +310,11 @@ function listEntitiesLogicFactory(
  * @param requiredRole - Minimum role required for this operation
  * @param customSchema - Optional custom request schema
  * @param listFields - Optional array of field names to include (plus id). If not provided, all visible fields are returned.
- * @param ownership - Optional ownership config for list constraints and visibility: 'owner' masking
+ * @param ownership - Optional ownership config for list constraints
  * @param isListCard - When true and ownership is set, applies public condition; when false, applies "mine" filter
+ * @param entity - Entity whose read rule (hidden statuses) filters the list below admin; else the one registered for the collection (none: throws at creation)
  * @returns Firebase callable function
+ * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
  */
 export const listEntities = (
   collection: string,
@@ -302,7 +325,8 @@ export const listEntities = (
   customSchema?: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
   listFields?: string[],
   ownership?: EntityOwnershipConfig,
-  isListCard?: boolean
+  isListCard?: boolean,
+  entity?: Entity
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
 ): CallableFunction<ListEntityRequest, Promise<any>> => {
   const requestSchema =
@@ -333,7 +357,8 @@ export const listEntities = (
       documentSchema,
       listFields,
       ownership,
-      isListCard
+      isListCard,
+      entity
     ),
     requiredRole
   );

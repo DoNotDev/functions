@@ -19,6 +19,7 @@ import type {
 } from '@donotdev/core/server';
 
 import { createSupabaseHandler } from '../baseFunction.js';
+import { createAdminClient } from '../serviceClient.js';
 
 // =============================================================================
 // Schema
@@ -84,7 +85,7 @@ export function createListAuthUsers(): (req: Request) => Promise<Response> {
     async (_data, ctx): Promise<ListAuthUsersResponse> => {
       const users: AuthUserSummary[] = [];
       for (let page = 1; ; page++) {
-        const { data, error } = await ctx.supabaseAdmin.auth.admin.listUsers({
+        const { data, error } = await createAdminClient().auth.admin.listUsers({
           page,
           perPage: PER_PAGE,
         });

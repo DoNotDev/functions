@@ -68,7 +68,13 @@ import { updateEntityLogicFactory } from '../update';
 const schemas = createSchemas(contractNoteEntity);
 const COLLECTION = contractNoteEntity.collection;
 
-const ctxOf = (userRole: string, uid: string) => ({ uid, userRole, request: { rawRequest: { get: () => undefined } } }) as never;
+const ctxOf = (userRole: string, uid: string) =>
+  ({
+    uid,
+    userRole,
+    caller: { uid: userRole === 'guest' ? null : uid, role: userRole, tier: 'free', memberships: [] },
+    request: { rawRequest: { get: () => undefined } },
+  }) as never;
 const owner = ctxOf('user', 'owner-1');
 const stranger = ctxOf('user', 'other-1');
 const admin = ctxOf('admin', 'admin-1');
@@ -131,11 +137,11 @@ describe('create', () => {
 });
 
 describe('update', () => {
-  it('the owner updates, a non-owner is refused (reason owner)', async () => {
+  it('the owner updates, a non-owner is refused (reason audience: the owner rule is part of it)', async () => {
     await expect(update({ id: 'r1', payload: { body: 'new' } }, owner)).resolves.toBeDefined();
     await expect(update({ id: 'r1', payload: { body: 'new' } }, stranger)).rejects.toMatchObject({
       code: 'permission-denied',
-      details: { collection: COLLECTION, op: 'update', reason: 'owner' },
+      details: { collection: COLLECTION, op: 'update', reason: 'audience' },
     });
     expect(writes.updated).toEqual(['r1']);
   });
@@ -164,7 +170,7 @@ describe('delete', () => {
     await expect(remove({ id: 'r1' }, owner)).resolves.toEqual({ success: true });
     await expect(remove({ id: 'r2' }, owner)).rejects.toMatchObject({
       code: 'permission-denied',
-      details: { op: 'delete', reason: 'owner' },
+      details: { op: 'delete', reason: 'audience' },
     });
     await expect(remove({ id: 'zz' }, owner)).rejects.toMatchObject({ code: 'not-found' });
     expect(writes.deleted).toEqual(['r1']);
@@ -176,7 +182,7 @@ describe('delete', () => {
   });
 
   it('a non-owner is refused too', async () => {
-    await expect(remove({ id: 'r1' }, stranger)).rejects.toMatchObject({ details: { reason: 'owner' } });
+    await expect(remove({ id: 'r1' }, stranger)).rejects.toMatchObject({ details: { reason: 'audience' } });
     expect(writes.deleted).toEqual([]);
   });
 });
@@ -194,10 +200,10 @@ describe('bulk', () => {
 
   it('refuses a non-owner update and a non-owner delete', async () => {
     await expect(bulk({ updates: [{ id: 'r2', patch: { body: 'x' } }] }, owner)).rejects.toMatchObject({
-      details: { op: 'update', reason: 'owner' },
+      details: { op: 'update', reason: 'audience' },
     });
     await expect(bulk({ deletes: ['r2'] }, owner)).rejects.toMatchObject({
-      details: { op: 'delete', reason: 'owner' },
+      details: { op: 'delete', reason: 'audience' },
     });
     expect(writes.txSet + writes.txUpdate + writes.txDelete).toBe(0);
   });

@@ -4,24 +4,35 @@
  * @fileoverview `ai/route`: what a visitor's typed text means
  * @description ONE Jev `choice` question per typed text. The candidates are the capabilities the
  * caller may use now that have a description (disabled or `when` false: never a candidate; no
- * description: reachable by button only), each meaning its description in the request language,
- * plus three internal criteria: off-topic, gibberish, abuse. Jev only picks, it never writes. The
- * router never runs what it picks: the store decides (a browser capability is a button only).
- * Outcomes other than a capability are fixed replies (`capability.router.<outcome>`):
- *   - `clarify`: Jev is not sure enough (`AI_ROUTE.MIN_CONFIDENCE`), or the text is gibberish
- *     (settled R2: gibberish is a criterion answering `clarify` that still counts toward a block);
- *   - `offtopic`: readable, none of the capabilities;
+ * description: reachable by button only; an `api` capability, API and MCP only, and the chat's
+ * own, `chatOnly` (the hand-over `contact` is a button only): never), each meaning its
+ * description in the request language; a capability over tables (the entity verbs `browse`,
+ * `search`) is one candidate per table the chat offers (`chat`) and the caller may use, id
+ * `"<verb>.<table>"`, meaning `capability.<verb>.<table>.description`; plus three internal
+ * criteria: off-topic, gibberish, abuse. Jev only picks, it never writes. The router never runs
+ * what it picks: the store decides (a browser capability is a button only), starting a table's
+ * pick with `arguments: { table }` as a button. Outcomes other than a capability are fixed
+ * replies (`capability.router.<outcome>`):
+ *   - `offtopic`: readable, none of the capabilities, or Jev is not sure enough
+ *     (`AI_ROUTE.MIN_CONFIDENCE`): the catch-all;
+ *   - `gibberish`: unreadable (its own reply), counted toward a block;
  *   - `abuse`: counted toward a block;
  *   - `blocked`: the caller's abuse or gibberish counter is blocked (answered without Jev), or
  *     this message reached the block; typing closes;
  *   - `unavailable`: Jev failed and so did the app's fallback classifier (or there is none).
- * The buttons of a reply (each filtered by its target's `when`): `clarify` and `offtopic`, the
- * « not understood » replies, offer the definition's `scope` to guide the visitor; `unavailable`
- * offers the `contact` capability when the caller may use it; the others have none. Every routed text is
- * logged as a `route` turn (the session cap counts them) with the result as sent, its number in
- * the result's `_meta.seq`.
+ * The buttons of a reply (each filtered by its target's `when`): `offtopic` and `gibberish`, the
+ * « not understood » replies, offer the scope (the definition's, or the editor's published
+ * override: `scriptOf`) to guide the visitor; `offtopic`, `unavailable` and `blocked` offer the
+ * `contact` capability when the caller may use it; `abuse` has none. Every routed text is logged
+ * as a `route` turn (the session cap counts them; a capability's under the candidate id) with the
+ * result as sent, its number in the result's `_meta.seq`.
  * The message that reaches the cap is answered with `limit` (`AI_ERROR.SESSION_CAP`): typing
  * closes for the context; a message past it is refused, 429 with that code, without Jev.
+ * In the admin's test mode (`test`, test.ts) the persona's facts decide the candidates and the
+ * buttons, the served settings may be the draft, the abuse and gibberish counters are neither read
+ * nor counted (a tester trying the abuse reply never blocks their own account), the turn is logged
+ * flagged and the result carries its debug line (`_meta.debug`: candidates, Jev's pick, gates,
+ * texts).
  * Provider-free: the Jev client and the per-caller counters are injected by the adapter.
  *
  * @version 0.1.0
@@ -34,6 +45,7 @@ import * as v from 'valibot';
 import { AI_ERROR, AI_LIMITS, AI_ROUTE, ERROR_CODES } from '@donotdev/core/server';
 import type {
   Action,
+  AITestDebug,
   CallerIdentity,
   JevRequest,
   ServerRateLimitConfig as RateLimitConfig,
@@ -43,18 +55,22 @@ import type {
 
 import { logger } from '../../logger.js';
 import type { JevCallOptions, JevCallResult } from '../jev.js';
-import { createFactResolver } from './caller.js';
+import { capabilityUnits } from './define.js';
 import type { AIRegistry } from './define.js';
 import type { ListDeps } from './list.js';
 import {
   aiError,
   AILanguageSchema,
   allowedActions,
-  capabilityAllowed,
+  capabilityGates,
   ContextIdSchema,
   textsFor,
+  unitAllowed,
 } from './run.js';
 import type { AIResponse, RunDeps } from './run.js';
+import { scriptOf } from './script.js';
+import { settingsFor } from './stores.js';
+import { AITestSchema, openTest, requestFacts, testDebug, testRefused, testTexts } from './test.js';
 import { evaluateWhen, whenFacts } from './when.js';
 
 /** The Jev client, its key and model, injected (the router, and the built-ins that ask Jev). */
@@ -85,7 +101,7 @@ export interface RouteDeps<P> extends ListDeps<P> {
   now?: () => Date;
 }
 
-/** The capability the router offers when it is unavailable (built-in `contact`, when the app enables it). */
+/** The hand-over the router's replies offer (built-in `contact`, when the app enables it). */
 export const CONTACT_CAPABILITY = 'contact';
 
 /** Body of `POST ai/route` (`RouteRequest`): the typed text, trimmed, at most `AI_LIMITS.TEXT_MAX`. */
@@ -93,6 +109,7 @@ export const RouteRequestSchema = v.object({
   contextId: ContextIdSchema,
   language: AILanguageSchema,
   text: v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(AI_LIMITS.TEXT_MAX)),
+  test: v.optional(AITestSchema),
 });
 
 /** Internal criteria ids: `@` never starts a capability name, so no candidate can take them. */
@@ -115,18 +132,22 @@ const COUNTERS: Readonly<Record<string, { operation: string; limit: RateLimitCon
   [ABUSE]: { operation: AI_ROUTE.ABUSE_KEY, limit: AI_ROUTE.ABUSE_BLOCK },
 };
 
+/** The hand-over button, after the scope's when the scope does not hold it already. */
+const withContact = (scope: readonly Action[]): readonly Action[] =>
+  scope.some((action) => action.name === CONTACT_CAPABILITY) ? scope : [...scope, { name: CONTACT_CAPABILITY }];
+
 /**
- * Each reply's buttons, from the definition's `scope`: the « not understood » replies guide the
- * visitor with it, `unavailable` offers `contact`, the others none.
+ * Each reply's buttons, from the scope (`scriptOf`): the « not understood » replies guide the
+ * visitor with it, off-topic, unavailable and blocked offer `contact`, abuse none.
  */
 const REPLY_BUTTONS: Readonly<
   Record<RouterOutcome, (scope: readonly Action[]) => readonly Action[]>
 > = {
-  clarify: (scope) => scope,
-  offtopic: (scope) => scope,
+  offtopic: withContact,
+  gibberish: (scope) => scope,
   unavailable: () => [{ name: CONTACT_CAPABILITY }],
   abuse: () => [],
-  blocked: () => [],
+  blocked: () => [{ name: CONTACT_CAPABILITY }],
 };
 
 /**
@@ -213,11 +234,15 @@ export async function routeText<P>(
   if (!parsed.success) return aiError(ERROR_CODES.INVALID_ARGUMENT, 'Malformed route request');
   const { contextId, language, text } = parsed.output;
   const { stores, platform, counters } = deps;
+  // only the bot's own HTTP entry routes (MCP has no router)
+  const opened = await openTest(ai, parsed.output.test, identity, 'http', platform);
+  if (testRefused(opened)) return opened;
+  const test = opened;
   if (!(await stores.contexts.check(contextId, identity)))
     return aiError(ERROR_CODES.PERMISSION_DENIED, 'Conversation context is invalid or expired');
 
-  const settings = await stores.settings.published(ai.definition.bot);
-  const facts = createFactResolver(ai, identity, platform);
+  const settings = await settingsFor(stores, ai.definition.bot, test?.draft ?? false);
+  const facts = requestFacts(ai, identity, platform, test);
   const { typing, sessionCap } = ai.definition;
   // the server is the only door: a typing bar closed by `typing` is closed here too
   if (typing && !evaluateWhen(typing, await facts.resolve(whenFacts(typing))))
@@ -232,7 +257,9 @@ export async function routeText<P>(
   // this message counts: at the cap, typing closes for the context (and the result says why)
   const capped = sessionCap !== undefined && routed + 1 >= sessionCap;
   const limit = capped ? { limit: AI_ERROR.SESSION_CAP } : {};
-  const texts = await textsFor(ai, language, settings, deps.frameworkTexts);
+  const texts = testTexts(await textsFor(ai, language, settings, deps.frameworkTexts), test);
+  /** The test debug's route part: the candidates offered to Jev and its pick. */
+  const routeDebug: NonNullable<AITestDebug['route']> = { candidates: [], pick: null };
 
   /** Logs the route turn with its result as sent; answers that result with the turn's number. */
   const answer = async (
@@ -256,14 +283,17 @@ export async function routeText<P>(
       text: typed,
       reply: said,
       message: result,
+      ...(test ? { test: true as const } : {}),
     });
-    return { status: 200, body: { ...result, _meta: { seq } } };
+    if (!test) return { status: 200, body: { ...result, _meta: { seq } } };
+    const debug = testDebug(test, await capabilityGates(ai, settings, facts), { route: routeDebug });
+    return { status: 200, body: { ...result, _meta: { seq, debug } } };
   };
 
   const reply = async (outcome: RouterOutcome): Promise<AIResponse<RouteResult>> => {
     const said = texts.t(`capability.router.${outcome}`);
     // allowedActions drops what the app lacks or the caller may not use (`when`)
-    const actions = REPLY_BUTTONS[outcome](ai.definition.scope ?? []);
+    const actions = REPLY_BUTTONS[outcome](scriptOf(ai, settings).scope);
     const result: RouteResult = {
       outcome,
       text: said,
@@ -274,31 +304,45 @@ export async function routeText<P>(
     return answer(result, null, said);
   };
 
-  for (const { operation } of Object.values(COUNTERS))
-    if (await counters.blocked(operation)) return reply('blocked');
+  // a test never reads nor moves the tester's counters
+  if (!test)
+    for (const { operation } of Object.values(COUNTERS))
+      if (await counters.blocked(operation)) return reply('blocked');
 
   const criteria: Record<string, string> = {};
+  /** What each candidate id starts: a capability, with a table's arguments. */
+  const targets = new Map<string, { name: string; arguments?: { table: string } }>();
   for (const cap of ai.capabilities) {
-    const meaning =
-      texts.find(`capability.${cap.name}.description`) ?? cap.spec.description;
-    if (meaning && (await capabilityAllowed(cap, settings, facts))) criteria[cap.name] = meaning;
+    if (cap.api || cap.spec.chatOnly) continue;
+    for (const unit of capabilityUnits(cap)) {
+      if (unit.table !== null && !cap.spec.tables![unit.table]!.chat) continue;
+      const meaning =
+        texts.find(`capability.${unit.name}.description`) ?? (unit.table === null ? cap.spec.description : undefined);
+      if (!meaning || !(await unitAllowed(unit, settings, facts))) continue;
+      criteria[unit.name] = meaning;
+      targets.set(unit.name, { name: cap.name, ...(unit.table !== null ? { arguments: { table: unit.table } } : {}) });
+    }
   }
   Object.assign(criteria, INTERNAL_CRITERIA);
+  routeDebug.candidates = Object.keys(criteria);
 
   const pick = await classify(ai, deps.jev, text, criteria);
+  routeDebug.pick = pick;
   if (!pick) return reply('unavailable');
-  if (pick.confidence < AI_ROUTE.MIN_CONFIDENCE) return reply('clarify');
+  if (pick.confidence < AI_ROUTE.MIN_CONFIDENCE) return reply('offtopic');
   const counter = COUNTERS[pick.target];
-  if (counter && !(await counters.count(counter.operation, counter.limit))) return reply('blocked');
-  if (pick.target === GIBBERISH) return reply('clarify');
+  if (counter && !test && !(await counters.count(counter.operation, counter.limit))) return reply('blocked');
+  if (pick.target === GIBBERISH) return reply('gibberish');
   if (pick.target === ABUSE) return reply('abuse');
   if (pick.target === OFFTOPIC) return reply('offtopic');
 
+  // why: every other criterion is a candidate classify accepted
+  const target = targets.get(pick.target)!;
   // the typed text is logged once, by the turn that answers it: the picked capability's call
   // when it takes the message (`message` fill), else this one
-  const takesMessage = Object.values(ai.get(pick.target)?.spec.fill ?? {}).includes('message');
+  const takesMessage = Object.values(ai.get(target.name)?.spec.fill ?? {}).includes('message');
   return answer(
-    { outcome: 'capability', name: pick.target, confidence: pick.confidence, ...limit },
+    { outcome: 'capability', ...target, confidence: pick.confidence, ...limit },
     pick.target,
     null,
     takesMessage ? null : text

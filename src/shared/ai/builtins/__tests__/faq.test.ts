@@ -2,7 +2,8 @@
 // faq: the app's live entries and the stored ones; an entry by button with its actions filtered by their targets' when; a typed question
 // matched by Jev against the entries this caller may read; no match completes with contact;
 // a members-only entry is never read by a guest (filtered in the store), by button or by Jev;
-// a button press costs only faq's cheap limit, a typed question also the caller's route budget.
+// a button press costs only faq's cheap limit, a typed question also the caller's route budget;
+// the bot serves live stored entries only, never a draft or a deleted one (the CRUD's statuses).
 
 import * as v from 'valibot';
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -10,7 +11,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { defineCapability } from '../../capabilities/define';
 import { contact } from '../contact';
 import { faq } from '../faq';
-import { ADMIN, choice, guest, harness, jevResult, t, user } from './builtinsFixture';
+import { ADMIN, choice, editorEntry, guest, harness, jevResult, t, user } from './builtinsFixture';
 
 const secret = defineCapability({
   name: 'secret',
@@ -83,6 +84,30 @@ describe('faq built-in', () => {
     expect(JSON.stringify(h.requests[0]!.questions)).not.toContain('What are the pro prices?');
   });
 
+  it('a path: every answer ends on the goal, then the questions not answered yet in this conversation, then its own buttons', async () => {
+    const entries = [
+      { language: 'en', key: 'start', question: 'Pro?', answer: 'Welcome' },
+      { language: 'en', key: 'delivery', question: 'Delivery?', answer: '2 days', actions: [{ name: 'secret' }] },
+      { language: 'en', key: 'returns', question: 'Returns?', answer: '30 days' },
+      { language: 'en', key: 'payment', question: 'Payment?', answer: 'Card' },
+    ];
+    const questions = ['delivery', 'returns', 'payment'].map((entry) => ({ entry, title: 'capability.faq.none' }));
+    h = harness([faq({ entries: async () => entries, paths: [{ from: ['start'], questions, goal: { name: 'contact' } }] }), contact({ channel: 'mailto' }), secret]);
+    const ctx = await h.open(guest);
+    const offered = async (entry: string) => {
+      const res = await h.run(guest, ctx, 'faq', { entry });
+      expect(res.body).toMatchObject({ structuredContent: { entry } });
+      return ((res.body as { actions: { name: string; arguments?: { entry?: string } }[] }).actions).map((a) => a.arguments?.entry ?? a.name);
+    };
+    expect(await offered('start')).toEqual(['contact', 'delivery', 'returns', 'payment']);
+    expect(await offered('returns')).toEqual(['contact', 'delivery', 'payment']);
+    // its own buttons follow (`secret`: admins only, dropped for a guest)
+    expect(await offered('delivery')).toEqual(['contact', 'payment']);
+    expect(await offered('payment')).toEqual(['contact']);
+    // another conversation starts the path over
+    expect((await h.run(user, await h.open(user), 'faq', { entry: 'start' })).body).toMatchObject({ actions: [{ name: 'contact' }, {}, {}, {}] });
+  });
+
   it('the app entries are read live on every call, nothing is stored', async () => {
     let answer = 'v1';
     h = harness([faq({ entries: async () => [{ language: 'en', key: 'k', question: 'Q?', answer }] })]);
@@ -95,10 +120,10 @@ describe('faq built-in', () => {
 
   it('stored entries (editor, crawl) are read too; on one key the live entry wins, even when the caller may not read it', async () => {
     const stored = (key: string, answer: string, permission: string | null = null) =>
-      h.stores.faq.save({ language: 'en', key, question: `Q ${key}?`, answer, permission, actions: [] });
-    await stored('delivery', 'stored delivery');
-    await stored('proPrices', 'stored pro');
-    await stored('extra', 'stored extra');
+      h.stores.faqRows.push(editorEntry({ language: 'en', key, question: `Q ${key}?`, answer, permission }));
+    stored('delivery', 'stored delivery');
+    stored('proPrices', 'stored pro');
+    stored('extra', 'stored extra');
     const ctx = await h.open(guest);
     expect((await h.run(guest, ctx, 'faq', { entry: 'delivery' })).body).toMatchObject({ structuredContent: { text: '2 days' } });
     expect((await h.run(guest, ctx, 'faq', { entry: 'extra' })).body).toMatchObject({ structuredContent: { text: 'stored extra' } });
@@ -112,6 +137,28 @@ describe('faq built-in', () => {
       'Q extra?',
       'None of these questions: the message asks something else',
     ]);
+  });
+
+  it('serves live stored entries only: a draft or a deleted one is never read, by button or by Jev', async () => {
+    h.stores.faqRows.push(
+      { ...editorEntry({ language: 'en', key: 'drafted', question: 'Q drafted?', answer: 'not yet' }), status: 'draft' },
+      { ...editorEntry({ language: 'en', key: 'removed', question: 'Q removed?', answer: 'gone' }), status: 'deleted' },
+      editorEntry({ language: 'en', key: 'extra', question: 'Q extra?', answer: 'stored extra' })
+    );
+    const ctx = await h.open(guest);
+    for (const entry of ['drafted', 'removed'])
+      expect((await h.run(guest, ctx, 'faq', { entry })).body, entry).toMatchObject({
+        structuredContent: { text: t('capability.faq.none') },
+      });
+    expect(await h.stores.faq.list({ language: null, key: null }, { limit: 10, after: null })).toEqual([
+      expect.objectContaining({ key: 'extra', feeder: 'editor' }),
+    ]);
+    h.answer(jevResult({ faq: choice('none') }));
+    await h.run(guest, ctx, 'faq', { question: 'anything?' });
+    const criteria = (h.requests[0]!.questions.faq as { criteria: Record<string, string> }).criteria;
+    expect(Object.values(criteria)).not.toContain('Q drafted?');
+    expect(Object.values(criteria)).not.toContain('Q removed?');
+    expect(Object.values(criteria)).toContain('Q extra?');
   });
 
   it('an invalid or duplicate live entry fails the call: nothing is answered', async () => {

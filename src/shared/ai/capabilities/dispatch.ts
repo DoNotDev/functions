@@ -3,15 +3,19 @@
 /**
  * @fileoverview The `ai` function's paths, provider-free: one operation per path, then dispatch
  * @description One deployed function `ai`, one path per endpoint: `POST ai/list`, `ai/route`,
- * `ai/<capability>`; `GET ai/describe?language=` (the MCP-shaped tool catalogue) and
- * `GET ai/openapi.json`; `ai/mcp` (the MCP wrapper, its own auth: mcp.ts). An adapter does two
+ * `ai/<capability>`; `GET ai/describe?language=` (the MCP-shaped tool catalogue),
+ * `GET ai/openapi.json` and `GET ai/agents?language=` (the public summary of the MCP server for
+ * the site's llms.txt: agents.ts); `ai/mcp` (the MCP wrapper, its own auth: mcp.ts). An adapter does two
  * things with a request: {@link aiOperation} names the operation before any auth (unknown path
  * 404, wrong method 405; a browser capability is not a path), with its rate-limit operation id
  * (`ai-<name>`, each path its own counter) and limits ({@link aiLimits}); then
  * {@link describeAI} answers a GET (no caller), {@link dispatchAI} a POST once the adapter has
  * authenticated and rate-limited the caller its own way, `handleMcp` the MCP path, each with a
  * status and a JSON body.
- * Nothing here knows the provider: the request is `{ method, path, headers, body }`.
+ * Nothing here knows the provider: the request is `{ method, path, headers, body }`. Every call
+ * dispatched here comes through the `http` channel (`AIChannel`: the widget, the capability
+ * screens and OpenAPI clients share these paths and one session token); MCP calls come through
+ * `handleMcp`.
  *
  * @version 0.1.0
  * @since 0.5.0
@@ -25,6 +29,7 @@ import type { CallerIdentity, RequestHeaderReader } from '@donotdev/core/server'
 
 import { DoNotDevError, httpErrorOf } from '../../errorHandling.js';
 import { readIdempotencyKey } from '../../idempotency/index.js';
+import { agentsSummary } from './agents.js';
 import type { AIRegistry } from './define.js';
 import { describeTools, toOpenApi } from './describe.js';
 import { aiLimits } from './limits.js';
@@ -34,6 +39,7 @@ import type { ListDeps } from './list.js';
 import { routeText } from './route.js';
 import type { RouteDeps } from './route.js';
 import { aiError, AILanguageSchema, runCapability, textsFor } from './run.js';
+import { settingsFor } from './stores.js';
 import { AI_TEXT_FALLBACK } from './translate.js';
 
 /** A request as any adapter reads it. `path` is what follows the function name (`list`, `describe?language=fr`). */
@@ -59,12 +65,19 @@ export interface AIHttpResponse {
  * own auth: `handleMcp`).
  */
 export type AIOperation =
-  | { kind: 'get'; name: 'describe' | 'openapi'; query: URLSearchParams }
+  | { kind: 'get'; name: 'describe' | 'openapi' | 'agents'; query: URLSearchParams }
   | { kind: 'post'; name: string; operation: string; limits: AILimits }
   | { kind: 'mcp'; path: string };
 
 /** The MCP wrapper's own path segment. */
 export const AI_MCP_PATH = 'mcp';
+
+/** The GET paths of the `ai` function and their operation names (no caller). */
+const GET_PATHS: Readonly<Record<string, Extract<AIOperation, { kind: 'get' }>['name']>> = {
+  describe: 'describe',
+  'openapi.json': 'openapi',
+  agents: 'agents',
+};
 
 
 /**
@@ -73,11 +86,13 @@ export const AI_MCP_PATH = 'mcp';
  *
  * @param pathname - The request URL's pathname
  * @param search - The request URL's search (`?language=fr`), or ''
+ * @param fn - The function's name: the `ai` function (default), or the admin function
+ *   (`AI_ADMIN_FUNCTION`)
  * @returns The sub-path, '' when the request targets the function itself
  */
-export function aiSubpath(pathname: string, search: string): string {
+export function aiSubpath(pathname: string, search: string, fn: string = AI_ROUTE.FUNCTION): string {
   const segments = pathname.split('/').filter(Boolean);
-  const at = segments.indexOf(AI_ROUTE.FUNCTION);
+  const at = segments.indexOf(fn);
   return `${at < 0 ? '' : segments.slice(at + 1).join('/')}${search}`;
 }
 
@@ -107,13 +122,10 @@ export function aiOperation<P>(
   const segment = decodeURIComponent(url.pathname.slice(1));
   if (segment === AI_MCP_PATH || segment.startsWith(`${AI_MCP_PATH}/`))
     return { kind: 'mcp', path: segment.slice(AI_MCP_PATH.length + 1) };
-  if (segment === 'describe' || segment === 'openapi.json') {
+  const get = Object.hasOwn(GET_PATHS, segment) ? GET_PATHS[segment] : undefined;
+  if (get) {
     if (method !== 'GET') return wrongMethod('GET');
-    return {
-      kind: 'get',
-      name: segment === 'describe' ? 'describe' : 'openapi',
-      query: url.searchParams,
-    };
+    return { kind: 'get', name: get, query: url.searchParams };
   }
   if (segment !== 'list' && segment !== 'route') {
     const cap = ai.get(segment);
@@ -124,31 +136,35 @@ export function aiOperation<P>(
 }
 
 /**
- * Answers a GET path of the `ai` function (no caller: the catalogue): `describe` (the MCP-shaped
- * tools, disabled ones left out) or `openapi` (the OpenAPI 3.1 document), in `?language=`.
+ * Answers a GET path of the `ai` function (no caller): `describe` (the MCP-shaped tools, disabled
+ * ones left out), `openapi` (the OpenAPI 3.1 document) or `agents` (the public summary of the MCP
+ * server, `agentsSummary`: 404 without one), in `?language=`.
  *
  * @param ai - The AI registry
  * @param op - A GET operation ({@link aiOperation})
  * @param deps - Stores (published settings), framework texts, the base URL the `ai` function is
- *   served under (OpenAPI `servers`)
+ *   served under (OpenAPI `servers`), the MCP server's public URL (`mcp.resource`; null: the
+ *   function has no MCP server)
  * @returns Status and JSON body
  */
 export async function describeAI<P>(
   ai: AIRegistry<P>,
   op: Extract<AIOperation, { kind: 'get' }>,
-  deps: Pick<ListDeps<P>, 'stores' | 'frameworkTexts'> & { serverUrl: string }
+  deps: Pick<ListDeps<P>, 'stores' | 'frameworkTexts'> & { serverUrl: string; mcpResource: string | null }
 ): Promise<AIHttpResponse> {
   const language = v.safeParse(AILanguageSchema, op.query.get('language') ?? AI_TEXT_FALLBACK);
   if (!language.success) return aiError(ERROR_CODES.INVALID_ARGUMENT, 'Invalid language');
-  const settings = await deps.stores.settings.published(ai.definition.bot);
+  const settings = await settingsFor(deps.stores, ai.definition.bot, false);
   const texts = await textsFor(ai, language.output, settings, deps.frameworkTexts);
-  return {
-    status: 200,
-    body:
-      op.name === 'describe'
-        ? { tools: describeTools(ai, null, texts, settings.disabled) }
-        : toOpenApi(ai, { serverUrl: deps.serverUrl, texts }),
-  };
+  switch (op.name) {
+    case 'describe':
+      return { status: 200, body: { tools: describeTools(ai, null, texts, settings.disabled) } };
+    case 'openapi':
+      return { status: 200, body: toOpenApi(ai, { serverUrl: deps.serverUrl, texts }) };
+    case 'agents':
+      if (deps.mcpResource === null) return aiError(ERROR_CODES.NOT_FOUND, 'Unknown path');
+      return { status: 200, body: agentsSummary(ai, texts, settings.disabled, deps.mcpResource) };
+  }
 }
 
 /**
@@ -182,7 +198,7 @@ export async function dispatchAI<P>(
         if (error instanceof DoNotDevError) return httpErrorOf(error);
         throw error;
       }
-      return runCapability(ai, { name: op.name, body, idempotencyKey, identity }, deps);
+      return runCapability(ai, { name: op.name, body, idempotencyKey, identity, channel: 'http' }, deps);
     }
   }
 }

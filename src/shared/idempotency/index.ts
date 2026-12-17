@@ -143,7 +143,7 @@ export interface IdempotentRequest {
  * @example
  * ```typescript
  * const key = readIdempotencyKey(ctx.headers.get(IDEMPOTENCY_KEY_HEADER), data);
- * return idempotent(postgresIdempotencyKeys(ctx.supabaseAdmin),
+ * return idempotent(postgresIdempotencyKeys(createAdminClient()),
  *   { caller: ctx.uid, operation: `create_${collection}`, key, input: data.payload },
  *   () => insert(data.payload));
  * ```

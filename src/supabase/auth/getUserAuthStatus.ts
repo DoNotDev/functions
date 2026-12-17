@@ -12,6 +12,7 @@
 import * as v from 'valibot';
 
 import { createSupabaseHandler } from '../baseFunction.js';
+import { createAdminClient } from '../serviceClient.js';
 
 // =============================================================================
 // Schema
@@ -48,7 +49,7 @@ export function createGetUserAuthStatus() {
       const {
         data: { user },
         error,
-      } = await ctx.supabaseAdmin.auth.admin.getUserById(ctx.uid);
+      } = await createAdminClient().auth.admin.getUserById(ctx.uid);
       if (error || !user) {
         throw new Error('User not found');
       }

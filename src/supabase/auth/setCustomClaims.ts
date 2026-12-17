@@ -21,6 +21,7 @@ import {
 } from '../../shared/idempotency/index.js';
 import { postgresIdempotencyKeys } from '../../shared/idempotency/postgres.js';
 import { createSupabaseHandler } from '../baseFunction.js';
+import { createAdminClient } from '../serviceClient.js';
 
 // =============================================================================
 // Schema
@@ -120,7 +121,8 @@ export function createSetCustomClaims(options: SetCustomClaimsOptions) {
         ctx.headers.get(IDEMPOTENCY_KEY_HEADER),
         data
       );
-      const keys = postgresIdempotencyKeys(ctx.supabaseAdmin);
+      const supabaseAdmin = createAdminClient();
+      const keys = postgresIdempotencyKeys(supabaseAdmin);
       return idempotent(
         keys,
         {
@@ -134,7 +136,7 @@ export function createSetCustomClaims(options: SetCustomClaimsOptions) {
           const {
             data: { user },
             error: getUserError,
-          } = await ctx.supabaseAdmin.auth.admin.getUserById(ctx.uid);
+          } = await supabaseAdmin.auth.admin.getUserById(ctx.uid);
           if (getUserError || !user) {
             throw new Error('User not found');
           }
@@ -149,7 +151,7 @@ export function createSetCustomClaims(options: SetCustomClaimsOptions) {
           // Supabase merges app_metadata server-side. Send only allowed changes so a
           // stale read cannot replay subscription/role over a concurrent trusted update.
           const { error: updateError } =
-            await ctx.supabaseAdmin.auth.admin.updateUserById(ctx.uid, {
+            await supabaseAdmin.auth.admin.updateUserById(ctx.uid, {
               app_metadata: data.customClaims,
             });
           if (updateError) throw updateError;

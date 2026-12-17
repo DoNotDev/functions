@@ -1,305 +1,169 @@
 // packages/functions/src/supabase/crud/bulk.ts
 
 /**
- * @fileoverview Supabase bulk CRUD handler.
- * @description Thin Supabase RPC adapter on top of the shared `executeBulk`
- *   orchestrator. Assembles a `supabaseAdmin.rpc('crud_bulk', ...)` call as
- *   the target-specific `transact` callback; all other policy (validation,
- *   collision, per-bucket ACL, metadata stamping, audit) lives in
- *   {@link executeBulk} so Firestore, Vercel, GraphQL and future REST-CRUD
- *   server aids share one correctness surface.
+ * @fileoverview Supabase bulk CRUD function, as its caller
+ * @description Thin Supabase adapter on the shared `executeBulk` orchestrator (validation with
+ *   the entity's schemas for the caller (CRUD rule 9), collisions, metadata, audit). Runs as the caller (`asCaller`): the
+ *   stored rows of the updated ids are read with its client, and the one transaction is the
+ *   `crud_bulk` RPC called with its token (SECURITY INVOKER), so the database's policies,
+ *   grants and write claim decide every row, as for a single write. Before it: MFA
+ *   (`security.requireMfa`) and PII encryption of each row. `crud_bulk` re-checks each updated
+ *   row's status under lock (`p_expected_statuses`); a changed status rejects the whole bulk
+ *   (`unavailable`, nothing written). An entity with per-row fields (`<table>__private`) has no
+ *   bulk: its rows are written one by one (`create_`, `update_`). The deleted rows' files are
+ *   removed after the transaction, as the caller (`removeDeletedRowFiles`: a failure is logged).
  *
- *   The Postgres RPC `crud_bulk` wraps `BEGIN ... COMMIT`, so one RPC call
- *   is one transaction from the client's perspective.
- *
- * @version 0.2.0
+ * @version 0.3.0
  * @since 0.6.0
  * @author AMBROISE PARK Consulting
  */
 
-import type * as v from 'valibot';
-
 import {
+  assertNotView,
   BulkCollisionError,
   BulkRequestSchema,
+  describeEntity,
   DoNotDevError,
+  ERROR_CODES,
   statusOf,
 } from '@donotdev/core/server';
-import type {
-  BulkRequest,
-  BulkResponse,
-  Entity,
-  EntityAccessConfig,
-  UserRole,
-} from '@donotdev/core/server';
-import { defaultFieldMapper } from '@donotdev/supabase/server';
+import type { AnyEntity, BulkRequest, BulkResponse } from '@donotdev/core/server';
 
-import { writeDescriptorOf } from '../../shared/crud/access.js';
 import { executeBulk } from '../../shared/crud/bulkCore.js';
-import { createMetadata, updateMetadata } from '../../shared/metadata.js';
-import { createSupabaseHandler } from '../baseFunction.js';
-
-// =============================================================================
-// Types & helpers
-// =============================================================================
-
-const mapper = defaultFieldMapper;
+import { uploadFieldsOf } from '../../shared/crud/rowFiles.js';
+import { crudFunction } from './handler.js';
+import type { CrudFunctionOptions } from './handler.js';
+import { crudTargetOf, databaseError, rowOf, selectOf } from './rows.js';
+import { assertMfa, removeDeletedRowFiles } from './write.js';
 
 /**
- * SQLSTATE `crud_bulk` raises when an updated row's status is not the one read
- * before the RPC (custom `PT409`, HTTP 409 via PostgREST, never retried): the bulk was validated against a stale
- * status, nothing is written.
+ * SQLSTATE `crud_bulk` raises when an updated row's status is not the one read before the RPC
+ * (custom `PT409`): the bulk was validated against a stale status, nothing is written.
  */
 const STATUS_CHANGED_SQLSTATE = 'PT409';
 
 /** Request payload accepted by the bulk handler — mirrors {@link BulkRequestSchema}. */
 export type BulkEntityRequest = BulkRequest;
 
-/** Ordered list of role levels, low → high. Used to pick the strictest needed role. */
-const ROLE_RANK: Record<UserRole, number> = {
-  guest: 0,
-  user: 1,
-  admin: 2,
-  super: 3,
-};
-
 /**
- * Strip client-supplied timestamps (DB triggers own them) and convert keys to
- * the snake_case shape the DB expects.
+ * Who may write which row is the database's on Supabase: no bucket is closed here (the shared
+ * orchestrator's per-bucket role check passes every caller).
  */
-function prepareInsertRow(
-  row: Record<string, unknown>,
-  uid: string
-): Record<string, unknown> {
+const DATABASE_DECIDES = { create: 'guest', read: 'guest', update: 'guest', delete: 'guest' } as const;
+
+/** Client-sent timestamps dropped (triggers own them). */
+function withoutTimestamps(row: Record<string, unknown>): Record<string, unknown> {
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  const { createdAt, updatedAt, created_at, updated_at, ...rest } =
-    row as Record<string, unknown>;
-  const snake = mapper.toBackendKeys(rest);
-  const meta = mapper.toBackendKeys(
-    createMetadata(uid) as Record<string, unknown>
-  );
-  return { ...snake, ...meta };
+  const { createdAt, updatedAt, created_at, updated_at, ...rest } = row;
+  return rest;
 }
-
-function preparePatch(
-  patch: Record<string, unknown>,
-  uid: string
-): Record<string, unknown> {
-  const {
-    createdAt,
-    updatedAt,
-    created_at,
-    updated_at,
-    id: _id,
-    ...rest
-  } = patch as Record<string, unknown>;
-  const snake = mapper.toBackendKeys(rest);
-  const meta = mapper.toBackendKeys(
-    updateMetadata(uid) as Record<string, unknown>
-  );
-  return { ...snake, ...meta };
-}
-
-// =============================================================================
-// Factory
-// =============================================================================
 
 /**
- * Create a Supabase Edge Function handler for atomic bulk CRUD on one collection.
+ * Creates the `bulk_<collection>` function of an entity: inserts, updates and deletes in one
+ * transaction, as the caller.
  *
- * @description
- * One HTTP round-trip, one rate-limit hit, one audit line, one DB transaction.
- * Inserts, updates and deletes run in input order inside the `crud_bulk` RPC
- * which wraps `BEGIN ... COMMIT` — any failure triggers `ROLLBACK` and the
- * client observes a rejected promise with no partial state.
+ * @param entity - The entity
+ * @param options - The app's security context (PII)
+ * @returns A `(req: Request) => Promise<Response>` handler for `Deno.serve`
+ * @throws {DoNotDevError} `internal` at creation for an entity with PII fields and no security context
  *
- * The stored rows of the updated ids are read before the RPC (their status picks
- * each patch's schema, the CRUD rules). The statuses read are passed as
- * `p_expected_statuses`; `crud_bulk` locks each updated row (`FOR UPDATE`) and
- * rejects the whole bulk (`unavailable`, nothing written) when a status changed in
- * between. Requires the `crud_bulk_status_guard` migration (5-argument
- * `crud_bulk`); against an older database the RPC call fails (function not found).
- *
- * The factory returns a handler that is auto-registered as `bulk_${collection}`
- * by {@link createSupabaseCrudFunctions}.
- *
- * Write check (`assertCanWrite` rules, core/schemas crud/access; the service role bypasses the
- * database rules, so this is the only enforcement): every row is checked (insert as create,
- * update as update against its stored row, delete as delete against its stored row below
- * admin). The bulk is atomic and its response carries ids only, so the first refused row
- * rejects the whole request, nothing written: `permission-denied`,
- * `details { collection, op, reason, field?, rule? }`, message prefixed by the row
- * (`inserts[i]`, `updates[i]`, `deletes[i]`).
- *
- * @param collection - Postgres table name for the entity.
- * @param createSchema - Valibot schema validating each `inserts[]` row.
- * @param updateSchema - Valibot schema validating each `updates[].patch` object.
- * @param access - Entity access config; per-bucket role check runs before writes.
- * @param entity - Entity whose access and editable rules are checked; else the one registered for the collection (none: throws at creation)
- * @returns A `(req: Request) => Promise<Response>` handler for `Deno.serve`.
- * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
- * @throws BulkCollisionError — via the thrown DoNotDevError when an id appears in two buckets.
- *
- * @example
- * ```typescript
- * // Auto-registration (preferred):
- * import * as entities from '../_shared/entities.ts';
- * import { createSupabaseCrudFunctions } from '@donotdev/functions/supabase';
- * const { serve } = createSupabaseCrudFunctions(entities);
- * Deno.serve(serve);
- * // POST { _functionName: 'bulk_events', inserts: [...], updates: [...], deletes: [...] }
- *
- * // Manual registration:
- * import { createSupabaseBulkEntity } from '@donotdev/functions/supabase';
- * import { eventEntity, eventCreateSchema, eventUpdateSchema } from '../_shared/entities.ts';
- * Deno.serve(createSupabaseBulkEntity(
- *   eventEntity.collection,
- *   eventCreateSchema,
- *   eventUpdateSchema,
- *   eventEntity.access,
- * ));
- * ```
- *
- * @version 0.2.0
+ * @version 0.3.0
  * @since 0.6.0
  */
-export function createSupabaseBulkEntity(
-  collection: string,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  createSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  draftCreateSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  updateSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
-  access: EntityAccessConfig,
-  entity?: Entity
-): (req: Request) => Promise<Response> {
-  const descriptor = writeDescriptorOf(collection, entity);
-  // The wrapper role is the strictest across the three buckets. Entities that
-  // only configure a subset (e.g. read-only) collapse to 'user' so mixed-ACL
-  // misalignments still reach the handler where `executeBulk` catches them
-  // with a precise per-bucket error.
-  const wrapperRole: UserRole = (() => {
-    const roles: UserRole[] = [];
-    if (access.create) roles.push(access.create);
-    if (access.update) roles.push(access.update);
-    if (access.delete) roles.push(access.delete);
-    if (roles.length === 0) return 'user';
-    return roles.reduce((a, b) => (ROLE_RANK[a] >= ROLE_RANK[b] ? a : b));
-  })();
+export function createSupabaseBulkEntity(entity: AnyEntity, options: CrudFunctionOptions = {}) {
+  const target = crudTargetOf(entity, options.security);
+  const { collection, schemas, mapper } = target;
+  const hasUploads = uploadFieldsOf(entity).length > 0;
+  const seal = (row: Record<string, unknown>): Record<string, unknown> =>
+    target.security && target.piiFields.length > 0 ? target.security.encryptPii(row, [...target.piiFields]) : row;
 
-  return createSupabaseHandler(
-    `bulk_${collection}`,
-    BulkRequestSchema,
-    async (data: BulkEntityRequest, ctx): Promise<BulkResponse> => {
-      const { uid, userRole, supabaseAdmin } = ctx;
-      // Status of each updated row as read by `readStored` (id → status), re-checked
-      // by `crud_bulk` under lock before any write.
-      const expectedStatuses: Record<string, string | null> = {};
-
-      try {
-        return await executeBulk({
-          collection,
-          ops: data,
-          createSchema,
-          draftCreateSchema,
-          updateSchema,
-          access,
-          descriptor,
-          uid,
-          userRole,
-          // Supabase's `crud_bulk` RPC mints ids server-side — skip the
-          // client-side mint hook so the RPC owns the id space.
-          // Stored rows of the updated ids: their status decides each patch's
-          // schema. This read is outside the RPC transaction: the statuses read
-          // are sent to `crud_bulk`, which re-checks them under lock.
-          readStored: async (ids) => {
-            const { data: rows, error: readError } = await supabaseAdmin
-              .from(collection)
-              .select('*')
-              .in('id', [...ids]);
-            if (readError) {
-              throw new DoNotDevError(
-                `Failed to read rows for bulk: ${readError.message}`,
-                'internal'
-              );
-            }
-            const stored = new Map<string, Record<string, unknown>>();
-            for (const row of (rows ?? []) as Record<string, unknown>[]) {
-              const mapped = mapper.fromBackendRow(row) as Record<string, unknown>;
-              stored.set(String(mapped.id), mapped);
-              expectedStatuses[String(mapped.id)] = statusOf(mapped);
-            }
-            return stored;
-          },
-          stampInsertMetadata: prepareInsertRow,
-          stampUpdateMetadata: preparePatch,
-          transact: async ({ inserts, updates, deletes }) => {
-            const { data: rpcResult, error: rpcError } =
-              await supabaseAdmin.rpc('crud_bulk', {
-                p_collection: collection,
-                p_inserts: inserts.map((i) => i.row),
-                p_updates: updates.map((u) => ({ id: u.id, patch: u.patch })),
-                p_deletes: deletes,
-                p_expected_statuses: expectedStatuses,
-              });
-            if (rpcError?.code === STATUS_CHANGED_SQLSTATE) {
-              throw new DoNotDevError(
-                `Bulk rejected, nothing written: ${rpcError.message}. Reload and retry.`,
-                'unavailable'
-              );
-            }
-            if (rpcError) {
-              throw new DoNotDevError(
-                `Failed to execute bulk: ${rpcError.message}`,
-                'internal'
-              );
-            }
-            // RPC may return either camelCase or snake_case id arrays — normalise
-            // before `executeBulk` runs its `BulkResponseSchema` validation.
-            const raw = (rpcResult ?? {}) as Record<string, unknown>;
-            return {
-              insertedIds: Array.isArray(raw.insertedIds)
-                ? (raw.insertedIds as string[])
-                : Array.isArray(raw.inserted_ids)
-                  ? (raw.inserted_ids as string[])
-                  : [],
-              updatedIds: Array.isArray(raw.updatedIds)
-                ? (raw.updatedIds as string[])
-                : Array.isArray(raw.updated_ids)
-                  ? (raw.updated_ids as string[])
-                  : [],
-              deletedIds: Array.isArray(raw.deletedIds)
-                ? (raw.deletedIds as string[])
-                : Array.isArray(raw.deleted_ids)
-                  ? (raw.deleted_ids as string[])
-                  : [],
-            };
-          },
-          audit: (event, { counts }) => {
-            // One audit line per bulk (matches the "one audit entry"
-            // contract). Sibling handlers use console.log for parity with
-            // the edge-function logging expectations.
-            console.log(
-              `[${event}] uid=${uid} inserts=${counts.inserts} updates=${counts.updates} deletes=${counts.deletes}`
-            );
-          },
-        });
-      } catch (err) {
-        // Translate the shared orchestrator's collision error into the
-        // DoNotDevError shape expected by the Supabase wire contract
-        // (invalid-argument + collision details in `details`).
-        if (err instanceof BulkCollisionError) {
-          throw new DoNotDevError(err.message, 'invalid-argument', {
-            details: {
-              collidingIds: err.collidingIds,
-              where: err.where,
-            },
+  return crudFunction(target, 'create', `bulk_${collection}`, BulkRequestSchema, async (data: BulkEntityRequest, actor): Promise<BulkResponse> => {
+    assertNotView(entity, 'bulk');
+    if (target.privateFields.length > 0) {
+      throw new DoNotDevError(`${collection} has per-row fields: write its rows one by one`, ERROR_CODES.UNIMPLEMENTED);
+    }
+    assertMfa(target, actor.caller);
+    const { uid } = actor.caller;
+    const author = uid && !actor.caller.visitor ? uid : null;
+    // Status of each updated row as read (id → status), re-checked by `crud_bulk` under lock.
+    const expectedStatuses: Record<string, string | null> = {};
+    try {
+      return await executeBulk({
+        collection,
+        ops: data,
+        createSchema: schemas.create,
+        draftCreateSchema: schemas.draft,
+        updateSchema: schemas.update,
+        access: DATABASE_DECIDES,
+        // What each row must send for this caller (CRUD rule 9); who writes it is the database's
+        fieldRules: describeEntity(entity),
+        caller: actor.caller,
+        readStored: async (ids) => {
+          const { data: rows, error } = await actor.db.from(collection).select(selectOf(target, actor.caller)).in('id', [...ids]);
+          if (error) throw databaseError(error, target, 'read');
+          const stored = new Map<string, Record<string, unknown>>();
+          for (const raw of (rows ?? []) as unknown as Record<string, unknown>[]) {
+            const row = rowOf(target, raw);
+            stored.set(String(row.id), row);
+            expectedStatuses[String(row.id)] = statusOf(row);
+          }
+          return stored;
+        },
+        // the author columns are the database's (`set_audit_fields`), never sent
+        stampInsertMetadata: (row) => mapper.toBackendKeys(seal(withoutTimestamps(row))),
+        stampUpdateMetadata: (patch) => {
+          // eslint-disable-next-line @typescript-eslint/no-unused-vars
+          const { id: _id, ...rest } = withoutTimestamps(patch);
+          return mapper.toBackendKeys(seal(rest));
+        },
+        transact: async ({ inserts, updates, deletes }) => {
+          // The deleted rows' files are not keyed by the row: read them before they go (rowFiles.ts)
+          let deleting: Record<string, unknown>[] = [];
+          if (deletes.length > 0 && hasUploads) {
+            const { data: rows, error } = await actor.db.from(collection).select(selectOf(target, actor.caller)).in('id', [...deletes]);
+            if (error) throw databaseError(error, target, 'read');
+            deleting = ((rows ?? []) as unknown as Record<string, unknown>[]).map((raw) => rowOf(target, raw));
+          }
+          const { data: result, error } = await actor.db.rpc('crud_bulk', {
+            p_collection: collection,
+            p_inserts: inserts.map((i) => i.row),
+            p_updates: updates.map((u) => ({ id: u.id, patch: u.patch })),
+            p_deletes: deletes,
+            p_expected_statuses: expectedStatuses,
           });
-        }
-        throw err;
+          if (error?.code === STATUS_CHANGED_SQLSTATE) {
+            throw new DoNotDevError(`Bulk rejected, nothing written: ${error.message}. Reload and retry.`, 'unavailable');
+          }
+          if (error) throw databaseError(error, target, 'bulk');
+          const raw = (result ?? {}) as Record<string, unknown>;
+          const ids = (camel: string, snake: string): string[] =>
+            Array.isArray(raw[camel]) ? (raw[camel] as string[]) : Array.isArray(raw[snake]) ? (raw[snake] as string[]) : [];
+          const deletedIds = ids('deletedIds', 'deleted_ids');
+          const deleted = new Set(deletedIds);
+          await removeDeletedRowFiles(target, actor, deleting.filter((row) => deleted.has(String(row.id))));
+          return {
+            insertedIds: ids('insertedIds', 'inserted_ids'),
+            updatedIds: ids('updatedIds', 'updated_ids'),
+            deletedIds,
+          };
+        },
+        audit: (event, { counts }) => {
+          if (!target.security || entity.security?.auditLog === false) return;
+          void target.security.audit({
+            type: 'crud.bulk',
+            collection,
+            ...(author ? { userId: author } : {}),
+            metadata: { event, inserts: counts.inserts, updates: counts.updates, deletes: counts.deletes },
+          });
+        },
+      });
+    } catch (err) {
+      if (err instanceof BulkCollisionError) {
+        throw new DoNotDevError(err.message, 'invalid-argument', {
+          details: { collidingIds: err.collidingIds, where: err.where },
+        });
       }
-    },
-    wrapperRole
-  );
+      throw err;
+    }
+  });
 }

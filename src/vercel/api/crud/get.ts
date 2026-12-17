@@ -14,6 +14,7 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 import { filterVisibleFields, isReadableBy } from '@donotdev/core/server';
 import type { GetEntityData } from '@donotdev/core/server';
 
+import { roleCaller } from '../../../shared/crud/access.js';
 import { DoNotDevError, handleError } from '../../../shared/errorHandling.js';
 import { transformFirestoreData } from '../../../shared/firebase.js';
 import { verifyAuthToken } from '../../../shared/utils/internal/auth.js';
@@ -72,7 +73,7 @@ export default async function handler(
     });
 
     // Core visibility rule; the verified caller is treated as 'user' (non-admin)
-    const filteredData = filterVisibleFields(documentData, schema, 'user');
+    const filteredData = filterVisibleFields(documentData, schema, roleCaller({ uid, userRole: 'user' }));
 
     return res.status(200).json(filteredData);
   } catch (error) {

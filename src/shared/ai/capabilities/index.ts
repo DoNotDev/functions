@@ -1,25 +1,47 @@
 // packages/functions/src/shared/ai/capabilities/index.ts
 
 export {
+  capabilityUnits,
   defineAI,
   defineBrowserCapability,
   defineCapability,
+  TABLE_FIELD,
+  tableOf,
+  tableUnitName,
 } from './define.js';
 export type {
+  AIAdminContext,
+  AIChannel,
   AIDefinition,
+  AIPersona,
   AIRegistry,
+  AIView,
+  AIWelcomeVariant,
   Capability,
   CapabilityContext,
+  CapabilityAsks,
   CapabilityDefinition,
   CapabilityInputSchema,
+  CapabilityOrigin,
   CapabilitySpec,
+  CapabilityTable,
+  CapabilityUnit,
   FactDeclaration,
   RouteClassifier,
   ServerFill,
 } from './define.js';
-export { evaluateWhen, UNRESOLVED, validateWhen, whenFacts } from './when.js';
+export {
+  describeWhen,
+  evaluateWhen,
+  UNRESOLVED,
+  validateWhen,
+  whenFacts,
+  whenHoldsFor,
+} from './when.js';
 export type { FactMap, FactType } from './when.js';
-export { createFactResolver } from './caller.js';
+export { aiFile, fileFieldsOf, fileRefsOf } from './files.js';
+export type { CapabilityInput } from './files.js';
+export { byAgent, createFactResolver, createPersonaResolver } from './caller.js';
 export type { FactResolver } from './caller.js';
 export {
   ELICITATION_FORMATS,
@@ -33,11 +55,15 @@ export {
   aiError,
   AILanguageSchema,
   allowedActions,
+  approvalOf,
   CapabilityCallSchema,
   capabilityAllowed,
+  capabilityGates,
   ContextIdSchema,
   runCapability,
   textsFor,
+  unitAllowed,
+  unitOf,
 } from './run.js';
 export type {
   AIResponse,
@@ -59,8 +85,10 @@ export {
   RouteRequestSchema,
 } from './route.js';
 export type { ChatRouteJev, RouteCounters, RouteDeps } from './route.js';
-export { openTask, readTask, taskResult } from './tasks.js';
+export { openTask, readTask } from './tasks.js';
 export type { TaskInput } from './tasks.js';
+export { agentsSummary } from './agents.js';
+export type { AgentCapability, AgentsSummary } from './agents.js';
 export {
   AI_MCP_PATH,
   aiOperation,
@@ -75,25 +103,31 @@ export type {
 } from './dispatch.js';
 export { aiLimits, ROUTE_LIMITS } from './limits.js';
 export type { AILimits } from './limits.js';
-export { PAGE_MAX, PageInputFields, PageOutputFields, PAGING_FIELDS, readPage } from './paging.js';
-export type { PageRequest } from './paging.js';
+export { PAGE_MAX, PageInputFields, PageOutputFields, pageOf, PAGING_FIELDS, readPage } from './paging.js';
+export type { PageRequest, RowKey } from './paging.js';
+export { scriptOf } from './script.js';
+export type { AIScript } from './script.js';
 export {
   handleMcp,
   MCP_PROTOCOL_VERSION,
   MCP_RESOURCE_METADATA_PATH,
 } from './mcp.js';
 export type { AgentToken, McpOptions } from './mcp.js';
-export { createMemoryAIStores, DEFAULT_BOT_SETTINGS } from './stores.js';
+export { createMemoryAIStores, settingsFor } from './stores.js';
 export type {
   AIStores,
   AITask,
   AITurn,
   ApprovalMode,
+  ApprovalSource,
+  BotDraftEdits,
   BotSettings,
   MemoryAIStores,
   TaskStore,
 } from './stores.js';
-export { AI_TEXT_FALLBACK, createTexts, flattenMessages } from './translate.js';
+export { AITestSchema, openTest } from './test.js';
+export type { TestRun } from './test.js';
+export { AI_TEXT_FALLBACK, createTexts, flattenMessages, textKeyBase } from './translate.js';
 export type {
   Messages,
   MessagesByLanguage,

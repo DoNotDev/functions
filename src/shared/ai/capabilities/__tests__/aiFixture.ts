@@ -1,7 +1,7 @@
 // packages/functions/src/shared/ai/capabilities/__tests__/aiFixture.ts
 // Shared fixture of the W2 endpoint tests: one shop AI (faq read-only with a description,
 // problem writing and gated by can:orders:view, orders without description, admin-only secret,
-// contact, a browser openCart), the app's can() over a mutable grant list, framework texts, a
+// contact, a browser openCart; an API-only parcelLabel, out of the default list), the app's can() over a mutable grant list, framework texts, a
 // clock, a fake Jev and per-caller escalation counters.
 
 import * as v from 'valibot';
@@ -79,6 +79,25 @@ export const contact = defineCapability({
 export const openCart = defineBrowserCapability({ name: 'openCart' });
 
 /**
+ * An API-only write (`api`, not in `shopAI` by default): a list and a nested object the chat
+ * cannot ask, a manual approval, gated by can:orders:view.
+ */
+export const parcelLabel = defineCapability({
+  name: 'parcelLabel',
+  description: 'Creating a parcel label for order lines',
+  inputSchema: v.object({
+    lineIds: v.pipe(v.array(v.pipe(v.string(), v.uuid())), v.minLength(1)),
+    box: v.object({ length: v.number(), width: v.number(), height: v.number() }),
+  }),
+  outputSchema: v.object({ labelId: v.string() }),
+  annotations: { readOnlyHint: false, destructiveHint: false },
+  when: { fact: 'can:orders:view', op: 'truthy' },
+  approval: { ttlMs: 86_400_000, default: 'manual' },
+  api: true,
+  handler: async () => ({ resultType: 'complete', structuredContent: { labelId: 'L1' } }),
+});
+
+/**
  * The shop AI, with overrides of its definition.
  *
  * @param over - Definition fields to replace
@@ -90,10 +109,10 @@ export function shopAI(over: Partial<AIDefinition<unknown>> = {}): AIRegistry<un
     capabilities: [faq, problem, orders, secret, contact, openCart],
     permissions: ['orders:view'],
     can: async (permission, identity) => (grants.get(identity.sub ?? '') ?? []).includes(permission),
-    facts: { orderCount: { type: 'number', resolve: async () => 2 } },
+    facts: { orderCount: { type: 'number', condition: 'fact.orderCount', resolve: async () => 2 } },
     welcome: [
-      { when: { fact: 'can:signed-in', op: 'truthy' }, text: 'welcome.member', actions: [{ name: 'orders' }, { name: 'secret' }] },
-      { text: 'welcome.guest', actions: [{ name: 'faq', title: 'welcome.askUs' }] },
+      { id: 'member', when: { fact: 'can:signed-in', op: 'truthy' }, text: 'welcome.member', actions: [{ name: 'orders' }, { name: 'secret' }] },
+      { id: 'guest', text: 'welcome.guest', actions: [{ name: 'faq', title: 'welcome.askUs' }] },
     ],
     typing: { fact: 'can:signed-in', op: 'truthy' },
     scope: [{ name: 'faq' }, { name: 'problem' }, { name: 'openCart' }],
@@ -106,13 +125,14 @@ const EN: Record<string, string> = {
   'welcome.member': 'Welcome back',
   'welcome.guest': 'Hello',
   'welcome.askUs': 'Ask us',
-  'capability.router.clarify': 'Say again?',
+  'capability.router.gibberish': 'Say again?',
   'capability.router.offtopic': 'Not my topic',
   'capability.router.abuse': 'Stay courteous',
   'capability.router.blocked': 'Blocked',
   'capability.router.unavailable': 'Unavailable',
+  'capability.personOnly.refused': 'A person only',
 };
-for (const name of ['faq', 'problem', 'orders', 'secret', 'contact', 'openCart'])
+for (const name of ['faq', 'problem', 'orders', 'secret', 'contact', 'openCart', 'parcelLabel'])
   EN[`capability.${name}.title`] = `${name} title`;
 
 /** The framework texts of the tests (English only). */

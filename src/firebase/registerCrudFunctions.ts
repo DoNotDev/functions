@@ -62,54 +62,60 @@ export function createCrudFunctions(
     const col = entity.collection;
     const schemas = createSchemas(entity);
     const access = entity.access;
+    // Every caller reaches the handlers: the entity's audiences decide in each operation
+    // (`assertCanRead`, `assertReadAudience`, `assertCanWrite`, `executeBulk`) for the caller
+    // of the ID token (`callerOfAuth`: role, effective tier)
+    const gate = 'guest';
 
     functions[`${prefix}create_${col}`] = createEntity(
       col,
       schemas.create,
       schemas.draft,
-      access.create,
+      gate,
       undefined,
       entity
     );
     functions[`${prefix}get_${col}`] = getEntity(
       col,
       schemas.get,
-      access.read,
+      gate,
       undefined,
-      entity.ownership
+      entity
     );
     // Use schemas.get for visibility filtering, entity.listFields for field selection
     // When ownership is set: list = "mine" filter, listCard = public condition
     functions[`${prefix}list_${col}`] = listEntities(
       col,
       schemas.get,
-      access.read,
+      gate,
       undefined,
       entity.listFields,
       entity.ownership,
-      false
+      false,
+      entity
     );
     // Always create listCard - uses same schemas.get, field selection via listCardFields ?? listFields ?? undefined
     functions[`${prefix}listCard_${col}`] = listEntities(
       col,
       schemas.get,
-      access.read,
+      gate,
       undefined,
       getListCardFieldNames(entity),
       entity.ownership,
-      true
+      true,
+      entity
     );
     functions[`${prefix}update_${col}`] = updateEntity(
       col,
       schemas.update,
       schemas.draft,
-      access.update,
+      gate,
       undefined,
       entity
     );
     functions[`${prefix}delete_${col}`] = deleteEntity(
       col,
-      access.delete,
+      gate,
       undefined,
       entity
     );

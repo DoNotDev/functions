@@ -18,6 +18,7 @@ import {
 } from '@donotdev/core/server';
 
 import { createSupabaseHandler } from '../baseFunction.js';
+import { createAdminClient } from '../serviceClient.js';
 import type { SupabaseHandlerContext } from '../baseFunction.js';
 
 const disconnectSchema = v.object({
@@ -56,7 +57,8 @@ export function createDisconnect() {
       const { provider, purpose } = data;
 
       // Get existing connection to revoke token
-      const { data: connection } = await ctx.supabaseAdmin
+      const supabaseAdmin = createAdminClient();
+      const { data: connection } = await supabaseAdmin
         .from('oauth_connections')
         .select('credentials')
         .eq('user_id', ctx.uid)
@@ -86,7 +88,7 @@ export function createDisconnect() {
       }
 
       // Delete connection
-      const { error } = await ctx.supabaseAdmin
+      const { error } = await supabaseAdmin
         .from('oauth_connections')
         .delete()
         .eq('user_id', ctx.uid)

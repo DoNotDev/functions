@@ -15,7 +15,9 @@ import { describe, it, expect, vi } from 'vitest';
 import { BulkCollisionError } from '@donotdev/core/server';
 import { DoNotDevError } from '@donotdev/core/server';
 import { DEFAULT_STATUS_VALUE } from '@donotdev/core/server';
-import { createSchemas } from '@donotdev/core/server';
+import { createSchemas, defineEntity, describeEntity } from '@donotdev/core/server';
+
+import type { Caller } from '@donotdev/core/server';
 
 import { executeBulk } from '../crud/bulkCore.js';
 import { contactEntity } from '@dndev/test-entities';
@@ -26,6 +28,9 @@ import { contactEntity } from '@dndev/test-entities';
 
 const createSchema = v.object({ name: v.pipe(v.string(), v.minLength(1)) });
 const updateSchema = v.object({ name: v.optional(v.string()) });
+
+/** A signed-in user of the free tier, no tenant. */
+const user = (uid: string, tier = 'free'): Caller => ({ uid, role: 'user', tier, memberships: [] });
 
 const ACCESS = {
   create: 'user' as const,
@@ -68,8 +73,7 @@ describe('executeBulk (shared CRUD core)', () => {
       updateSchema,
       access: ACCESS,
       readStored,
-      uid: 'u1',
-      userRole: 'user',
+      caller: user('u1'),
       transact,
       audit,
     });
@@ -94,8 +98,7 @@ describe('executeBulk (shared CRUD core)', () => {
       updateSchema,
       access: ACCESS,
       readStored,
-      uid: 'u1',
-      userRole: 'user',
+      caller: user('u1'),
       transact,
       audit,
     });
@@ -124,8 +127,7 @@ describe('executeBulk (shared CRUD core)', () => {
         updateSchema,
         access: ACCESS,
         readStored,
-        uid: 'u1',
-        userRole: 'user',
+        caller: user('u1'),
         transact,
         audit,
       })
@@ -149,8 +151,7 @@ describe('executeBulk (shared CRUD core)', () => {
         updateSchema,
         access: ACCESS,
         readStored,
-        uid: 'u1',
-        userRole: 'user',
+        caller: user('u1'),
         transact,
       })
     ).rejects.toMatchObject({
@@ -171,8 +172,7 @@ describe('executeBulk (shared CRUD core)', () => {
         updateSchema,
         access: { ...ACCESS, delete: 'admin' },
         readStored,
-        uid: 'u1',
-        userRole: 'user',
+        caller: user('u1'),
         transact,
       })
     ).rejects.toMatchObject({
@@ -181,6 +181,26 @@ describe('executeBulk (shared CRUD core)', () => {
     });
 
     expect(transact).not.toHaveBeenCalled();
+  });
+
+  it('per-bucket audience: a tier rule admits that tier and above, refuses a lower one', async () => {
+    const run = (caller: Caller) =>
+      executeBulk({
+        collection: 'events',
+        ops: { inserts: [{ name: 'A' }] },
+        createSchema,
+        updateSchema,
+        access: { ...ACCESS, create: { tier: 'pro' } },
+        readStored,
+        caller,
+        transact: vi.fn(okResponse),
+      });
+
+    await expect(run(user('u1'))).rejects.toMatchObject({
+      code: 'permission-denied',
+      details: expect.objectContaining({ op: 'create', reason: 'audience' }),
+    });
+    await expect(run(user('u1', 'pro'))).resolves.toMatchObject({ insertedIds: ['auto-1'] });
   });
 
   it('per-bucket ACL: populated bucket without configured role is a config error', async () => {
@@ -192,15 +212,14 @@ describe('executeBulk (shared CRUD core)', () => {
         ops: { inserts: [{ name: 'A' }] },
         createSchema,
         updateSchema,
-        access: { read: 'user' }, // no create role configured
+        access: { read: 'user' }, // no create audience configured
         readStored,
-        uid: 'u1',
-        userRole: 'user',
+        caller: user('u1'),
         transact,
       })
     ).rejects.toMatchObject({
       code: 'permission-denied',
-      message: expect.stringContaining('no create role is configured'),
+      message: expect.stringContaining('no create audience is configured'),
     });
 
     expect(transact).not.toHaveBeenCalled();
@@ -218,8 +237,7 @@ describe('executeBulk (shared CRUD core)', () => {
       updateSchema,
       access: { update: 'user' }, // no create/delete roles configured — fine
       readStored,
-      uid: 'u1',
-      userRole: 'user',
+      caller: user('u1'),
       transact,
     });
 
@@ -240,8 +258,7 @@ describe('executeBulk (shared CRUD core)', () => {
         updateSchema,
         access: ACCESS,
         readStored,
-        uid: 'u1',
-        userRole: 'user',
+        caller: user('u1'),
         transact,
       })
     ).rejects.toMatchObject({
@@ -265,8 +282,7 @@ describe('executeBulk (shared CRUD core)', () => {
         updateSchema,
         access: ACCESS,
         readStored,
-        uid: 'u1',
-        userRole: 'user',
+        caller: user('u1'),
         transact,
       })
     ).rejects.toMatchObject({
@@ -288,8 +304,7 @@ describe('executeBulk (shared CRUD core)', () => {
         updateSchema: schemas.update,
         access: ACCESS,
         readStored,
-        uid: 'u1',
-        userRole: 'user',
+        caller: user('u1'),
         transact: async (prepared) => okResponse(prepared),
       });
     await expect(run({ name: 'Ana' })).resolves.toMatchObject({ updatedIds: ['c1'] });
@@ -311,8 +326,7 @@ describe('executeBulk (shared CRUD core)', () => {
       updateSchema,
       access: ACCESS,
       readStored,
-      uid: 'u1',
-      userRole: 'user',
+      caller: user('u1'),
       transact,
     });
     const prepared = transact.mock.calls[0]![0];
@@ -330,8 +344,7 @@ describe('executeBulk (shared CRUD core)', () => {
       updateSchema: schemas.update,
       access: ACCESS,
       readStored,
-      uid: 'u1',
-      userRole: 'user',
+      caller: user('u1'),
       transact,
     });
     const prepared = transact.mock.calls[0]![0];
@@ -349,8 +362,7 @@ describe('executeBulk (shared CRUD core)', () => {
       updateSchema,
       access: ACCESS,
       readStored,
-      uid: 'u1',
-      userRole: 'user',
+      caller: user('u1'),
       mintInsertId: () => 'minted-1',
       transact,
     });
@@ -371,8 +383,7 @@ describe('executeBulk (shared CRUD core)', () => {
         updateSchema: schemas.update,
         access: ACCESS,
         readStored,
-        uid: 'u1',
-        userRole: 'user',
+        caller: user('u1'),
         transact,
       });
     // Client form edit of a stored draft by a viewer who cannot edit status
@@ -403,8 +414,7 @@ describe('executeBulk (shared CRUD core)', () => {
         createSchema,
         updateSchema,
         access: ACCESS,
-        uid: 'u1',
-        userRole: 'user',
+        caller: user('u1'),
         transact,
       })
     ).rejects.toMatchObject({ code: 'internal', message: expect.stringContaining('readStored') });
@@ -419,8 +429,7 @@ describe('executeBulk (shared CRUD core)', () => {
         createSchema,
         updateSchema,
         access: ACCESS,
-        uid: 'u1',
-        userRole: 'user',
+        caller: user('u1'),
         transact: async (prepared) => okResponse(prepared),
       })
     ).resolves.toMatchObject({ deletedIds: ['e9'] });
@@ -436,8 +445,7 @@ describe('executeBulk (shared CRUD core)', () => {
         updateSchema,
         access: ACCESS,
         readStored: async () => new Map(),
-        uid: 'u1',
-        userRole: 'user',
+        caller: user('u1'),
         transact,
       })
     ).rejects.toMatchObject({ code: 'not-found', message: expect.stringContaining('updates[0]') });
@@ -456,8 +464,7 @@ describe('executeBulk (shared CRUD core)', () => {
         updateSchema,
         access: ACCESS,
         readStored,
-        uid: 'u1',
-        userRole: 'user',
+        caller: user('u1'),
         transact,
       })
     ).rejects.toMatchObject({
@@ -484,8 +491,7 @@ describe('executeBulk (shared CRUD core)', () => {
       updateSchema,
       access: ACCESS,
       readStored,
-      uid: 'user-1',
-      userRole: 'user',
+      caller: user('user-1'),
       mintInsertId: () => `mint-${++mintCounter}`,
       stampInsertMetadata: (row, uid) => ({ ...row, _uid: uid, _kind: 'ins' }),
       stampUpdateMetadata: (patch, uid) => ({
@@ -550,8 +556,7 @@ describe('executeBulk (shared CRUD core)', () => {
       updateSchema,
       access: ACCESS,
       readStored,
-      uid: 'user-1',
-      userRole: 'user',
+      caller: user('user-1'),
       transact,
     });
 
@@ -578,8 +583,7 @@ describe('executeBulk (shared CRUD core)', () => {
         updateSchema,
         access: ACCESS,
         readStored,
-        uid: 'u1',
-        userRole: 'user',
+        caller: user('u1'),
         transact,
       })
     ).rejects.toMatchObject({
@@ -603,8 +607,7 @@ describe('executeBulk (shared CRUD core)', () => {
       updateSchema,
       access: ACCESS,
       readStored,
-      uid: 'u1',
-      userRole: 'user',
+      caller: user('u1'),
       transact,
       audit,
     });
@@ -629,8 +632,7 @@ describe('executeBulk (shared CRUD core)', () => {
         updateSchema,
         access: ACCESS,
         readStored,
-        uid: 'u1',
-        userRole: 'user',
+        caller: user('u1'),
         transact,
         audit,
       })
@@ -651,8 +653,7 @@ describe('executeBulk (shared CRUD core)', () => {
         updateSchema,
         access: ACCESS,
         readStored,
-        uid: 'u1',
-        userRole: 'user',
+        caller: user('u1'),
         transact,
       })
     ).rejects.toBe(boom);
@@ -670,10 +671,106 @@ describe('executeBulk (shared CRUD core)', () => {
         updateSchema,
         access: ACCESS,
         readStored,
-        uid: 'u1',
-        userRole: 'user',
+        caller: user('u1'),
         transact,
       })
     ).rejects.toBe(boom);
+  });
+});
+
+// CRUD rule 9: a required field is demanded only from a caller who supplies it. `fieldRules`
+// (the store checks the rows: Supabase, GraphQL / REST-CRUD consumers) relaxes the schemas
+// only; `descriptor` (no database check: Firebase / Vercel) also refuses a stored row that
+// lacks a required field (`assertStoredRow`).
+describe('executeBulk: required fields the caller does not supply (CRUD rule 9)', () => {
+  const text = (name: string) => ({ name, label: name, type: 'text', visibility: 'user' }) as const;
+  const required = { validation: { required: true } } as const;
+  /** `priority` is for admins. */
+  const ticketEntity = defineEntity({
+    name: 'RuleNineBulkTicket',
+    collection: 'rule_nine_bulk_tickets',
+    access: { create: 'user', read: 'user', update: 'user', delete: 'admin' },
+    // Users update the rows they created
+    ownership: { ownerFields: ['createdById'] },
+    fields: {
+      subject: { ...text('subject'), ...required },
+      priority: { ...text('priority'), ...required, editable: 'admin' },
+    },
+  });
+  const rules = describeEntity(ticketEntity);
+  const schemas = createSchemas(ticketEntity);
+  const admin: Caller = { uid: 'a1', role: 'admin', tier: 'free', memberships: [] };
+  const run = (
+    ops: Parameters<typeof executeBulk>[0]['ops'],
+    who: Caller,
+    store: { fieldRules: typeof rules } | { descriptor: typeof rules },
+    transact = vi.fn(okResponse)
+  ) =>
+    executeBulk({
+      collection: ticketEntity.collection,
+      ops,
+      createSchema: schemas.create,
+      draftCreateSchema: schemas.draft,
+      updateSchema: schemas.update,
+      access: ACCESS,
+      readStored,
+      caller: who,
+      transact,
+      ...store,
+    });
+
+  describe('fieldRules (the store decides the row: rule 9 only)', () => {
+    it('a user insert omitting the admin-only required field reaches transact', async () => {
+      const transact = vi.fn(okResponse);
+      await run({ inserts: [{ subject: 'a' }] }, user('u1'), { fieldRules: rules }, transact);
+      expect(transact).toHaveBeenCalledTimes(1);
+    });
+
+    it('an admin insert omitting it is refused by validation (invalid-argument), no transact', async () => {
+      const transact = vi.fn(okResponse);
+      await expect(run({ inserts: [{ subject: 'a' }] }, admin, { fieldRules: rules }, transact)).rejects.toMatchObject({
+        code: 'invalid-argument',
+        message: expect.stringContaining('inserts[0]'),
+      });
+      expect(transact).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('descriptor (no database check: the row is checked before it is stored)', () => {
+    it('a user insert omitting the admin-only required field is refused by the stored check naming inserts[0], no transact', async () => {
+      const transact = vi.fn(okResponse);
+      await expect(run({ inserts: [{ subject: 'a' }] }, user('u1'), { descriptor: rules }, transact)).rejects.toMatchObject({
+        code: 'invalid-argument',
+        message: expect.stringContaining('inserts[0]'),
+      });
+      expect(transact).not.toHaveBeenCalled();
+    });
+
+    it('the same insert as a draft passes', async () => {
+      const transact = vi.fn(okResponse);
+      await run({ inserts: [{ status: 'draft', subject: 'a' }] }, user('u1'), { descriptor: rules }, transact);
+      expect(transact).toHaveBeenCalledTimes(1);
+    });
+
+    it('an admin insert omitting it is refused by validation (invalid-argument)', async () => {
+      await expect(run({ inserts: [{ subject: 'a' }] }, admin, { descriptor: rules })).rejects.toMatchObject({ code: 'invalid-argument' });
+    });
+
+    it('an update whose merged row lacks the field is refused naming updates[0], no transact', async () => {
+      const transact = vi.fn(okResponse);
+      storedRows = { t1: { id: 't1', createdById: 'u1', subject: 'a', status: 'available' } };
+      await expect(run({ updates: [{ id: 't1', patch: { subject: 'b' } }] }, user('u1'), { descriptor: rules }, transact)).rejects.toMatchObject({
+        code: 'invalid-argument',
+        message: expect.stringContaining('updates[0]'),
+      });
+      expect(transact).not.toHaveBeenCalled();
+    });
+
+    it('an update of a row that holds the field passes', async () => {
+      const transact = vi.fn(okResponse);
+      storedRows = { t1: { id: 't1', createdById: 'u1', subject: 'a', priority: 'high', status: 'available' } };
+      await run({ updates: [{ id: 't1', patch: { subject: 'b' } }] }, user('u1'), { descriptor: rules }, transact);
+      expect(transact).toHaveBeenCalledTimes(1);
+    });
   });
 });

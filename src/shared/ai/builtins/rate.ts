@@ -8,7 +8,8 @@
  * so it is checked by the account that logged the turn, never by the context's liveness). The
  * call's context is checked against the caller before any handler runs (`runCapability` step 2);
  * a guest has no past conversation; a seq that is not a turn of it (or not the caller's) is
- * refused. `value` absent clears the rating. Pressed by the widget, never routed (no description).
+ * refused. `value` absent clears the rating. Pressed by the widget, never routed (no description),
+ * never in MCP, `describe` or OpenAPI (`widget`: the chat window's plumbing).
  *
  * @version 0.1.0
  * @since 0.5.0
@@ -32,6 +33,7 @@ import { fieldError } from './common.js';
  */
 export function rate<P = unknown>(o: { when?: When } = {}): Capability<P> {
   return defineCapability({
+    framework: true,
     name: 'rate',
     widget: true,
     when: o.when,

@@ -13,9 +13,13 @@
  * @author AMBROISE PARK Consulting
  */
 
-import { createClient } from '@supabase/supabase-js';
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { decodeJwt } from 'jose';
+
+import { getBearerToken } from '@donotdev/core/server';
+
 import { getDenoEnv } from '../shared/denoEnv.js';
+import { asCaller, verifyAccessToken } from './caller.js';
 
 // =============================================================================
 // Types
@@ -28,11 +32,13 @@ import { getDenoEnv } from '../shared/denoEnv.js';
  * @since 0.6.0
  */
 export interface EdgeFunctionContext {
-  /** Authenticated user (null if no valid JWT or requireAuth=false) */
+  /** Authenticated user (null without a valid token) */
   user: { id: string; email?: string } | null;
-  /** Admin client (service role, bypasses RLS) - always available */
-  supabaseAdmin: SupabaseClient;
-  /** User-scoped client (RLS) - null if no valid JWT */
+  /**
+   * A client acting as the user (`asCaller`: a minted token, the database's rules decide);
+   * null without a valid token. Service privileges are a system module's: it imports
+   * `createAdminClient` itself.
+   */
   userClient: SupabaseClient | null;
   /** JSON response with CORS headers */
   json: (data: unknown, status?: number) => Response;
@@ -115,37 +121,20 @@ export function createEdgeFunction(
       return error('Method not allowed', 405);
     }
 
-    // Supabase clients
-    const supabaseUrl = getEnv('SUPABASE_URL');
-    const serviceKey =
-      getEnv('SUPABASE_SECRET_KEY') || getEnv('SUPABASE_SERVICE_ROLE_KEY');
-
-    if (!supabaseUrl || !serviceKey) {
-      console.error('Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY');
-      return error('Server misconfigured', 500);
-    }
-
-    const supabaseAdmin = createClient(supabaseUrl, serviceKey, {
-      auth: { autoRefreshToken: false, persistSession: false },
-    });
-
-    // Auth
+    // Auth: the token checked locally against the project's keys (no call to Auth)
     let user: { id: string; email?: string } | null = null;
     let userClient: SupabaseClient | null = null;
-
-    const authHeader = req.headers.get('authorization');
-    if (authHeader?.startsWith('Bearer ')) {
-      const jwt = authHeader.slice(7);
-      const anonKey = getEnv('SUPABASE_ANON_KEY');
-      if (anonKey) {
-        userClient = createClient(supabaseUrl, anonKey, {
-          global: { headers: { Authorization: `Bearer ${jwt}` } },
-        });
-        const { data, error: authError } =
-          await supabaseAdmin.auth.getUser(jwt);
-        if (!authError && data.user) {
-          user = { id: data.user.id, email: data.user.email ?? undefined };
+    const jwt = getBearerToken(req.headers);
+    if (jwt) {
+      try {
+        const session = await verifyAccessToken(jwt);
+        if (session.caller.uid) {
+          const email = decodeJwt(jwt).email; // verified above
+          user = { id: session.caller.uid, ...(typeof email === 'string' ? { email } : {}) };
+          userClient = asCaller(session);
         }
+      } catch {
+        // an invalid or expired token is no user
       }
     }
 
@@ -155,7 +144,6 @@ export function createEdgeFunction(
 
     const ctx: EdgeFunctionContext = {
       user,
-      supabaseAdmin,
       userClient,
       json,
       error,

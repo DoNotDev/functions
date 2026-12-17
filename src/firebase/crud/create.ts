@@ -17,8 +17,14 @@ import type {
 } from 'firebase-functions/v2/https';
 import * as v from 'valibot';
 
-import { assertCanWrite, IDEMPOTENCY_KEY_HEADER, prepareCreate, REMOVED_STATUS } from '@donotdev/core/server';
-import type { Entity, UserRole, UniqueKeyDefinition } from '@donotdev/core/server';
+import {
+  assertCanWrite,
+  IDEMPOTENCY_KEY_HEADER,
+  prepareCreate,
+  REMOVED_STATUS,
+  writeSchemasFor,
+} from '@donotdev/core/server';
+import type { Caller, Entity, UserRole, UniqueKeyDefinition } from '@donotdev/core/server';
 import { getFirebaseAdminFirestore } from '@donotdev/firebase/server';
 
 import {
@@ -26,8 +32,8 @@ import {
   transformFirestoreData,
 } from '../../shared/index.js';
 import { createMetadata } from '../../shared/index.js';
-import { callerUid, writeDescriptorOf } from '../../shared/crud/access.js';
-import { writtenOf } from '../../shared/crud/written.js';
+import { writeDescriptorOf } from '../../shared/crud/access.js';
+import { assertStoredRow, writtenOf } from '../../shared/crud/written.js';
 import { DoNotDevError } from '../../shared/utils.js';
 import { firestoreIdempotencyKeys } from '../../shared/idempotency/firestore.js';
 import {
@@ -159,6 +165,11 @@ async function checkUniqueKeys(
  *
  * Status rule: a create without status gets `DEFAULT_STATUS_VALUE`; the CRUD rules
  * picks the draft or create schema; the parse output is written, never the raw payload.
+ * A required field is demanded from the caller only when it supplies it (CRUD rule 9,
+ * `writeSchemasFor`): a plain object schema is needed to leave one out. Firestore has no
+ * database `required` check, so the row about to be stored must hold every required field
+ * outside a status that may hold an incomplete row (`assertStoredRow`, the twin of the Supabase CHECK):
+ * `invalid-argument` otherwise.
  *
  * Write check (`assertCanWrite`, core/schemas crud/access; the admin SDK bypasses the
  * database rules, so this is the only enforcement): the caller's role reaches
@@ -189,25 +200,26 @@ export function createEntityLogicFactory(
     context: {
       uid: string;
       userRole: UserRole;
+      caller: Caller;
       request: CallableRequest<CreateEntityRequest>;
     }
   ) {
     const { payload } = data;
-    const { uid, userRole } = context;
+    const { uid, caller } = context;
 
-    assertCanWrite(descriptor, {
-      op: 'create',
-      role: userRole,
-      uid: callerUid(context),
-      values: payload,
-    });
+    assertCanWrite(descriptor, { op: 'create', caller, values: payload });
 
     // One create per key (header, else body `idempotencyKey`): a retry replays the result
     const key = readIdempotencyKey(context.request.rawRequest.get(IDEMPOTENCY_KEY_HEADER), data);
     const scope = { caller: uid, operation: `create_${collection}`, key, input: payload };
     return idempotent(firestoreIdempotencyKeys(), scope, async () => {
-      // CRUD create rules (core/schemas crud/create), as on the client.
-      const schemas = { create: createDocumentSchema, draft: draftDocumentSchema };
+      // CRUD create rules (core/schemas crud/create), as on the client, on the caller's schemas:
+      // a required field it may not write is not demanded (CRUD rule 9).
+      const schemas = writeSchemasFor(
+        { create: createDocumentSchema, draft: draftDocumentSchema },
+        descriptor,
+        { op: 'create', caller, values: payload }
+      );
       const isDraft = prepareCreate(schemas, payload).schemaKey === 'draft';
 
       // Check unique keys if schema has metadata with uniqueKeys
@@ -247,6 +259,8 @@ export function createEntityLogicFactory(
 
       // Store the rules' `written` (resulting status included), never the raw payload.
       const written = writtenOf(prepareCreate(schemas, normalizedPayload), collection, 'create');
+      // Firestore has no `required` CHECK: the row holds its required fields outside a status that may hold an incomplete row (`INCOMPLETE_STATUSES`)
+      assertStoredRow(descriptor, written, collection, 'create');
 
       // Prepare the document for Firestore and add metadata
       const documentData = {

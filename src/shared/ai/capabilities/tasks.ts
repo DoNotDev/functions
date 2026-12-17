@@ -1,13 +1,13 @@
 // packages/functions/src/shared/ai/capabilities/tasks.ts
 
 /**
- * @fileoverview Approval tasks: opening, reading with expiry, the task result
+ * @fileoverview Approval tasks: opening, reading with expiry
  * @description A capability whose tenant approval mode is `manual` does not run: its validated
  * input is stored as a `working` task and the caller gets `resultType: 'task'` (MCP Tasks / A2A
  * vocabulary). Expiry is a rule of reading, not a job: a `working` task read after `expiresAt`
  * moves to `failed` (compare-and-set, so it cannot also be approved) and reads as failed. The
- * built-ins taskStatus, approve and refuse use these helpers; status changes
- * always go through `TaskStore.transition`.
+ * admin function's `approve` and `refuse` read with these helpers; status changes always go
+ * through `TaskStore.transition`.
  *
  * @version 0.1.0
  * @since 0.5.0
@@ -75,20 +75,4 @@ export async function readTask(
   if (task?.status !== 'working' || Date.parse(task.expiresAt) > now().getTime()) return task;
   await stores.tasks.transition(taskId, 'working', 'failed');
   return stores.tasks.get(taskId);
-}
-
-/**
- * The task result of a stored task: `ttlMs` is the time left before expiry (0 once settled or
- * expired).
- *
- * @param task - A task read with {@link readTask}
- * @param now - Clock
- * @returns `resultType: 'task'`
- */
-export function taskResult(task: AITask, now: () => Date): CapabilityResult<never> {
-  const left = task.status === 'working' ? Date.parse(task.expiresAt) - now().getTime() : 0;
-  return {
-    resultType: 'task',
-    task: { taskId: task.taskId, ttlMs: Math.max(0, left), status: task.status },
-  };
 }

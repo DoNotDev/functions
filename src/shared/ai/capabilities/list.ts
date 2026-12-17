@@ -9,11 +9,18 @@
  * the visitor acted in), the conversation a signed-in caller continues when the store holds no
  * copy (`resume`: the requested context when they acted in it, else their latest one they acted
  * in, else the one issued, with its last turns as sent), the capabilities the caller may
- * use now (disabled by the editor or `when` false: absent), the first welcome variant whose `when`
- * holds, whether typing is open (`typing` condition and the session cap), and
+ * use now (disabled by the editor or `when` false: absent; a capability over tables when one of
+ * its tables is on and its `when` holds; for an agent, a call with `act`, the
+ * person-only ones too: `personOnly`; an `api` capability never: `list` is the chat's and the
+ * generated screens' entry, an API-only one is reached through MCP, `describe` and OpenAPI), the
+ * first welcome variant whose `when`
+ * holds (its buttons the editor's when overridden: `scriptOf`), whether typing is open (`typing` condition and the session cap), and
  * the framework limits and the app's named formats the store checks for comfort (the server
  * checks them on every call). Texts are rendered here, in the request
- * language, through the text layers.
+ * language, through the text layers. In the admin's test mode (`test`, test.ts) the persona's
+ * facts decide every `when`, the served settings may be the draft, « New » marks nothing acted,
+ * `resume` is ignored (a test conversation never becomes the tester's own, nor theirs a test),
+ * and the result carries its debug line (`_meta.debug`).
  *
  * @version 0.1.0
  * @since 0.5.0
@@ -30,20 +37,24 @@ import type {
   ListResult,
 } from '@donotdev/core/server';
 
-import { createFactResolver } from './caller.js';
+import { byAgent } from './caller.js';
 import type { FactResolver } from './caller.js';
-import type { AIRegistry, CapabilitySpec } from './define.js';
+import type { AIRegistry, CapabilityAsks, CapabilitySpec } from './define.js';
 import { localizeInputSchema, localizeOutputSchema } from './describe.js';
 import {
   aiError,
   AILanguageSchema,
   allowedActions,
   capabilityAllowed,
+  capabilityGates,
   ContextIdSchema,
   textsFor,
 } from './run.js';
 import type { AIResponse, RunDeps } from './run.js';
+import { scriptOf } from './script.js';
+import { settingsFor } from './stores.js';
 import type { AIStores, BotSettings } from './stores.js';
+import { AITestSchema, openTest, requestFacts, testDebug, testRefused, testTexts } from './test.js';
 import type { Texts } from './translate.js';
 import { evaluateWhen, whenFacts } from './when.js';
 
@@ -58,6 +69,7 @@ export const ListRequestSchema = v.object({
   outputSchemas: v.optional(v.boolean()),
   restart: v.optional(v.boolean()),
   resume: v.optional(v.boolean()),
+  test: v.optional(AITestSchema),
 });
 
 /** What `list` (and `route`) need: the stores, the adapter's context, the framework texts, the clock. */
@@ -117,7 +129,26 @@ export function capabilityCard<P>(
     annotations: spec.annotations,
     fill,
     ...(spec.browser ? { browser: true as const } : {}),
+    ...(spec.form ? { form: true as const } : {}),
     ...(doneText ? { doneText } : {}),
+  };
+}
+
+/** A card with this caller's questions (`CapabilityDefinition.asks`) laid over its input schema. */
+function withAsks(card: CapabilityCard, asks: CapabilityAsks): CapabilityCard {
+  const { properties, required } = card.inputSchema as {
+    properties: Readonly<Record<string, object>>;
+    required: readonly string[];
+  };
+  return {
+    ...card,
+    inputSchema: {
+      ...card.inputSchema,
+      properties: Object.fromEntries(
+        Object.entries(properties).map(([field, property]) => [field, { ...property, ...asks.properties[field] }])
+      ),
+      required: [...new Set([...required, ...asks.required])],
+    },
   };
 }
 
@@ -141,24 +172,37 @@ export async function listFor<P>(
   if (!parsed.success) return aiError(ERROR_CODES.INVALID_ARGUMENT, 'Malformed list request');
   const { stores, platform } = deps;
   const { restart, resume } = parsed.output;
+  // only the bot's own HTTP entry lists (MCP has tools/list)
+  const opened = await openTest(ai, parsed.output.test, identity, 'http', platform);
+  if (testRefused(opened)) return opened;
+  const test = opened;
   let contextId = await stores.contexts.open(identity, restart ? null : parsed.output.contextId);
   const now = deps.now ?? (() => new Date());
-  if (restart) await stores.contexts.act(contextId, now().toISOString());
-  // a guest's conversation is the browser's copy: never read back
-  const sub = resume ? identity.sub : null;
+  if (restart && !test) await stores.contexts.act(contextId, now().toISOString());
+  // a guest's conversation is the browser's copy: never read back; a test one never continues
+  const sub = resume && !test ? identity.sub : null;
   if (sub !== null) contextId = await stores.contexts.continued(sub, contextId);
-  const settings = await stores.settings.published(ai.definition.bot);
-  const texts = await textsFor(ai, parsed.output.language, settings, deps.frameworkTexts);
-  const facts = createFactResolver(ai, identity, platform);
+  const settings = await settingsFor(stores, ai.definition.bot, test?.draft ?? false);
+  const texts = testTexts(
+    await textsFor(ai, parsed.output.language, settings, deps.frameworkTexts),
+    test
+  );
+  const facts = requestFacts(ai, identity, platform, test);
 
+  const agent = byAgent('http', identity);
   const capabilities: CapabilityCard[] = [];
   for (const cap of ai.capabilities)
-    if (await capabilityAllowed(cap, settings, facts))
-      capabilities.push(capabilityCard(cap.spec, texts, parsed.output.outputSchemas === true));
+    if (!cap.api && !(agent && cap.spec.personOnly) && (await capabilityAllowed(cap, settings, facts))) {
+      const card = capabilityCard(cap.spec, texts, parsed.output.outputSchemas === true);
+      capabilities.push(
+        cap.spec.asks ? withAsks(card, await cap.spec.asks(facts.caller(), platform, parsed.output.language)) : card
+      );
+    }
 
   // defineAI guarantees the last variant has no when: some variant always holds
-  let welcome = ai.definition.welcome[ai.definition.welcome.length - 1]!;
-  for (const variant of ai.definition.welcome) {
+  const variants = scriptOf(ai, settings).welcome;
+  let welcome = variants[variants.length - 1]!;
+  for (const variant of variants) {
     const { when } = variant;
     if (!when || evaluateWhen(when, await facts.resolve(whenFacts(when)))) {
       welcome = variant;
@@ -166,15 +210,16 @@ export async function listFor<P>(
     }
   }
 
+  const served = {
+    text: texts.t(welcome.text),
+    actions: await allowedActions(ai, welcome.actions ?? [], settings, facts, texts),
+  };
   return {
     status: 200,
     body: {
       contextId,
       capabilities,
-      welcome: {
-        text: texts.t(welcome.text),
-        actions: await allowedActions(ai, welcome.actions ?? [], settings, facts, texts),
-      },
+      welcome: served,
       ...(await typingOf(ai, facts, stores, contextId)),
       ...(sub !== null
         ? { turns: await stores.turns.recent(contextId, AI_LIMITS.CONVERSATION_RESUME_MAX) }
@@ -188,6 +233,13 @@ export async function listFor<P>(
           Object.entries(ai.definition.formats ?? {}).map(([name, { pattern }]) => [name, pattern])
         ),
       },
+      ...(test
+        ? {
+            _meta: {
+              debug: testDebug(test, await capabilityGates(ai, settings, facts), { welcome: welcome.id }),
+            },
+          }
+        : {}),
     },
   };
 }

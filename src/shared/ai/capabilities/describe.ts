@@ -6,7 +6,9 @@
  * name = `Tool.name` = `operationId`, title (i18n `capability.<name>.title`) = `title` =
  * `summary`, inputSchema = the call's `arguments`, outputSchema = the result's
  * `structuredContent`. Texts are the request language's. Browser capabilities are never
- * described (they are buttons, not endpoints). Fields the server fills from facts are removed:
+ * described (they are buttons, not endpoints), nor the chat's own (`chatOnly`: the widget's
+ * `rate` and `history`, the hand-over `contact`); API-only ones (`api`) are, like any server
+ * capability (lists and nested objects included). Fields the server fills from facts are removed:
  * a client value for them would be overwritten anyway. Steppable enums become `oneOf` with
  * titles (MCP elicitation's titled single-select, `anyOf` items for multi-select).
  *
@@ -18,12 +20,13 @@
 import { AI_ERROR, AI_LIMITS, AI_ROUTE, IDEMPOTENCY_KEY_FIELD, IDEMPOTENCY_KEY_HEADER } from '@donotdev/core/server';
 
 import type {
-  Caller,
+  CapabilityCaller,
   CapabilityAnnotations,
   FactValue,
   JsonSchema,
 } from '@donotdev/core/server';
 
+import { capabilityUnits } from './define.js';
 import type { AIRegistry, CapabilitySpec } from './define.js';
 import { PAGING_FIELDS } from './paging.js';
 import type { Texts } from './translate.js';
@@ -62,7 +65,7 @@ const PAGING_TEXTS = 'capability.paging';
  * field's `title` / `description` from `<base>.<path>.title` / `.description`, string enums as
  * titled `oneOf` (`.options.<value>`; record values too), arrays of string enums as titled `anyOf`
  * items. A nested object's (or an array's object items') fields sit under `<path>.fields`, so a
- * field may be named `title` or `options`: `capability.reports.output.reports.fields.kind.title`.
+ * field may be named `title` or `options`: `capability.conversation.output.reports.fields.kind.title`.
  * The paging fields (`PAGING_FIELDS`, top level) are every list's: `capability.paging.<field>`.
  */
 function localizeProperties(
@@ -100,9 +103,10 @@ function localizeProperty(raw: Record<string, unknown>, at: string, texts: Texts
     else if (isRecord(property.items.properties))
       property.items = { ...property.items, properties: localizeProperties(property.items, `${at}.fields`, texts, new Set()) };
   }
-  // records (`v.record`): an enum value is titled like a field's
-  if (isRecord(property.additionalProperties) && Array.isArray(property.additionalProperties.enum))
-    property.additionalProperties = { oneOf: titledOptions(property.additionalProperties.enum, option, texts), type: 'string' };
+  // records (`v.record`): the value carries the field's texts (an enum value titled like a
+  // field's, an object's or an array's items' fields under `.fields`); the title stays on the field
+  if (isRecord(property.additionalProperties))
+    property.additionalProperties = stripTitle(localizeProperty(property.additionalProperties, at, texts));
   // nullable / optional fields (`anyOf: [{ … }, { type: 'null' }]`): the texts apply to the value
   if (Array.isArray(property.anyOf))
     property.anyOf = property.anyOf.map((member) =>
@@ -155,29 +159,39 @@ export function localizeOutputSchema<P>(spec: CapabilitySpec<P>, texts: Texts): 
 }
 
 /**
- * The MCP tools a caller may call now: server capabilities only, not disabled, whose `when`
- * holds for the caller's resolved facts (a fact the adapter did not resolve denies). With no
- * caller, the full catalogue of server capabilities.
+ * The MCP tools a caller may call now: server capabilities only, never the chat's own
+ * (`chatOnly`), not disabled, whose `when` holds for the caller's resolved facts (a fact the
+ * adapter did not resolve denies; a capability over tables: on at least one table not switched
+ * off whose `when` holds), and, for an agent, none that only a person may call (`personOnly`).
+ * With no caller, the full catalogue of server capabilities (`describe`, OpenAPI: a person's own
+ * client reads it too), tables switched off left out.
  *
  * @param ai - The AI registry
  * @param caller - The caller with the facts the whens need, or null for the catalogue
  * @param texts - The request's texts
  * @param disabled - Capabilities the editor turned off
+ * @param agent - The caller is an agent (MCP): person-only capabilities are left out
  * @returns The tools
  */
 export function describeTools<P>(
   ai: AIRegistry<P>,
-  caller: Caller | null,
+  caller: CapabilityCaller | null,
   texts: Texts,
-  disabled: readonly string[] = []
+  disabled: readonly string[] = [],
+  agent = false
 ): McpTool[] {
   const facts = new Map<string, FactValue>(Object.entries(caller?.facts ?? {}));
+  const holds = (when: Parameters<typeof evaluateWhen>[0] | undefined) =>
+    caller === null || !when || evaluateWhen(when, facts);
   return ai.capabilities
     .filter(
       (cap) =>
         !cap.browser &&
+        !cap.spec.chatOnly &&
         !disabled.includes(cap.name) &&
-        (caller === null || !cap.spec.when || evaluateWhen(cap.spec.when, facts))
+        !(agent && cap.spec.personOnly) &&
+        holds(cap.spec.when) &&
+        capabilityUnits(cap).some((unit) => !disabled.includes(unit.name) && holds(unit.when))
     )
     .map(({ spec }) => {
       const description =
@@ -227,7 +241,8 @@ export function toOpenApi<P>(
   const paths: Record<string, unknown> = {};
   for (const tool of describeTools(ai, null, opts.texts)) {
     const writing = !tool.annotations.readOnlyHint;
-    const approvalMs = ai.get(tool.name)?.spec.approval?.ttlMs ?? 0;
+    const cap = ai.get(tool.name);
+    const approvalMs = Math.max(0, ...(cap ? capabilityUnits(cap) : []).map((unit) => unit.approval?.ttlMs ?? 0));
     const retentionHours = Math.max(AI_LIMITS.IDEMPOTENCY_TTL_MS, approvalMs) / 3_600_000;
     const keyRule = `One per press, replayed for ${retentionHours} h once completed; required, here or in the body field ${IDEMPOTENCY_KEY_FIELD}.`;
     const keySchema = { type: 'string', minLength: 1, maxLength: AI_LIMITS.KEY_MAX, pattern: '^[\\x21-\\x7E]+$' };

@@ -1,13 +1,13 @@
 /**
  * @fileoverview Unit tests for `createEntityStore`: field mapping both ways,
- * publication filter, unknown fields (queries rejected, writes logged), single-row `find`, writes.
+ * no row filter in code (the client's database rules decide), unknown fields (queries rejected, writes logged), single-row `find`, writes.
  */
 
 import { describe, it, expect, vi } from 'vitest';
 
 
 import { createEntityStore } from '../crud/entityStore.js';
-import { readProductEntity, weightedProductEntity as entity } from '@dndev/test-entities';
+import { conditionalAddressEntity, readProductEntity, weightedProductEntity as entity } from '@dndev/test-entities';
 
 type Call = [string, ...unknown[]];
 
@@ -23,7 +23,7 @@ function fakeClient(
   const newQuery = () => {
     const query: Record<string, unknown> = {};
     let writes = false;
-    for (const m of ['select', 'insert', 'update', 'eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'in', 'not', 'contains', 'overlaps', 'order', 'limit']) {
+    for (const m of ['select', 'insert', 'update', 'eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'in', 'not', 'contains', 'or', 'ilike', 'order', 'limit']) {
       query[m] = (...args: unknown[]) => {
         calls.push([m, ...args]);
         if (m === 'insert' || m === 'update') writes = true;
@@ -45,7 +45,7 @@ function fakeClient(
 
 
 describe('createEntityStore', () => {
-  it('lists with entity names in, snake_case columns out, hidden statuses excluded', async () => {
+  it('lists with entity names in, snake_case columns out, no row filter of its own', async () => {
     const { client, calls } = fakeClient({ data: [{ id: 'p1', name: 'A', weight_grams: 50 }], error: null });
     const rows = await createEntityStore(client, entity).list({
       where: [['brandId', 'in', ['b1']]],
@@ -57,24 +57,20 @@ describe('createEntityStore', () => {
       ['from', 'weighted_products'],
       ['select', 'id, name, weight_grams'],
       ['in', 'brand_id', ['b1']],
-      ['not', 'status', 'in', '("draft","deleted")'],
       ['order', 'name', { ascending: true }],
     ]);
   });
 
-  it('read conditions join the publication filter (access.readWhen: products of available brands)', async () => {
+  it('read conditions are the database\'s: no filter added (access.readWhen)', async () => {
     const { client, calls } = fakeClient({ data: [], error: null });
     await createEntityStore(client, readProductEntity).list();
-    expect(calls.slice(2)).toEqual([
-      ['not', 'status', 'in', '("draft","deleted")'],
-      ['eq', 'brand_status', 'available'],
-    ]);
+    expect(calls.slice(2)).toEqual([]);
   });
 
-  it('includeHidden drops the publication filter', async () => {
+  it('contains: a part of a text, any case (ILIKE, the part\'s \\ % _ escaped)', async () => {
     const { client, calls } = fakeClient({ data: [], error: null });
-    await createEntityStore(client, entity).list({ includeHidden: true });
-    expect(calls.some(([m]) => m === 'not')).toBe(false);
+    await createEntityStore(client, entity).list({ where: [['name', 'contains', '50%_off\\']] });
+    expect(calls).toContainEqual(['ilike', 'name', '%50\\%\\_off\\\\%']);
   });
 
   it('rejects query fields the entity does not define; writes log them, not written (CRUD rule 8)', async () => {
@@ -156,6 +152,29 @@ describe('createEntityStore', () => {
     const none = fakeClient({ data: [], error: null }, []);
     expect(await createEntityStore(none.client, entity).update([['id', '==', 'p9']], { name: 'B' })).toEqual([]);
     expect(none.calls.some(([m]) => m === 'update')).toBe(false);
+  });
+
+  it('a field its conditions require on the row is demanded: insert, publish, and the patch that empties it', async () => {
+    const refused = { code: 'invalid-argument' };
+    const insert = fakeClient({ data: [], error: null });
+    const inserts = createEntityStore(insert.client, conditionalAddressEntity);
+    await expect(inserts.insert([{ sameAddress: false, review: 'ok' }])).rejects.toMatchObject(refused);
+    expect(insert.calls.some(([m]) => m === 'insert')).toBe(false);
+    await inserts.insert([{ sameAddress: true }, { sameAddress: false, city: 'Lyon', review: 'ok' }, { status: 'draft', sameAddress: false }]);
+    expect(insert.calls.some(([m]) => m === 'insert')).toBe(true);
+
+    const draft = fakeClient({ data: [], error: null }, [{ id: 'a1', same_address: false, review: 'ok', city: null, status: 'draft' }]);
+    const drafts = createEntityStore(draft.client, conditionalAddressEntity);
+    await expect(drafts.update([['id', '==', 'a1']], { status: 'available' })).rejects.toMatchObject(refused);
+    await drafts.update([['id', '==', 'a1']], { status: 'available', city: 'Lyon' });
+    expect(draft.calls).toContainEqual(['update', { status: 'available', city: 'Lyon' }]);
+
+    const filled = fakeClient({ data: [], error: null }, [{ id: 'a1', same_address: false, review: 'ok', city: 'Lyon', status: 'available' }]);
+    await expect(createEntityStore(filled.client, conditionalAddressEntity).update([['id', '==', 'a1']], { city: null })).rejects.toMatchObject(refused);
+    // A row already missing it takes any other change
+    const missing = fakeClient({ data: [], error: null }, [{ id: 'a1', same_address: false, review: 'ok', city: null, status: 'available' }]);
+    await createEntityStore(missing.client, conditionalAddressEntity).update([['id', '==', 'a1']], { note: 'n' });
+    expect(missing.calls).toContainEqual(['update', { note: 'n' }]);
   });
 
   it('surfaces database errors', async () => {

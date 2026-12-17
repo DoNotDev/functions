@@ -16,15 +16,16 @@ import type {
 } from 'firebase-functions/v2/https';
 import * as v from 'valibot';
 
-import { assertCanWrite, hasRoleAccess } from '@donotdev/core/server';
-import type { Entity, UserRole } from '@donotdev/core/server';
+import { assertCanWrite, isAdminCaller } from '@donotdev/core/server';
+import type { Caller, Entity, UserRole } from '@donotdev/core/server';
 import { getFirebaseAdminFirestore } from '@donotdev/firebase/server';
 
-import { callerUid, writeDescriptorOf } from '../../shared/crud/access.js';
+import { entityOf, writeDescriptorOf } from '../../shared/crud/access.js';
 import { transformFirestoreData } from '../../shared/index.js';
 import { DoNotDevError } from '../../shared/utils.js';
 import { createBaseFunction } from '../baseFunction.js';
 import { CRUD_CONFIG } from '../config/constants.js';
+import { removeDeletedRowFiles, storesFiles } from './rowFiles.js';
 
 export type DeleteEntityRequest = { id: string };
 
@@ -91,8 +92,10 @@ async function findReferences(
  * Write check (`assertCanWrite`, core/schemas crud/access; the admin SDK bypasses the
  * database rules, so this is the only enforcement): the caller's role reaches
  * `access.delete`; below admin the caller owns the stored row (`access.owners`; the document
- * is read first, `not-found` when missing; admins skip that read). Refused with
- * `permission-denied`, `details { collection, op, reason, field?, rule? }`.
+ * is read first, `not-found` when missing; admins skip that read unless the entity stores
+ * files). Refused with `permission-denied`, `details { collection, op, reason, field?, rule? }`.
+ * After the delete, the row's files the caller may remove are removed (`removeDeletedRowFiles`,
+ * rowFiles.ts); a failure is logged, never failing the delete.
  *
  * @param collection - The Firestore collection name
  * @param entity - Entity whose access and editable rules are checked; else the one registered for the collection (none: throws at creation)
@@ -103,35 +106,32 @@ async function findReferences(
  * @author AMBROISE PARK Consulting
  */
 export function deleteEntityLogicFactory(collection: string, entity?: Entity) {
-  const descriptor = writeDescriptorOf(collection, entity);
+  const target = entityOf(collection, entity);
+  const descriptor = writeDescriptorOf(collection, target);
   return async function deleteEntityLogic(
     data: DeleteEntityRequest,
     context: {
       uid: string;
       userRole: UserRole;
+      caller: Caller;
       request: CallableRequest<DeleteEntityRequest>;
     }
   ) {
     const { id } = data;
-    const { userRole } = context;
+    const { caller } = context;
     const db = getFirebaseAdminFirestore();
 
-    // Below admin the row's owner decides: read the stored document first. Admins skip the read.
+    // Below admin the row's owner decides: read the stored document first. Admins skip the
+    // read, unless the entity stores files (removed with the row: rowFiles.ts).
     let stored: Record<string, unknown> | undefined;
-    if (!hasRoleAccess(userRole, 'admin')) {
+    const admin = isAdminCaller(caller);
+    if (!admin || storesFiles(target)) {
       const doc = await db.collection(collection).doc(id).get();
       const storedData = doc.data();
-      if (!doc.exists || storedData === undefined) {
-        throw new DoNotDevError('Entity not found', 'not-found');
-      }
-      stored = transformFirestoreData(storedData);
+      if (doc.exists && storedData !== undefined) stored = transformFirestoreData(storedData);
+      else if (!admin) throw new DoNotDevError('Entity not found', 'not-found');
     }
-    assertCanWrite(descriptor, {
-      op: 'delete',
-      role: userRole,
-      uid: callerUid(context),
-      stored,
-    });
+    assertCanWrite(descriptor, { op: 'delete', caller, stored });
 
     // Check for references to this document
     const references = await findReferences(collection, id);
@@ -145,8 +145,9 @@ export function deleteEntityLogicFactory(collection: string, entity?: Entity) {
       );
     }
 
-    // Delete the document
+    // Delete the document, then its files (not keyed by the row; a failure is logged)
     await db.collection(collection).doc(id).delete();
+    if (stored) await removeDeletedRowFiles(target, [{ ...stored, id }], caller);
 
     return { success: true };
   };

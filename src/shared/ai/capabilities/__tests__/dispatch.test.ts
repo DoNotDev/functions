@@ -2,7 +2,8 @@
 // The `ai` function's paths: sub-path parsing, the operation named before auth (rate-limit
 // operation id and limits per path, 404 unknown or browser capability, 405 wrong method, the MCP
 // path), GET describe / openapi.json, POST dispatch with the endpoints' status codes, and the
-// task expiry rule of tasks.ts.
+// task expiry rule of tasks.ts. An API-only capability (`api`) is a path and is described; called
+// directly, a missing field is a validation error and its manual approval opens a task.
 
 import { AI_ROUTE } from '@donotdev/core/server';
 import { beforeEach, describe, expect, it } from 'vitest';
@@ -10,15 +11,22 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { aiOperation, aiSubpath, describeAI, dispatchAI } from '../dispatch';
 import type { AIOperation } from '../dispatch';
 import type { MemoryAIStores } from '../stores';
-import { openTask, readTask, taskResult } from '../tasks';
+import { openTask, readTask } from '../tasks';
 import {
   clock,
   fakeCounters,
   fakeJev,
   frameworkTexts,
   freshStores,
+  contact,
+  faq,
   guest,
   now,
+  openCart,
+  orders,
+  parcelLabel,
+  problem,
+  secret,
   shopAI,
   user,
 } from './aiFixture';
@@ -58,6 +66,8 @@ describe('aiSubpath / aiOperation', () => {
     expect(op('POST', 'describe')).toMatchObject({ status: 405, headers: { Allow: 'GET' } });
     expect(op('GET', 'describe?language=fr')).toMatchObject({ kind: 'get', name: 'describe' });
     expect(op('GET', 'openapi.json')).toMatchObject({ kind: 'get', name: 'openapi' });
+    expect(op('GET', 'agents?language=fr')).toMatchObject({ kind: 'get', name: 'agents' });
+    expect(op('POST', 'agents')).toMatchObject({ status: 405, headers: { Allow: 'GET' } });
     expect(op('POST', 'mcp')).toEqual({ kind: 'mcp', path: '' });
     expect(op('GET', 'mcp/.well-known/oauth-protected-resource')).toEqual({
       kind: 'mcp',
@@ -77,6 +87,7 @@ describe('describeAI / dispatchAI', () => {
       stores,
       frameworkTexts,
       serverUrl: 'https://x.supabase.co/functions/v1',
+      mcpResource: null,
     });
 
   it('GET describe: the catalogue without browser or disabled capabilities; openapi.json; bad language 400', async () => {
@@ -118,6 +129,52 @@ describe('describeAI / dispatchAI', () => {
   });
 });
 
+describe('an api capability over HTTP', () => {
+  const ai = () => shopAI({ capabilities: [faq, problem, orders, secret, contact, openCart, parcelLabel] });
+  const LINE = '11111111-1111-4111-8111-111111111111';
+
+  beforeEach(() => {
+    clock.at = Date.parse('2026-12-09T10:00:00Z');
+    stores = freshStores();
+  });
+
+  it('is a path, described in describe and openapi.json with its list and nested input', async () => {
+    expect(op('POST', 'parcelLabel', ai())).toMatchObject({ kind: 'post', name: 'parcelLabel', operation: 'ai-parcelLabel' });
+    const deps = { stores, frameworkTexts, serverUrl: 'https://x.supabase.co/functions/v1', mcpResource: null };
+    const described = await describeAI(ai(), op('GET', 'describe?language=en', ai()) as Extract<AIOperation, { kind: 'get' }>, deps);
+    const tool = (described.body as { tools: { name: string; inputSchema: { properties: Record<string, unknown> } }[] }).tools.find(
+      (t) => t.name === 'parcelLabel'
+    );
+    expect(tool?.inputSchema.properties).toMatchObject({
+      lineIds: { type: 'array', items: { type: 'string' } },
+      box: { type: 'object', properties: { length: { type: 'number' } } },
+    });
+    const openapi = await describeAI(ai(), op('GET', 'openapi.json', ai()) as Extract<AIOperation, { kind: 'get' }>, deps);
+    expect(openapi.body).toMatchObject({ paths: { '/ai/parcelLabel': { post: { operationId: 'parcelLabel' } } } });
+  });
+
+  it('called directly: a missing or wrong field is a validation error, never input_required; valid input waits for approval', async () => {
+    const call = (args: Record<string, unknown>, key: string) =>
+      dispatchAI(
+        ai(),
+        op('POST', 'parcelLabel', ai()) as Extract<AIOperation, { kind: 'post' }>,
+        { headers: new Headers({ 'idempotency-key': key }), body: { language: 'en', arguments: args }, identity: user },
+        { stores, platform: null, frameworkTexts, jev: fakeJev().jev, counters: fakeCounters(), spend: async () => true }
+      );
+    const missing = await call({ lineIds: [LINE] }, 'k1');
+    expect(missing).toMatchObject({ status: 200, body: { resultType: 'complete', isError: true } });
+    expect((missing.body as { issues: { path?: string }[] }).issues.map((i) => i.path)).toContain('box');
+    expect(await call({ lineIds: ['not-a-uuid'], box: { length: 1, width: 1, height: 1 } }, 'k2')).toMatchObject({
+      body: { isError: true },
+    });
+    // approval.default manual: a person settles it (So Hee), the handler has not run
+    expect(await call({ lineIds: [LINE], box: { length: 30, width: 20, height: 10 } }, 'k3')).toMatchObject({
+      status: 200,
+      body: { resultType: 'task' },
+    });
+  });
+});
+
 describe('tasks', () => {
   beforeEach(() => {
     clock.at = Date.parse('2026-12-09T10:00:00Z');
@@ -133,11 +190,9 @@ describe('tasks', () => {
     const taskId = (opened as { task: { taskId: string } }).task.taskId;
     expect(opened).toEqual({ resultType: 'task', task: { taskId, ttlMs: 1000, status: 'working' } });
     clock.at += 400;
-    expect(taskResult((await readTask(stores, taskId, now))!, now)).toMatchObject({ task: { ttlMs: 600, status: 'working' } });
+    expect((await readTask(stores, taskId, now))!.status).toBe('working');
     clock.at += 601;
-    const expired = (await readTask(stores, taskId, now))!;
-    expect(expired.status).toBe('failed');
-    expect(taskResult(expired, now)).toMatchObject({ task: { ttlMs: 0, status: 'failed' } });
+    expect((await readTask(stores, taskId, now))!.status).toBe('failed');
     expect(await stores.tasks.transition(taskId, 'working', 'completed')).toBe(false);
     expect(await readTask(stores, 'unknown', now)).toBeNull();
   });

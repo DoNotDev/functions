@@ -22,29 +22,43 @@
 import * as v from 'valibot';
 
 import {
+  audienceVerdict,
   BulkCollisionError,
   BulkRequestSchema,
   BulkResponseSchema,
+  createStatus,
+  describeAudience,
   detectBulkCollisions,
   DoNotDevError,
-  hasRoleAccess,
-  createStatus,
+  GUEST_UID,
+  isAdminCaller,
+  normalizeAudience,
   prepareCreate,
   prepareUpdate,
   statusCan,
   updateCheck,
   writeAccessRefusal,
+  writeSchemasFor,
 } from '@donotdev/core/server';
 import type {
+  AudienceContext,
   BulkRequest,
   BulkResponse,
+  Caller,
+  CallerWrite,
   EntityAccessConfig,
   EntityDescriptor,
-  UserRole,
 } from '@donotdev/core/server';
 
-import { callerUid } from './access.js';
-import { writtenOf } from './written.js';
+import { assertStoredRow, writtenOf } from './written.js';
+
+/**
+ * Bucket check context without a `descriptor`: the entity's owner and tenant fields are not
+ * known here, so an owner or tenant rule answers `row` (left to the target's row check: the
+ * database, the server aid) instead of `no`. Role and tier keys still refuse; a guest still
+ * owns nothing and a caller without memberships is still in no tenant.
+ */
+const FIELDS_UNKNOWN: AudienceContext = { owners: ['(owner fields)'], scope: '(tenant field)' };
 
 // =============================================================================
 // Public types
@@ -127,7 +141,12 @@ export interface ExecuteBulkParams<TRow = unknown> {
   readStored?: (
     ids: readonly string[]
   ) => Promise<ReadonlyMap<string, Record<string, unknown>>>;
-  /** Per-bucket required roles. Missing entries are treated as "no bucket allowed". */
+  /**
+   * Per-bucket audiences (`access.create` / `update` / `delete`, an entity's `access`). A
+   * populated bucket without one is refused. A caller no rule of the bucket's audience can
+   * admit is refused before any row is read; rules that need the row (owner, tenant) are left
+   * to the per-row check (`descriptor`) or the database.
+   */
   access: EntityAccessConfig;
   /**
    * `writeDescriptorOf(collection, entity)`: when given, every row runs the shared write check
@@ -135,14 +154,28 @@ export interface ExecuteBulkParams<TRow = unknown> {
    * against their stored row, deletes as deletes (stored row read with `readStored` below
    * admin; without `readStored` such a delete is rejected, `internal`). The bulk is atomic,
    * so the first refused row rejects the whole request (`permission-denied`, nothing
-   * written). Omitted: only the per-bucket role check runs (the server aids that check
-   * rows themselves).
+   * written). The store behind it has no database check (Firestore through the admin SDK),
+   * so each row about to be stored also holds the entity's required fields outside the
+   * statuses that may hold an incomplete row (`INCOMPLETE_STATUSES`; `assertStoredRow`, the twin of the Supabase `required` CHECK): an
+   * insert's written row, an update's stored row with its written patch. Omitted: only the
+   * per-bucket role check runs (the server aids that check rows themselves).
    */
   descriptor?: EntityDescriptor;
-  /** Authenticated caller id (for metadata + audit). */
-  uid: string;
-  /** Caller's role (for per-bucket ACL). */
-  userRole: UserRole;
+  /**
+   * `describeEntity(entity)` for what each row must send when the write check is left to the
+   * store (`descriptor` omitted: Supabase's database, the GraphQL / REST-CRUD consumers'
+   * servers): a required field the caller does not supply is not demanded (CRUD rule 9,
+   * `writeSchemasFor`); the store decides the row it keeps. With `descriptor`, that one is
+   * read. The Vercel bulk passes neither (its rows pass through unchecked, W22); every other
+   * caller passes one of the two. A store behind `fieldRules` keeps the required check: the
+   * caller supplies only what it may write, so the store refuses a row missing the rest.
+   */
+  fieldRules?: EntityDescriptor;
+  /**
+   * Who writes (core `Caller`): its audiences, tiers, tenants and role are checked; its id
+   * (`GUEST_UID` for none) is passed to the stamping hooks.
+   */
+  caller: Caller;
   /**
    * Target-specific storage. Invoked exactly once when the bulk carries at
    * least one op. Must run all three buckets inside one atomic transaction
@@ -221,11 +254,13 @@ const EMPTY_BULK_RESPONSE: BulkResponse = Object.freeze({
  *    throws {@link BulkCollisionError}.
  * 3. Empty short-circuit — if no op carries work, returns a zeroed
  *    {@link BulkResponse} without invoking `transact` or `audit`.
- * 4. Per-bucket ACL — for each populated bucket, asserts the caller's role
- *    clears the corresponding `access.{create|update|delete}`. A missing
- *    role on a populated bucket is a configuration error and is rejected.
+ * 4. Per-bucket audience — for each populated bucket, the caller passes some
+ *    rule of `access.{create|update|delete}` (`audienceVerdict` not `no`; rules
+ *    reading the row are the per-row check's). A populated bucket without an
+ *    audience is a configuration error and is rejected.
  * 5. Per-row validation — the CRUD rules (`prepareCreate` / `prepareUpdate`,
- *    core/schemas crud/), the stored rows read once with `readStored` (updates
+ *    core/schemas crud/) on the caller's schemas (`writeSchemasFor`, CRUD rule 9, when
+ *    `descriptor` or `fieldRules` is given), the stored rows read once with `readStored` (updates
  *    without it → `internal`; an updated id with no stored row → `not-found`).
  *    The first failure throws `validation-failed` (wire: `invalid-argument`)
  *    naming `inserts[i]` / `updates[i]`. Unknown fields are logged, not written.
@@ -233,7 +268,9 @@ const EMPTY_BULK_RESPONSE: BulkResponse = Object.freeze({
  *    row first passes the shared write check (insert as create, update as update with its
  *    stored row, delete as delete with its stored row below admin): the first refused row
  *    throws `permission-denied` for the whole request (the bulk is atomic: its response
- *    carries ids only, no per-row failures).
+ *    carries ids only, no per-row failures), and each row about to be stored (an insert's
+ *    written row, an update's stored row with its patch) holds the required fields outside
+ *    the statuses that may hold an incomplete row (`assertStoredRow`: `invalid-argument`).
  * 6. Id minting — if `mintInsertId` is supplied, every insert gets a fresh
  *    id stamped onto its {@link PreparedInsert}. Otherwise a client-supplied
  *    `id` is kept (on the row and as `PreparedInsert.id`; the create schema
@@ -262,8 +299,8 @@ const EMPTY_BULK_RESPONSE: BulkResponse = Object.freeze({
  *   `DoNotDevError`).
  * @throws {DoNotDevError} `not-found` when an updated id has no stored row
  *   (`readStored`).
- * @throws {DoNotDevError} `permission-denied` when the caller's role cannot
- *   satisfy a populated bucket's access requirement.
+ * @throws {DoNotDevError} `permission-denied` when no rule of a populated
+ *   bucket's audience can admit the caller.
  * @throws {DoNotDevError} `internal` when the bulk carries updates but no
  *   `readStored` is configured.
  * @throws {DoNotDevError} `internal` when the `transact` return value fails
@@ -280,8 +317,7 @@ const EMPTY_BULK_RESPONSE: BulkResponse = Object.freeze({
  *   createSchema,
  *   updateSchema,
  *   access,
- *   uid,
- *   userRole,
+ *   caller,
  *   readStored: async (ids) => new Map((await db.getRows(ids)).map((row) => [row.id, row])),
  *   mintInsertId: () => crypto.randomUUID(),
  *   stampInsertMetadata: (row, uid) => ({
@@ -320,8 +356,8 @@ export async function executeBulk<TRow = unknown>(
     updateSchema,
     access,
     descriptor,
-    uid,
-    userRole,
+    fieldRules,
+    caller,
     transact,
     readStored,
     mintInsertId,
@@ -367,49 +403,27 @@ export async function executeBulk<TRow = unknown>(
     return EMPTY_BULK_RESPONSE;
   }
 
-  // 4. Per-bucket ACL. The surrounding base-function wrapper already cleared
-  //    the weakest role; we re-check each populated bucket so mixed-ACL
-  //    entities reject precisely. A populated bucket with no configured
-  //    role is a config error — fail loud rather than silently allow.
-  if (inserts.length > 0) {
-    if (!access.create) {
-      throw new DoNotDevError(
-        `Bulk insert requested on ${collection} but no create role is configured`,
-        'permission-denied'
-      );
+  // 4. Per-bucket audience. A populated bucket with no audience is a config error (fail
+  //    loud); a caller no rule can admit is refused before any read. Rules that need the
+  //    row (owner, tenant) are the per-row check's (`descriptor`) or the database's.
+  const context = descriptor?.access ?? FIELDS_UNKNOWN;
+  const buckets = [
+    ['create', 'insert', inserts.length],
+    ['update', 'update', updates.length],
+    ['delete', 'delete', deletes.length],
+  ] as const;
+  for (const [op, label, count] of buckets) {
+    if (count === 0) continue;
+    const declared = access[op];
+    if (declared === undefined) {
+      throw new DoNotDevError(`Bulk ${label} requested on ${collection} but no ${op} audience is configured`, 'permission-denied');
     }
-    if (!hasRoleAccess(userRole, access.create)) {
+    const rules = normalizeAudience(declared, { op, owners: context.owners });
+    if (audienceVerdict(rules, caller, context) === 'no') {
       throw new DoNotDevError(
-        `Access denied for bulk insert on ${collection}. Required: ${access.create}, your role: ${userRole}`,
-        'permission-denied'
-      );
-    }
-  }
-  if (updates.length > 0) {
-    if (!access.update) {
-      throw new DoNotDevError(
-        `Bulk update requested on ${collection} but no update role is configured`,
-        'permission-denied'
-      );
-    }
-    if (!hasRoleAccess(userRole, access.update)) {
-      throw new DoNotDevError(
-        `Access denied for bulk update on ${collection}. Required: ${access.update}, your role: ${userRole}`,
-        'permission-denied'
-      );
-    }
-  }
-  if (deletes.length > 0) {
-    if (!access.delete) {
-      throw new DoNotDevError(
-        `Bulk delete requested on ${collection} but no delete role is configured`,
-        'permission-denied'
-      );
-    }
-    if (!hasRoleAccess(userRole, access.delete)) {
-      throw new DoNotDevError(
-        `Access denied for bulk delete on ${collection}. Required: ${access.delete}, your role: ${userRole}`,
-        'permission-denied'
+        `Access denied for bulk ${label} on ${collection}. Required: ${describeAudience(rules)}`,
+        'permission-denied',
+        { details: { collection, op, reason: 'audience', rule: describeAudience(rules) } }
       );
     }
   }
@@ -429,15 +443,19 @@ export async function executeBulk<TRow = unknown>(
     draft: draftCreateSchema ?? createSchema,
     update: updateSchema,
   };
+  // CRUD rule 9: a required field is demanded from the caller only when it supplies it
+  // (on the created row, on the stored row). Without the entity's rules: every one.
+  const rules = descriptor ?? fieldRules;
+  const schemasFor = (write: Omit<CallerWrite, 'caller'>): typeof schemas =>
+    rules ? writeSchemasFor(schemas, rules, { ...write, caller }) : schemas;
   // Write check (core/schemas crud/access) per row. The bulk is atomic: one refused row
   // rejects the whole request, naming its bucket index.
-  const writer = { role: userRole, uid: callerUid({ uid, userRole }) };
   const assertRowWrite = (
     locator: string,
-    check: Omit<Parameters<typeof writeAccessRefusal>[1], 'role' | 'uid'>
+    check: Omit<Parameters<typeof writeAccessRefusal>[1], 'caller'>
   ): void => {
     if (!descriptor) return;
-    const refusal = writeAccessRefusal(descriptor, { ...writer, ...check });
+    const refusal = writeAccessRefusal(descriptor, { ...check, caller });
     if (!refusal) return;
     throw new DoNotDevError(`${locator}: ${refusal.message}`, 'permission-denied', {
       details: {
@@ -454,7 +472,13 @@ export async function executeBulk<TRow = unknown>(
     const rowObj = inserts[i]! as unknown as Record<string, unknown>;
     assertRowWrite(`inserts[${i}]`, { op: 'create', values: rowObj });
     if (!draftCreateSchema && statusCan(createStatus(rowObj), 'saveIncomplete')) noDraftSchema(`inserts[${i}]`);
-    const row = writtenOf(prepareCreate(schemas, rowObj), collection, `inserts[${i}]`);
+    const row = writtenOf(
+      prepareCreate(schemasFor({ op: 'create', values: rowObj }), rowObj),
+      collection,
+      `inserts[${i}]`
+    );
+    // No database check behind a `descriptor` store: the row holds its required fields
+    if (descriptor) assertStoredRow(descriptor, row, collection, `inserts[${i}]`);
     // A client id is a pre-minted id other rows reference: the rules never write
     // `id`, so it travels beside the row.
     insertRows.push({ row, id: typeof rowObj.id === 'string' ? rowObj.id : null });
@@ -467,7 +491,7 @@ export async function executeBulk<TRow = unknown>(
     );
   }
   // Below admin the stored row of a deleted id decides the owner check (read with the updates').
-  const deleteReads = descriptor && deletes.length > 0 && !hasRoleAccess(userRole, 'admin');
+  const deleteReads = descriptor && deletes.length > 0 && !isAdminCaller(caller);
   if (deleteReads && !readStored) {
     throw new DoNotDevError(
       `Bulk delete requested on ${collection} but no readStored is configured: the stored row decides the owner check`,
@@ -498,13 +522,18 @@ export async function executeBulk<TRow = unknown>(
     if (!draftCreateSchema && updateCheck(patch as Record<string, unknown>, storedRow).schemaKey === 'draft') {
       noDraftSchema(locator);
     }
-    updatePatches.push(
-      writtenOf(
-        prepareUpdate(schemas, { id, patch: patch as Record<string, unknown>, stored: storedRow }),
-        collection,
-        locator
-      )
+    const written = writtenOf(
+      prepareUpdate(schemasFor({ op: 'update', values: patch as Record<string, unknown>, stored: storedRow }), {
+        id,
+        patch: patch as Record<string, unknown>,
+        stored: storedRow,
+      }),
+      collection,
+      locator
     );
+    // No database check behind a `descriptor` store: the updated row holds its required fields
+    if (descriptor) assertStoredRow(descriptor, { ...storedRow, ...written }, collection, locator);
+    updatePatches.push(written);
   }
 
   for (let i = 0; i < deletes.length; i++) {
@@ -519,6 +548,9 @@ export async function executeBulk<TRow = unknown>(
     }
     assertRowWrite(locator, { op: 'delete', stored: storedRow });
   }
+
+  // The stamping hooks' author id (`GUEST_UID` without an account)
+  const uid = caller.uid ?? GUEST_UID;
 
   // 6. Id minting (if provided). Minting at this layer means `transact`
   //    receives stable ids — crucial for Firestore's retry-able transaction

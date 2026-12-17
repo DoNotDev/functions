@@ -27,6 +27,7 @@ export interface ReplyOptions {
 
 function textReply<P>(name: string, o: ReplyOptions): Capability<P> {
   return defineCapability({
+    framework: true,
     name,
     when: o.when,
     inputSchema: v.object({}),

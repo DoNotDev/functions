@@ -1,14 +1,14 @@
 // packages/functions/src/shared/ai/builtins/reportReply.ts
 
 /**
- * @fileoverview Reports: filing one (contact form, problem, bug) and the `reportReply` built-in
+ * @fileoverview Reports: filing one (contact form, problem, bug), and the mail helpers of replying
  * @description A report is stored first (the inbox keeps it whatever happens next), then mailed
  * through the framework's e-mail provider (`EmailProviderAdapter`, e.g. `createResendProvider`) to
  * the recipient the app names, fixed or resolved at send time: the framework never decides who that is.
  * Stored is filed: a failed mail is logged with the report id, the call still succeeds. The mail's words are text
  * keys (`capability.report.*`), every visitor value HTML-escaped, the visitor's address as
- * reply-to. `reportReply` mails an answer to the report's author and records it on the report; it
- * is gated by the app's `when` (its staff), there is no framework permission name.
+ * reply-to. Replying to a report is the admin function's `reportReply` (`shared/ai/admin`), which
+ * mails through the same helpers.
  *
  * @version 0.1.0
  * @since 0.5.0
@@ -18,14 +18,11 @@
 import * as v from 'valibot';
 
 import { AI_LIMITS } from '@donotdev/core/server';
-import type { When } from '@donotdev/core/server';
 
 import type { EmailProviderAdapter } from '../../email/provider.js';
 import { logger } from '../../logger.js';
-import { defineCapability } from '../capabilities/define.js';
-import type { Capability, CapabilityContext } from '../capabilities/define.js';
+import type { CapabilityContext } from '../capabilities/define.js';
 import type { AIReport, AIReportInput } from '../capabilities/stores.js';
-import { fieldError } from './common.js';
 
 /** The sender and the recipient of the mail of a new report. */
 export interface ReportAddresses {
@@ -42,13 +39,30 @@ export interface ReportMail<P = unknown> {
   addresses: ReportAddresses | ((platform: P) => Promise<ReportAddresses>);
 }
 
-/** The addresses of this send (fixed, or asked of the app now). */
-async function resolveAddresses<P>(mail: ReportMail<P>, platform: P): Promise<ReportAddresses> {
+/**
+ * The addresses of this send (fixed, or asked of the app now). Shared with the admin function's
+ * `reportReply`.
+ *
+ * @param mail - The app's report mail
+ * @param platform - The adapter's request context
+ * @returns The sender and the recipient
+ */
+export async function resolveAddresses<P>(mail: ReportMail<P>, platform: P): Promise<ReportAddresses> {
   return typeof mail.addresses === 'function' ? mail.addresses(platform) : mail.addresses;
 }
 
 /** The report fields a mail lists, in order (each labelled `capability.report.field.<name>`). */
-const MAIL_FIELDS = ['text', 'email', 'purchase', 'page', 'appVersion'] as const;
+const MAIL_FIELDS = ['purchase', 'reason', 'items', 'text', 'email', 'page', 'appVersion', 'photos'] as const;
+
+/** A report field as its mail shows it; null when the report has none. */
+function mailValue<P>(ctx: CapabilityContext<P>, report: AIReport, field: (typeof MAIL_FIELDS)[number]): string | null {
+  if (field === 'reason')
+    return report.reason === null ? null : ctx.t(`capability.problem.input.reason.options.${report.reason}`);
+  if (field === 'purchase') return report.purchaseTitle ?? report.purchase;
+  // the files stay private: the mail names them, the console shows them
+  if (field === 'photos') return report.photos.length === 0 ? null : report.photos.map((p) => p.filename).join('\n');
+  return report[field];
+}
 
 /**
  * Escapes a visitor's text for an HTML mail body (no framework helper exists: the e-mail route
@@ -67,7 +81,7 @@ export function escapeHtml(text: string): string {
  */
 function reportMail<P>(ctx: CapabilityContext<P>, report: AIReport): { subject: string; html: string } {
   const lines = MAIL_FIELDS.flatMap((field) => {
-    const value = report[field];
+    const value = mailValue(ctx, report, field);
     return value === null
       ? []
       : [`<p><strong>${escapeHtml(ctx.t(`capability.report.field.${field}`))}</strong><br>${escapeHtml(value).replace(/\n/g, '<br>')}</p>`];
@@ -99,7 +113,8 @@ export const ReportTextSchema = v.pipe(
 export async function fileReport<P>(
   ctx: CapabilityContext<P>,
   mail: ReportMail<P>,
-  report: Pick<AIReportInput, 'kind' | 'text'> & Partial<Pick<AIReportInput, 'email' | 'purchase' | 'page' | 'appVersion'>>
+  report: Pick<AIReportInput, 'kind' | 'text'> &
+    Partial<Pick<AIReportInput, 'email' | 'purchase' | 'purchaseTitle' | 'items' | 'reason' | 'photos' | 'page' | 'appVersion'>>
 ): Promise<AIReport> {
   const stored = await ctx.stores.reports.create({
     kind: report.kind,
@@ -109,6 +124,10 @@ export async function fileReport<P>(
     email: report.email ?? null,
     text: report.text,
     purchase: report.purchase ?? null,
+    purchaseTitle: report.purchaseTitle ?? null,
+    items: report.items ?? null,
+    reason: report.reason ?? null,
+    photos: report.photos ?? [],
     page: report.page ?? null,
     appVersion: report.appVersion ?? null,
     createdAt: ctx.now().toISOString(),
@@ -125,60 +144,4 @@ export async function fileReport<P>(
     await logger.error('[ai] report filed, its mail failed', { reportId: stored.reportId, error });
   }
   return stored;
-}
-
-/** What `reportReply` needs from the app. */
-export interface ReportReplyOptions<P> {
-  /** Who may reply (the app's staff): required, there is no framework permission. */
-  when: When;
-  /**
-   * The e-mail provider and the sender of replies (`addresses.from`, resolved at send time; the
-   * recipient is the report's author, `addresses.to` is not used). A failed send fails the call,
-   * nothing recorded.
-   */
-  mail: ReportMail<P>;
-  /**
-   * The address of a signed-in author whose report carries none (the app's accounts): a report
-   * of a guest carries the address they typed.
-   */
-  address?: (sub: string, platform: P) => Promise<string | null>;
-}
-
-/**
- * The `reportReply` built-in: `{ reportId, text }` → the reply mailed to the author (subject
- * `capability.reportReply.subject`, the text escaped) and recorded. An author with no address:
- * `capability.reportReply.noAddress`, nothing sent.
- *
- * @param o - Its `when` (required), the mail provider and sender, the app's account address
- * @returns The capability
- */
-export function reportReply<P = unknown>(o: ReportReplyOptions<P>): Capability<P> {
-  return defineCapability({
-    name: 'reportReply',
-    when: o.when,
-    inputSchema: v.object({
-      reportId: v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
-      text: ReportTextSchema,
-    }),
-    outputSchema: v.object({ replied: v.literal(true) }),
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    handler: async (input, ctx) => {
-      const report = await ctx.stores.reports.get(input.reportId);
-      if (!report) return fieldError('reportId', ctx.t('capability.reportReply.unknown'));
-      const to =
-        report.email ??
-        (report.sub !== null && o.address ? await o.address(report.sub, ctx.platform) : null);
-      if (!to) return fieldError('reportId', ctx.t('capability.reportReply.noAddress'));
-      const addresses = await resolveAddresses(o.mail, ctx.platform);
-      await o.mail.email.send({
-        from: addresses.from,
-        to,
-        subject: ctx.t('capability.reportReply.subject'),
-        html: `<p>${escapeHtml(input.text).replace(/\n/g, '<br>')}</p>`,
-      });
-      if (!(await ctx.stores.reports.reply(report.reportId, input.text, ctx.now().toISOString())))
-        throw new Error(`reportReply: report ${report.reportId} vanished while replying`);
-      return { resultType: 'complete', structuredContent: { replied: true as const } };
-    },
-  });
 }

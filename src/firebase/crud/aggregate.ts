@@ -13,13 +13,26 @@
 import type { CallableRequest } from 'firebase-functions/v2/https';
 import * as v from 'valibot';
 
-import { effectivePrice, isFieldVisible, VISIBILITY } from '@donotdev/core/server';
-import type { UserRole, Visibility } from '@donotdev/core/server';
+import {
+  effectivePrice,
+  isFieldVisible,
+  readFilterOf,
+  VISIBILITY,
+} from '@donotdev/core/server';
+import type { Caller, Entity, UserRole, Visibility } from '@donotdev/core/server';
 import { getFirebaseAdminFirestore } from '@donotdev/firebase/server';
 
+import {
+  assertFieldsReadable,
+  assertReadAudience,
+  entityOf,
+  ownershipFilterOf,
+  writeDescriptorOf,
+} from '../../shared/crud/access.js';
 import { DoNotDevError } from '../../shared/utils.js';
 import { createBaseFunction } from '../baseFunction.js';
 import { CRUD_CONFIG } from '../config/constants.js';
+import { firestoreWhereOp } from './whereOperator.js';
 
 /** Supported aggregation operations */
 export type AggregateOperation = 'count' | 'sum' | 'avg' | 'min' | 'max';
@@ -104,7 +117,7 @@ function isFieldVisibility(value: unknown): value is Visibility {
 function canAggregateField(
   fieldName: string,
   schema: unknown,
-  userRole: UserRole
+  caller: Caller
 ): boolean {
   // '*' is always allowed (count all)
   if (fieldName === '*') return true;
@@ -112,7 +125,7 @@ function canAggregateField(
   const visibility = getFieldVisibilityFromSchema(schema, fieldName);
   // Unknown visibility levels are denied
   if (visibility !== undefined && !isFieldVisibility(visibility)) return false;
-  return isFieldVisible(visibility, userRole);
+  return isFieldVisible(visibility, caller);
 }
 
 /**
@@ -221,23 +234,46 @@ function computeMetric(docs: any[], metric: MetricDefinition): number | null {
 }
 
 /**
- * Generic business logic for aggregating entities
+ * Generic business logic for aggregating entities.
+ *
+ * A caller the read audience refuses outright is refused (`assertReadAudience`). Below admin
+ * the aggregated rows are the ones a list returns (`readFilterOf`, as Firestore
+ * `where` clauses): hidden statuses never reach a total, and for an entity with owners only
+ * the caller's own rows count (`ownershipFilterOf`). A request `where` or `dateRange` naming a
+ * field the caller does not see is refused (`permission-denied`, `assertFieldsReadable`).
+ * The configured metrics and groups keep their own check (`canAggregateField`). `status not-in`
+ * with another field's `where` or `dateRange` needs a composite index.
+ *
+ * @param collection - The Firestore collection name
+ * @param documentSchema - The Valibot schema (used for visibility checks)
+ * @param config - Aggregation configuration (metrics, groupBy, filters)
+ * @param entity - Entity whose read rule filters the rows; else the one registered for the collection (none: throws at creation)
+ * @returns The callable logic (exported for unit tests)
+ * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
+ *
+ * @version 0.2.0
+ * @since 0.0.1
  */
-function aggregateEntitiesLogicFactory(
+export function aggregateEntitiesLogicFactory(
   collection: string,
   documentSchema: v.GenericSchema,
-  config: AggregateConfig
+  config: AggregateConfig,
+  entity?: Entity
 ) {
+  const descriptor = writeDescriptorOf(collection, entity);
+  const { ownership } = entityOf(collection, entity);
   return async function aggregateEntitiesLogic(
     data: AggregateRequest,
     context: {
       uid: string;
       userRole: UserRole;
+      caller: Caller;
       request: CallableRequest<AggregateRequest>;
     }
   ) {
     const db = getFirebaseAdminFirestore();
-    const { userRole } = context;
+    const { caller } = context;
+    assertReadAudience(descriptor, caller);
 
     // Validate that user can access the fields being aggregated
     const allFields = new Set<string>();
@@ -249,7 +285,7 @@ function aggregateEntitiesLogicFactory(
     });
 
     for (const field of allFields) {
-      if (!canAggregateField(field, documentSchema, userRole)) {
+      if (!canAggregateField(field, documentSchema, caller)) {
         throw new DoNotDevError(
           `Access denied: cannot aggregate field '${field}'`,
           'permission-denied'
@@ -257,13 +293,35 @@ function aggregateEntitiesLogicFactory(
       }
     }
 
+    // The request's own filters (a `where`, the `dateRange` field) are the caller's: a field
+    // its role does not see is refused, or a filter could bisect a hidden value
+    assertFieldsReadable(
+      descriptor,
+      [
+        ...(data.where ?? []).map(([field]) => field),
+        ...(data.dateRange ? [data.dateRange.field] : []),
+      ],
+      caller
+    );
+
     // Build query with filters
     let query: FirebaseFirestore.Query = db.collection(collection);
+
+    // The read rule (core/schemas crud/read): below admin, the rows a list would return
+    // (no hidden status); the admin SDK skips the database rules, so this is the only check
+    for (const clause of readFilterOf(descriptor, caller, new Date())) {
+      query = query.where(clause.field, firestoreWhereOp(clause.field, clause.operator), clause.value);
+    }
+
+    // Below admin, the caller's own rows (an entity with owners)
+    for (const clause of ownershipFilterOf(ownership, caller, false)) {
+      query = query.where(clause.field, '==', clause.value);
+    }
 
     // Apply config-level filters
     const whereFilters = [...(config.where || []), ...(data.where || [])];
     for (const [field, operator, value] of whereFilters) {
-      query = query.where(field, operator, value);
+      query = query.where(field, firestoreWhereOp(field, operator), value);
     }
 
     // Apply date range filter if specified
@@ -358,7 +416,9 @@ function aggregateEntitiesLogicFactory(
  * @param collection - The Firestore collection name
  * @param documentSchema - The Valibot schema (used for visibility checks)
  * @param config - Aggregation configuration (metrics, groupBy, filters)
+ * @param entity - Entity whose read rule (hidden statuses) filters the aggregated rows below admin; else the one registered for the collection (none: throws at creation)
  * @returns Firebase callable function
+ * @throws {DoNotDevError} `internal` at creation when no entity is passed nor registered
  *
  * @example
  * ```typescript
@@ -402,7 +462,8 @@ export const aggregateEntities = (
   collection: string,
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
   documentSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
-  config: AggregateConfig
+  config: AggregateConfig,
+  entity?: Entity
 ) => {
   const requestSchema = v.object({
     where: v.optional(v.array(v.tuple([v.string(), v.unknown(), v.unknown()]))),
@@ -419,6 +480,6 @@ export const aggregateEntities = (
     CRUD_CONFIG,
     requestSchema,
     'aggregate_entities',
-    aggregateEntitiesLogicFactory(collection, documentSchema, config)
+    aggregateEntitiesLogicFactory(collection, documentSchema, config, entity)
   );
 };

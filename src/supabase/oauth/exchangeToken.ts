@@ -20,6 +20,7 @@ import {
 } from '@donotdev/core/server';
 
 import { createSupabaseHandler } from '../baseFunction.js';
+import { createAdminClient } from '../serviceClient.js';
 import type { SupabaseHandlerContext } from '../baseFunction.js';
 
 /**
@@ -157,7 +158,7 @@ export function createExchangeToken() {
       }
 
       // Save connection to Supabase
-      const { error: upsertError } = await ctx.supabaseAdmin
+      const { error: upsertError } = await createAdminClient()
         .from('oauth_connections')
         .upsert(
           {
