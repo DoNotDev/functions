@@ -191,11 +191,11 @@ describe('entityCapabilities: four verbs over the opted-in tables', () => {
       tables: { products: { verbs: ['browse', 'update'], when: admin, chat: [] } },
       approval: { products: approval },
     });
-    expect(cap('browse').spec.tables).toEqual({ products: { when: admin, chat: false } });
-    expect(cap('update').spec.tables).toEqual({ products: { when: admin, chat: false, approval } });
+    expect(cap('browse').spec.tables).toEqual({ products: { when: admin, offeredOn: ['api', 'mcp'] } });
+    expect(cap('update').spec.tables).toEqual({ products: { when: admin, offeredOn: ['api', 'mcp'], approval } });
     expect(cap('update').spec.annotations).toMatchObject({ readOnlyHint: false });
-    expect(cap('update').api).toBe(true);
-    expect(cap('browse').api).toBe(false);
+    expect(cap('update').spec.offeredOn).toEqual(['api', 'mcp']);
+    expect(cap('browse').spec.offeredOn).toEqual(['chat', 'button', 'api', 'mcp']);
     expect(cap('browse').spec.origin).toBe('framework');
     expect(tableUnitName('update', 'products')).toBe('update.products');
   });
@@ -256,7 +256,7 @@ describe('entityCapabilities: browse', () => {
     const result = await run(cap('browse'), { table: 'products' });
     expect(result).toMatchObject({ structuredContent: { cards: { items: [{ id: 'a' }], actions: card.actions } } });
     expect(v.safeParse(cap('browse').spec.outputSchema!, (result as { structuredContent: unknown }).structuredContent).success).toBe(true);
-    expect(cap('browse').spec.tables).toEqual({ products: { when: admin, chat: true, actions: card.actions } });
+    expect(cap('browse').spec.tables).toEqual({ products: { when: admin, actions: card.actions } });
   });
 
   it('refuses a hidden or unlisted field, and a value of the wrong type, without calling the port', async () => {

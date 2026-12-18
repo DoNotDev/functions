@@ -28,8 +28,12 @@ export const VISITOR_ID_HEADER = 'x-dndev-visitor';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** The tenant of a site key, or null for an unknown or revoked key (the app's own lookup). */
-export type SiteKeyResolver = (siteKey: string) => Promise<string | null>;
+/**
+ * The tenant of a site key, or null for an unknown or revoked key (the app's own lookup).
+ * `origin` is the page's origin as the browser sent it (null without one): a key valid on named
+ * sites only resolves to null elsewhere. Outside a browser the header is free to set.
+ */
+export type SiteKeyResolver = (siteKey: string, origin: string | null) => Promise<string | null>;
 
 /**
  * Visitors of a function (`createSupabaseHandler` / `createAIFunction` option `visitors`).
@@ -76,7 +80,7 @@ export function visitorSession(tenantId: string, visitorId: string): CallerSessi
 export async function visitorOf(headers: RequestHeaderReader, options: VisitorOptions): Promise<CallerSession | null> {
   const siteKey = headers.get(SITE_KEY_HEADER)?.trim();
   if (!siteKey) return null;
-  const tenantId = await options.resolveSiteKey(siteKey);
+  const tenantId = await options.resolveSiteKey(siteKey, headers.get('origin'));
   if (!tenantId) throw new Error('Unknown site key');
   const sent = headers.get(VISITOR_ID_HEADER)?.trim();
   return visitorSession(tenantId, sent && UUID.test(sent) ? sent : crypto.randomUUID());

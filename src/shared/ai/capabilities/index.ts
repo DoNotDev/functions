@@ -8,6 +8,7 @@ export {
   TABLE_FIELD,
   tableOf,
   tableUnitName,
+  unitOf,
 } from './define.js';
 export type {
   AIAdminContext,
@@ -63,7 +64,6 @@ export {
   runCapability,
   textsFor,
   unitAllowed,
-  unitOf,
 } from './run.js';
 export type {
   AIResponse,

@@ -9,10 +9,11 @@
  * the visitor acted in), the conversation a signed-in caller continues when the store holds no
  * copy (`resume`: the requested context when they acted in it, else their latest one they acted
  * in, else the one issued, with its last turns as sent), the capabilities the caller may
- * use now (disabled by the editor or `when` false: absent; a capability over tables when one of
- * its tables is on and its `when` holds; for an agent, a call with `act`, the
- * person-only ones too: `personOnly`; an `api` capability never: `list` is the chat's and the
- * generated screens' entry, an API-only one is reached through MCP, `describe` and OpenAPI), the
+ * use now in the chat window (`capabilityAllowed` on `chat` or `button`: disabled by the editor,
+ * offered on neither, or `when` false: absent; a capability over tables when one of its tables
+ * is allowed; an agent, a call with `act`, gets only those offered on `mcp` too, the ones it can
+ * call). `list` is the chat's and the generated screens' entry: the rest is reached through MCP,
+ * `describe` and OpenAPI. Then the
  * first welcome variant whose `when`
  * holds (its buttons the editor's when overridden: `scriptOf`), whether typing is open (`typing` condition and the session cap), and
  * the framework limits and the app's named formats the store checks for comfort (the server
@@ -39,6 +40,7 @@ import type {
 
 import { byAgent } from './caller.js';
 import type { FactResolver } from './caller.js';
+import { CHAT_PLACES, isOffered } from './define.js';
 import type { AIRegistry, CapabilityAsks, CapabilitySpec } from './define.js';
 import { localizeInputSchema, localizeOutputSchema } from './describe.js';
 import {
@@ -192,7 +194,7 @@ export async function listFor<P>(
   const agent = byAgent('http', identity);
   const capabilities: CapabilityCard[] = [];
   for (const cap of ai.capabilities)
-    if (!cap.api && !(agent && cap.spec.personOnly) && (await capabilityAllowed(cap, settings, facts))) {
+    if ((!agent || isOffered(cap.spec, ['mcp'])) && (await capabilityAllowed(cap, CHAT_PLACES, settings, facts))) {
       const card = capabilityCard(cap.spec, texts, parsed.output.outputSchemas === true);
       capabilities.push(
         cap.spec.asks ? withAsks(card, await cap.spec.asks(facts.caller(), platform, parsed.output.language)) : card

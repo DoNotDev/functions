@@ -27,6 +27,12 @@
 // so no runtime browser check (Supabase Edge defines `window`, which made such a
 // check throw on every edge function).
 
+/** An `Error` has no enumerable field: without this it prints as `{}`. */
+const errorAsFields = (_key: string, value: unknown): unknown =>
+  value instanceof Error
+    ? { ...value, name: value.name, message: value.message, stack: value.stack }
+    : value;
+
 let sentryEnabled = false;
 let sentryClient: Pick<
   typeof import('@sentry/node'),
@@ -251,7 +257,9 @@ export const logger = {
     const timestamp = new Date().toISOString();
     // Format log entry for console output
     const levelName = LogLevel[level];
-    const contextStr = context ? ` ${JSON.stringify(context)}` : '';
+    const contextStr = context
+      ? ` ${JSON.stringify(context, errorAsFields)}`
+      : '';
 
     // Use appropriate console method based on level
     switch (level) {

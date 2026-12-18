@@ -32,8 +32,9 @@ import { aiSubpath } from '../../shared/ai/capabilities/dispatch.js';
 import type { ChatRouteJev } from '../../shared/ai/capabilities/route.js';
 import { DoNotDevError, httpError, httpErrorOf } from '../../shared/errorHandling.js';
 import { readIdempotencyKey } from '../../shared/idempotency/index.js';
-import { corsPreflight, createSupabaseHandler, jsonResponse } from '../baseFunction.js';
+import { corsPreflight, createSupabaseHandler, jsonResponse, roleAllows } from '../baseFunction.js';
 import type { SupabaseHandlerContext } from '../baseFunction.js';
+import { withMemberships } from '../caller.js';
 import { aiCaller, aiJev, aiRunDeps } from './createAIFunction.js';
 
 /** Options of {@link createAIAdminFunction}. */
@@ -46,8 +47,8 @@ export interface AIAdminFunctionOptions extends AIAdminOptions<SupabaseHandlerCo
 
 /**
  * Creates the `ai-admin` Edge Function: the bot's management for the app's admins (see the file
- * header). Needs the `ai_*` entities' SQL (`@donotdev/ai/entities`) and the limiter's and
- * idempotency migrations, like the `ai` function. Secrets: `TYPESAFE_API_KEY` (an approved task
+ * header). Needs the `ai_*` entities' SQL (`@donotdev/ai/entities`) and the framework server
+ * SQL (limiter, idempotency; `dn deploy` applies it), like the `ai` function. Secrets: `TYPESAFE_API_KEY` (an approved task
  * whose capability asks Jev), the e-mail provider's key of `reportReply`.
  *
  * @param options - The app's AI, how report replies are mailed, the sitemap of the FAQ crawl
@@ -64,6 +65,30 @@ export interface AIAdminFunctionOptions extends AIAdminOptions<SupabaseHandlerCo
  * ```
  */
 export function createAIAdminFunction(options: AIAdminFunctionOptions): (req: Request) => Promise<Response> {
+  return serveAIAdmin(options, null);
+}
+
+/** Refuses a caller that is neither an admin of the app nor a member of the tenant. */
+async function requireTenantMember(ctx: SupabaseHandlerContext, tenantId: string): Promise<void> {
+  if (roleAllows(ctx.userRole, 'admin')) return;
+  const { caller } = await withMemberships(ctx.session, ctx.supabaseCaller());
+  if (!caller.memberships.some((membership) => membership.tenantId === tenantId))
+    throw new DoNotDevError('Not a member of this tenant', ERROR_CODES.PERMISSION_DENIED);
+}
+
+/**
+ * The `ai-admin` function of one bot: the app's own ({@link createAIAdminFunction}: its admins),
+ * or a tenant's (`createTenantAIAdminFunction`: the app's admins and the tenant's members). Not
+ * exported by the package.
+ *
+ * @param options - The bot's options
+ * @param tenantId - The tenant the bot belongs to, or null for the app's own
+ * @returns The request handler, on paths without the tenant (`ai-admin/<operation>`)
+ */
+export function serveAIAdmin(
+  options: AIAdminFunctionOptions,
+  tenantId: string | null
+): (req: Request) => Promise<Response> {
   const { ai } = options;
   const jev = aiJev(ai, options.call);
   const operations = aiAdminOperations<SupabaseHandlerContext>(options);
@@ -76,6 +101,7 @@ export function createAIAdminFunction(options: AIAdminFunctionOptions): (req: Re
         `${AI_ADMIN_FUNCTION}-${name}`,
         v.unknown(),
         async (body, ctx) => {
+          if (tenantId !== null) await requireTenantMember(ctx, tenantId);
           let idempotencyKey: string | null;
           try {
             idempotencyKey = readIdempotencyKey(ctx.headers.get(IDEMPOTENCY_KEY_HEADER), body);
@@ -94,7 +120,7 @@ export function createAIAdminFunction(options: AIAdminFunctionOptions): (req: Re
           );
           return jsonResponse(response.body, response.status);
         },
-        'admin'
+        tenantId === null ? 'admin' : 'user'
       )
     );
 

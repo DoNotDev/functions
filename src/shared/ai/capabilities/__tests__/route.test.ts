@@ -7,7 +7,7 @@
 // blocked without Jev; Jev down → fallback classifier → unavailable + contact; offtopic offers the
 // scope and contact, blocked contact; session cap; typing closed and foreign context refused;
 // every routed text logged; complaints are left to the capabilities (`bug`), not off topic. An
-// API-only capability (`api`) is never a candidate nor a scope button.
+// capability kept out of the chat is never a candidate nor a scope button.
 
 import * as v from 'valibot';
 
@@ -189,10 +189,10 @@ describe('routeText', () => {
       outputSchema: v.object({}),
       annotations: { readOnlyHint: true },
       tables: {
-        products: { chat: true },
-        orders: { chat: true, when: { fact: 'can:orders:view', op: 'truthy' } },
-        notes: { chat: false },
-        stock: { chat: true, when: { fact: 'can:admin', op: 'truthy' } },
+        products: {},
+        orders: { when: { fact: 'can:orders:view', op: 'truthy' } },
+        notes: { offeredOn: ['api', 'mcp'] },
+        stock: { when: { fact: 'can:admin', op: 'truthy' } },
       },
       handler: async () => ({ resultType: 'complete', structuredContent: {} }),
     });

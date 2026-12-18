@@ -19,7 +19,7 @@
 import * as v from 'valibot';
 
 import { AI_LIMITS, AI_ROUTE } from '@donotdev/core/server';
-import type { CapabilityCaller, JevRequest, When } from '@donotdev/core/server';
+import type { AIPlace, CapabilityCaller, JevRequest, When } from '@donotdev/core/server';
 
 import { defineCapability } from '../capabilities/define.js';
 import type { Capability } from '../capabilities/define.js';
@@ -39,11 +39,12 @@ export interface AnswerLLMRequest {
   system: string;
   /** The visitor's question. */
   text: string;
+  /** Most tokens the model may write, its own thinking included. */
   maxTokens: number;
   signal: AbortSignal;
 }
 
-/** The model call (Supabase adapter: `anthropicChatLLM`). */
+/** The model call (Supabase adapter: `anthropicChatLLM`). It throws on a reply cut at `maxTokens`. */
 export type AnswerLLM = (request: AnswerLLMRequest) => Promise<{ text: string }>;
 
 /** What `answer` needs from the app. */
@@ -53,19 +54,28 @@ export interface AnswerOptions<P> {
   llm: AnswerLLM;
   /** The model id (the app resolves its tier, e.g. `resolveModelForTier`). */
   model: string;
-  /** Most tokens of a reply. Default 400. */
+  /** Most tokens of a reply, the model's own thinking included. Default 2000. */
   maxTokens?: number;
   /** Time the model call and the check together may take. Default 15 s. */
   timeoutMs?: number;
   when?: When;
+  /**
+   * Where it is offered (as `CapabilityDefinition.offeredOn`); absent: everywhere. Each call is a
+   * paid model call: an app whose API or MCP is public keeps it to the chat (`['chat', 'button']`).
+   */
+  offeredOn?: readonly AIPlace[];
 }
 
-/** Defaults of {@link AnswerOptions}: a chat reply is short, a visitor does not wait long. */
-export const ANSWER_DEFAULTS = { MAX_TOKENS: 400, TIMEOUT_MS: 15_000 } as const;
+/**
+ * Defaults of {@link AnswerOptions}. The prompt keeps the reply short; `MAX_TOKENS` is only a
+ * ceiling, with room for the thinking current models do first (it counts in the same limit).
+ * A visitor does not wait long.
+ */
+export const ANSWER_DEFAULTS = { MAX_TOKENS: 2_000, TIMEOUT_MS: 15_000 } as const;
 
 /**
  * The model's system prompt: the one rule (only the sources, in the visitor's language, else say
- * it cannot), then the sources.
+ * it cannot), how the chat shows the reply (plain text, short), then the sources.
  *
  * @param language - The visitor's language
  * @param passages - The retrieved passages
@@ -74,6 +84,7 @@ export const ANSWER_DEFAULTS = { MAX_TOKENS: 400, TIMEOUT_MS: 15_000 } as const;
 export function buildAnswerSystem(language: string, passages: readonly Passage[]): string {
   return [
     `Answer only from these sources, in ${language}; if they don't cover it, say you can't.`,
+    'The visitor reads your reply in a small chat and does not see the sources: never mention them. Plain text, no Markdown, a few short sentences.',
     ...passages.map((p, index) => `Source ${index + 1}:\n${p.text}`),
   ].join('\n\n');
 }
@@ -120,6 +131,7 @@ export function answer<P = unknown>(o: AnswerOptions<P>): Capability<P> {
     framework: true,
     name: 'answer',
     when: o.when,
+    offeredOn: o.offeredOn,
     inputSchema: v.object({
       question: v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(AI_LIMITS.TEXT_MAX)),
     }),

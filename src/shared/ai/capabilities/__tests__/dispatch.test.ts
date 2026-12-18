@@ -2,7 +2,7 @@
 // The `ai` function's paths: sub-path parsing, the operation named before auth (rate-limit
 // operation id and limits per path, 404 unknown or browser capability, 405 wrong method, the MCP
 // path), GET describe / openapi.json, POST dispatch with the endpoints' status codes, and the
-// task expiry rule of tasks.ts. An API-only capability (`api`) is a path and is described; called
+// task expiry rule of tasks.ts. A capability kept out of the chat is a path and is described; called
 // directly, a missing field is a validation error and its manual approval opens a task.
 
 import { AI_ROUTE } from '@donotdev/core/server';
@@ -87,6 +87,7 @@ describe('describeAI / dispatchAI', () => {
       stores,
       frameworkTexts,
       serverUrl: 'https://x.supabase.co/functions/v1',
+      basePath: 'ai',
       mcpResource: null,
     });
 
@@ -140,7 +141,7 @@ describe('an api capability over HTTP', () => {
 
   it('is a path, described in describe and openapi.json with its list and nested input', async () => {
     expect(op('POST', 'parcelLabel', ai())).toMatchObject({ kind: 'post', name: 'parcelLabel', operation: 'ai-parcelLabel' });
-    const deps = { stores, frameworkTexts, serverUrl: 'https://x.supabase.co/functions/v1', mcpResource: null };
+    const deps = { stores, frameworkTexts, serverUrl: 'https://x.supabase.co/functions/v1', basePath: 'ai', mcpResource: null };
     const described = await describeAI(ai(), op('GET', 'describe?language=en', ai()) as Extract<AIOperation, { kind: 'get' }>, deps);
     const tool = (described.body as { tools: { name: string; inputSchema: { properties: Record<string, unknown> } }[] }).tools.find(
       (t) => t.name === 'parcelLabel'

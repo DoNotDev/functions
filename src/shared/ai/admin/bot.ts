@@ -15,7 +15,7 @@
 import { FAQ_CAPABILITY } from '@donotdev/core/server';
 import type { Action, BotSettings, BrokenTarget, EntryFeeder, KeysetCursor } from '@donotdev/core/server';
 
-import { tableOf } from '../capabilities/define.js';
+import { isOffered, unitOf } from '../capabilities/define.js';
 import type { AIAdminContext } from '../capabilities/define.js';
 import { PAGE_MAX } from '../capabilities/paging.js';
 import { AI_TEXT_FALLBACK, textKeyBase } from '../capabilities/translate.js';
@@ -147,8 +147,8 @@ export function entryOf(action: Action): string | null {
 }
 
 /**
- * Where buttons may lead: the app's capabilities the chat offers (an `api` one never is; an
- * entity verb on a table it offers in the chat, `arguments.table`) and, when the app lists the
+ * Where buttons may lead: the app's capabilities offered on `button` (`offeredOn`; an
+ * entity verb on one of its tables, `arguments.table`) and, when the app lists the
  * `faq` built-in, its entries (live or stored, any language). `broken` says why a button leads
  * nowhere.
  *
@@ -169,12 +169,10 @@ export async function buttonTargets<P>(
     broken: (action) => {
       const target = ctx.ai.get(action.name);
       if (!target) return 'capability';
-      if (target.api) return 'api';
-      // an entity verb's button names one of its tables the chat offers (`arguments.table`)
-      if (target.spec.tables) {
-        const table = tableOf(target, action.arguments);
-        return table !== undefined && target.spec.tables[table]!.chat ? null : 'capability';
-      }
+      // an entity verb's button names one of its tables (`arguments.table`)
+      const unit = unitOf(target, action.arguments);
+      if (!unit) return 'capability';
+      if (!isOffered(unit, ['button'])) return 'button';
       if (!faqBuiltin || action.name !== FAQ_CAPABILITY) return null;
       const entry = entryOf(action);
       return entry !== null && keys.has(entry) ? null : 'entry';

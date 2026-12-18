@@ -6,9 +6,9 @@
  * name = `Tool.name` = `operationId`, title (i18n `capability.<name>.title`) = `title` =
  * `summary`, inputSchema = the call's `arguments`, outputSchema = the result's
  * `structuredContent`. Texts are the request language's. Browser capabilities are never
- * described (they are buttons, not endpoints), nor the chat's own (`chatOnly`: the widget's
- * `rate` and `history`, the hand-over `contact`); API-only ones (`api`) are, like any server
- * capability (lists and nested objects included). Fields the server fills from facts are removed:
+ * described (they are buttons, not endpoints); a server capability is where it is offered
+ * (`offeredOn`: `api` for `describe` and OpenAPI, `mcp` for the MCP tools), lists and nested
+ * objects included. Fields the server fills from facts are removed:
  * a client value for them would be overwritten anyway. Steppable enums become `oneOf` with
  * titles (MCP elicitation's titled single-select, `anyOf` items for multi-select).
  *
@@ -17,16 +17,17 @@
  * @author AMBROISE PARK Consulting
  */
 
-import { AI_ERROR, AI_LIMITS, AI_ROUTE, IDEMPOTENCY_KEY_FIELD, IDEMPOTENCY_KEY_HEADER } from '@donotdev/core/server';
+import { AI_ERROR, AI_LIMITS, IDEMPOTENCY_KEY_FIELD, IDEMPOTENCY_KEY_HEADER } from '@donotdev/core/server';
 
 import type {
+  AIPlace,
   CapabilityCaller,
   CapabilityAnnotations,
   FactValue,
   JsonSchema,
 } from '@donotdev/core/server';
 
-import { capabilityUnits } from './define.js';
+import { capabilityUnits, isOffered } from './define.js';
 import type { AIRegistry, CapabilitySpec } from './define.js';
 import { PAGING_FIELDS } from './paging.js';
 import type { Texts } from './translate.js';
@@ -159,26 +160,25 @@ export function localizeOutputSchema<P>(spec: CapabilitySpec<P>, texts: Texts): 
 }
 
 /**
- * The MCP tools a caller may call now: server capabilities only, never the chat's own
- * (`chatOnly`), not disabled, whose `when` holds for the caller's resolved facts (a fact the
- * adapter did not resolve denies; a capability over tables: on at least one table not switched
- * off whose `when` holds), and, for an agent, none that only a person may call (`personOnly`).
- * With no caller, the full catalogue of server capabilities (`describe`, OpenAPI: a person's own
- * client reads it too), tables switched off left out.
+ * The tools a caller may call now on one place: server capabilities offered there (`offeredOn`),
+ * not disabled, whose `when` holds for the caller's resolved facts (a fact the adapter did not
+ * resolve denies; a capability over tables: on at least one table offered there, not switched
+ * off, whose `when` holds). With no caller, the place's full catalogue (`describe`, OpenAPI),
+ * tables switched off left out.
  *
  * @param ai - The AI registry
  * @param caller - The caller with the facts the whens need, or null for the catalogue
  * @param texts - The request's texts
+ * @param place - Where they are listed: `api` (`describe`, OpenAPI) or `mcp`
  * @param disabled - Capabilities the editor turned off
- * @param agent - The caller is an agent (MCP): person-only capabilities are left out
  * @returns The tools
  */
 export function describeTools<P>(
   ai: AIRegistry<P>,
   caller: CapabilityCaller | null,
   texts: Texts,
-  disabled: readonly string[] = [],
-  agent = false
+  place: Extract<AIPlace, 'api' | 'mcp'>,
+  disabled: readonly string[] = []
 ): McpTool[] {
   const facts = new Map<string, FactValue>(Object.entries(caller?.facts ?? {}));
   const holds = (when: Parameters<typeof evaluateWhen>[0] | undefined) =>
@@ -187,11 +187,11 @@ export function describeTools<P>(
     .filter(
       (cap) =>
         !cap.browser &&
-        !cap.spec.chatOnly &&
         !disabled.includes(cap.name) &&
-        !(agent && cap.spec.personOnly) &&
         holds(cap.spec.when) &&
-        capabilityUnits(cap).some((unit) => !disabled.includes(unit.name) && holds(unit.when))
+        capabilityUnits(cap).some(
+          (unit) => isOffered(unit, [place]) && !disabled.includes(unit.name) && holds(unit.when)
+        )
     )
     .map(({ spec }) => {
       const description =
@@ -223,30 +223,31 @@ const ISSUES = {
 } as const;
 
 /**
- * The OpenAPI 3.1 document of the server capabilities: one `POST /ai/<name>` per capability
- * (`serverUrl` is the base the `ai` function is served under).
+ * The OpenAPI 3.1 document of the capabilities offered on `api`: one `POST /<basePath>/<name>` per
+ * capability (`serverUrl` is the base the `ai` function is served under, `basePath` its path there:
+ * `ai`, or a tenant's `ai/<tenantId>`; empty when `serverUrl` is the API's own public address).
  * The request body is the call envelope (`CapabilityCall`) whose `arguments` is the input
  * schema; the 200 response is the result envelope whose `structuredContent` is the output
  * schema. Writing operations require an idempotency key: the `Idempotency-Key` header, else the
  * body field `idempotencyKey`; the description gives how long a completed response is replayed.
  *
  * @param ai - The AI registry
- * @param opts - Server URL (the functions base) and the request's texts
+ * @param opts - Server URL (the functions base), the function's path there, the request's texts
  * @returns OpenAPI document
  */
 export function toOpenApi<P>(
   ai: AIRegistry<P>,
-  opts: { serverUrl: string; texts: Texts }
+  opts: { serverUrl: string; basePath: string; texts: Texts }
 ): Readonly<Record<string, unknown>> {
   const paths: Record<string, unknown> = {};
-  for (const tool of describeTools(ai, null, opts.texts)) {
+  for (const tool of describeTools(ai, null, opts.texts, 'api')) {
     const writing = !tool.annotations.readOnlyHint;
     const cap = ai.get(tool.name);
     const approvalMs = Math.max(0, ...(cap ? capabilityUnits(cap) : []).map((unit) => unit.approval?.ttlMs ?? 0));
     const retentionHours = Math.max(AI_LIMITS.IDEMPOTENCY_TTL_MS, approvalMs) / 3_600_000;
     const keyRule = `One per press, replayed for ${retentionHours} h once completed; required, here or in the body field ${IDEMPOTENCY_KEY_FIELD}.`;
     const keySchema = { type: 'string', minLength: 1, maxLength: AI_LIMITS.KEY_MAX, pattern: '^[\\x21-\\x7E]+$' };
-    paths[`/${AI_ROUTE.FUNCTION}/${tool.name}`] = {
+    paths[`${opts.basePath === '' ? '' : `/${opts.basePath}`}/${tool.name}`] = {
       post: {
         operationId: tool.name,
         summary: tool.title,
@@ -272,7 +273,7 @@ export function toOpenApi<P>(
                 properties: {
                   contextId: {
                     type: 'string',
-                    description: `The chat conversation (from POST /${AI_ROUTE.FUNCTION}/list) this call is a turn of; required for guests. Absent: a call outside a conversation, no turn logged.`,
+                    description: `The chat conversation (from POST /${opts.basePath}/list) this call is a turn of${writing ? '; required for guests' : ''}. Absent: a call outside a conversation, no turn logged.`,
                   },
                   language: { type: 'string' },
                   arguments: tool.inputSchema,
@@ -346,7 +347,7 @@ export function toOpenApi<P>(
   }
   return {
     openapi: '3.1.0',
-    info: { title: ai.definition.bot, version: '1' },
+    info: { title: ai.definition.name ?? ai.definition.bot, version: '1' },
     jsonSchemaDialect: 'https://json-schema.org/draft/2020-12/schema',
     servers: [{ url: opts.serverUrl }],
     paths,

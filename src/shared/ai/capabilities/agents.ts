@@ -8,8 +8,8 @@
  * server's. It answers only with `mcp` set (the MCP server's `resource`, so the site checks its
  * own URL against it). An agent always acts for a signed-in account with exactly its rights:
  * the summary lists what such an account may have an agent do, never more. A capability is in it
- * when it is a server capability (no browser button, not the chat's own: `chatOnly`), not
- * disabled by the editor, not person-only (an agent cannot call it), and its `when` holds (a
+ * when an agent can call it (offered on `mcp`: `offeredOn`), not
+ * disabled by the editor, and its `when` holds (a
  * capability over tables: and one of its tables' on), or depends only on a caller fact no preset
  * fixes (a count), for an account that is signed in and not an admin: each of the app's personas
  * holding `can:signed-in` and not `can:admin`, or, without personas, a signed-in account whose
@@ -28,7 +28,7 @@
 import { AI_DEFAULT_PERMISSIONS } from '@donotdev/core/server';
 import type { FactValue, When } from '@donotdev/core/server';
 
-import { capabilityUnits } from './define.js';
+import { capabilityUnits, isOffered } from './define.js';
 import type { AIPersona, AIRegistry } from './define.js';
 import type { Texts } from './translate.js';
 import { whenFacts, whenSettledFor } from './when.js';
@@ -143,10 +143,10 @@ export function agentsSummary<P>(
   const accounts = agentAccounts(ai.definition.personas, texts);
   const capabilities: AgentCapability[] = [];
   for (const cap of ai.capabilities) {
-    const { browser, spec } = cap;
-    if (browser || spec.chatOnly || spec.personOnly || disabled.includes(spec.name)) continue;
-    // a capability over tables: for an account when one of its tables (on) is
-    const units = capabilityUnits(cap).filter((unit) => !disabled.includes(unit.name));
+    const { spec } = cap;
+    if (disabled.includes(spec.name)) continue;
+    // a capability over tables: for an account when one of its tables (offered, on) is
+    const units = capabilityUnits(cap).filter((unit) => isOffered(unit, ['mcp']) && !disabled.includes(unit.name));
     const audiences = accounts.filter(
       (account) => isFor(spec.when, account.facts) && units.some((unit) => isFor(unit.when, account.facts))
     );

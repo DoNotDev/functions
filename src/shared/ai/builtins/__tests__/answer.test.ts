@@ -1,17 +1,19 @@
 // packages/functions/src/shared/ai/builtins/__tests__/answer.test.ts
 // answer: the app's passages for this caller; no passage → contact without a model call; the
 // Jev check below the threshold → contact, the refused reply never shown; a passed reply comes
-// with the passages' links. Text replies: one rendered text each.
+// with the passages' links. Text replies: one rendered text each, small talk of the chat only.
 
 import { describe, expect, it, vi } from 'vitest';
 
 import { AI_ROUTE } from '@donotdev/core/server';
 
+import { describeTools } from '../../capabilities/describe';
 import { aiLimits } from '../../capabilities/limits';
+import { createTexts } from '../../capabilities/translate';
 import { answer } from '../answer';
 import { contact } from '../contact';
 import { goodbye, greeting, joke, thanks } from '../reply';
-import { guest, harness, jevResult, noul, t, user } from './builtinsFixture';
+import { frameworkTexts, guest, harness, jevResult, noul, t, user } from './builtinsFixture';
 
 function setup(passages: { text: string; title?: string; url?: string }[]) {
   const retrieve = vi.fn(async () => passages);
@@ -35,7 +37,7 @@ describe('answer built-in', () => {
     });
     expect(retrieve.mock.calls[0]![0]).toBe('how long is delivery?');
     expect(retrieve.mock.calls[0]![1]).toMatchObject({ sub: 'u1' });
-    expect(llm.mock.calls[0]![0]).toMatchObject({ model: 'claude-test', maxTokens: 400 });
+    expect(llm.mock.calls[0]![0]).toMatchObject({ model: 'claude-test', maxTokens: 2_000 });
     expect(h.requests[0]!.questions.check).toMatchObject({ type: 'noul' });
   });
 
@@ -62,6 +64,12 @@ describe('answer built-in', () => {
     expect(h.jev.call).not.toHaveBeenCalled();
   });
 
+  it('offered everywhere, or where the app says (a public MCP keeps paid calls out)', () => {
+    const options = { retrieve: async () => [], llm: async () => ({ text: '' }), model: 'claude-test' };
+    expect(answer(options).spec.offeredOn).toEqual(['chat', 'button', 'api', 'mcp']);
+    expect(answer({ ...options, offeredOn: ['chat', 'button'] }).spec.offeredOn).toEqual(['chat', 'button']);
+  });
+
   it("is priced like route (a model and a Jev call), the app's limits win", () => {
     const { h } = setup([]);
     expect(aiLimits(h.ai, 'answer')).toEqual({ user: AI_ROUTE.RATE_LIMIT, guest: AI_ROUTE.GUEST_RATE_LIMIT });
@@ -78,6 +86,20 @@ describe('text replies', () => {
       expect((await h.run(guest, ctx, name)).body).toMatchObject({
         structuredContent: { text: t(`capability.${name}.reply`) },
       });
+    }
+  });
+
+  it('are small talk of the chat: typed, never a button, in no API or MCP list, refused to an agent', async () => {
+    const replies = [greeting(), goodbye(), thanks(), joke()];
+    const h = harness(replies);
+    const texts = await createTexts('en', 'en', { framework: frameworkTexts });
+    expect(describeTools(h.ai, null, texts, 'api')).toEqual([]);
+    expect(describeTools(h.ai, null, texts, 'mcp')).toEqual([]);
+    const ctx = await h.open(user);
+    for (const { name, spec } of replies) {
+      expect(spec.offeredOn).toEqual(['chat']);
+      expect((await h.run(user, ctx, name, {}, { channel: 'mcp' })).status).toBe(403);
+      expect(() => harness(replies, { scope: [{ name }] })).toThrow(/is not offered as a button/);
     }
   });
 });

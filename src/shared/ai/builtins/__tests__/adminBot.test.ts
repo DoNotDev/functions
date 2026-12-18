@@ -8,7 +8,7 @@
 //   default layer defines is an orphan (a plural form of a known key is known);
 // - botSettingsPublish: refuses unknown text keys, unknown welcome ids and buttons leading nowhere
 //   (an unknown capability, a faq entry neither live nor stored, a faq button without an entry)
-//   or to an API-only capability (`api`: never pressed in the chat), which botScript reports too;
+//   or to a capability not offered as one (`offeredOn`), which botScript reports too;
 // - botScript: personas, welcome variants (who gets them; code, draft and published buttons),
 //   scope, the faq entries (answer, permission, feeder, editable; a crawled one only when a button reaches it),
 //   broken buttons (an entry deleted after a publish included), overrides of a variant the code no
@@ -16,7 +16,7 @@
 // - botCapabilities: the personas with their labels; every capability in definition order with
 //   hints, audiences over the personas (a fact a persona leaves out: undecided, never guessed),
 //   draft and published switches, approval modes, runs and errors over the period, its schemas,
-//   whether it is API-only (`api`); `canTest`: the caller's own facts pass `testers` (false
+//   where it is offered (`offeredOn`); `canTest`: the caller's own facts pass `testers` (false
 //   without testers, for a non-tester, and for an agent: act);
 // - approval (D9, D14): the effective mode is the editor's setting, else the code's default, with
 //   its source; an agent (act) can never lower an approval through botSettingsPublish or
@@ -62,14 +62,14 @@ const myOrders = defineCapability({
   handler: done,
 });
 
-/** An API-only write (`api`): a list and a nested object the chat cannot ask. */
+/** A write offered on api and mcp only: a list and a nested object the chat cannot ask. */
 const parcelLabel = defineCapability({
   name: 'parcelLabel',
   inputSchema: v.object({ lineIds: v.array(v.string()), box: v.object({ length: v.number() }) }),
   outputSchema: v.object({ ok: v.literal(true) }),
   annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   approval: { ttlMs: 60_000, default: 'manual' },
-  api: true,
+  offeredOn: ['api', 'mcp'],
   handler: done,
 });
 
@@ -281,17 +281,17 @@ describe('botSettingsPublish checks', () => {
     expect(issues?.[2]?.message).toContain('missing');
   });
 
-  it('refuses a button naming an API-only capability (never pressed in the chat); botScript reports it', async () => {
+  it('refuses a button naming a capability not offered as one; botScript reports it', async () => {
     const { save, admin } = await session({ capabilities: [...app().ai.capabilities, parcelLabel] });
     await save({ welcome: { guest: [{ name: 'parcelLabel' }] }, scope: [{ name: 'parcelLabel' }] });
     const issues = issuesOf(await admin('botSettingsPublish', NOTE));
     expect(issues?.map((issue) => issue.path)).toEqual(['welcome.guest.0', 'scope.0']);
-    expect(issues?.[0]?.message).toBe(t('capability.botSettingsPublish.apiCapability').replace('{{name}}', 'parcelLabel'));
+    expect(issues?.[0]?.message).toBe(t('capability.botSettingsPublish.notButton').replace('{{name}}', 'parcelLabel'));
     const script = content(await admin('botScript'));
     expect((script.checks as Row).brokenButtons).toEqual(
       expect.arrayContaining([
-        { at: 'welcome.guest.draft.0', name: 'parcelLabel', entry: null, broken: 'api' },
-        { at: 'scope.draft.0', name: 'parcelLabel', entry: null, broken: 'api' },
+        { at: 'welcome.guest.draft.0', name: 'parcelLabel', entry: null, broken: 'button' },
+        { at: 'scope.draft.0', name: 'parcelLabel', entry: null, broken: 'button' },
       ])
     );
   });
@@ -470,9 +470,9 @@ describe('botCapabilities', () => {
       undecided: ['pro'],
       dependsOn: ['orderCount'],
       conditions: ['if they have already ordered'],
-      chatOnly: false,
+      offeredOn: ['chat', 'button', 'api', 'mcp'],
     });
-    expect(row('openSignup')).toMatchObject({ browser: true, audiences: ['guest'], title: 'Sign up', dependsOn: [], conditions: [] });
+    expect(row('openSignup')).toMatchObject({ browser: true, offeredOn: ['chat', 'button'], audiences: ['guest'], title: 'Sign up', dependsOn: [], conditions: [] });
   });
 
   it('a persona whose set facts already make the `when` false is settled, never undecided (a guest without an order count)', async () => {
@@ -515,15 +515,16 @@ describe('botCapabilities', () => {
     expect(names).toEqual(h.ai.capabilities.slice(0, 8).map((cap) => cap.name));
   });
 
-  it('marks an API-only capability (`api`), and only it', async () => {
+  it('tells where each capability is offered (`offeredOn`)', async () => {
     const { ai } = app();
     const { admin } = await session({
       capabilities: [...ai.capabilities, parcelLabel],
       messages: { ...ai.definition.messages, en: { ...ai.definition.messages?.en, 'capability.parcelLabel.title': 'Parcel label' } },
     });
     const rows = content(await admin('botCapabilities', { days: 7 })).capabilities as Row[];
-    expect(rows.filter((row) => row.api).map((row) => row.name)).toEqual(['parcelLabel']);
+    expect(rows.find((row) => row.name === 'greeting')?.offeredOn).toEqual(['chat']);
     expect(rows.find((row) => row.name === 'parcelLabel')).toMatchObject({
+      offeredOn: ['api', 'mcp'],
       browser: false,
       approval: { code: 'manual', manual: true },
       inputSchema: { properties: { lineIds: { type: 'array' }, box: { type: 'object' } } },
@@ -535,13 +536,13 @@ describe('botCapabilities', () => {
     const rowsOf = defineCapability({
       name: 'update',
       framework: true,
-      api: true,
+      offeredOn: ['api', 'mcp'],
       inputSchema: v.object({ table: v.picklist(['accounts', 'notes']), id: v.string() }),
       outputSchema: v.object({}),
       annotations: { readOnlyHint: false, destructiveHint: true },
       tables: {
-        accounts: { chat: false, when: PRO, approval: { ttlMs: 60_000, default: 'manual' } },
-        notes: { chat: false },
+        accounts: { when: PRO, approval: { ttlMs: 60_000, default: 'manual' } },
+        notes: {},
       },
       handler: async () => ({ resultType: 'complete', structuredContent: {} }),
     });
@@ -574,7 +575,7 @@ describe('botCapabilities', () => {
       tableTitle: 'Accounts',
       title: 'Account: edit',
       description: 'Account: change some fields',
-      api: true,
+      offeredOn: ['api', 'mcp'],
       when: 'can:pro',
       enabled: { draft: true, published: true },
       approval: { draft: 'manual', code: 'manual', manual: true },

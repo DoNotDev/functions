@@ -2,12 +2,12 @@
 
 /**
  * @fileoverview The `contact` built-in: the hand-over to a person
- * @description A button only (owner decision D7, 2026-12-14): what the router's off-topic,
- * unavailable and blocked replies and every « nothing found » result offer, never a router
- * candidate, never in MCP, `describe` or OpenAPI (`chatOnly`). Two channels, one name (`contact`):
- *   - `mailto`: a browser capability. The visitor's press runs the host's handler (the widget's
+ * @description A button (owner decision D7, 2026-12-14): what the router's off-topic,
+ * unavailable and blocked replies and every « nothing found » result offer, never in MCP,
+ * `describe` or OpenAPI. Two channels, one name (`contact`):
+ *   - `mailto`: a browser capability (typed text may offer its button). The visitor's press runs the host's handler (the widget's
  *     hand-over e-mail); typed text never opens their mail app, and agents never see it.
- *   - `form`: a write (summary, [Envoyer], idempotency key) of the visitor's e-mail and message
+ *   - `form`: offered on `button` only, never a router candidate. A write (summary, [Envoyer], idempotency key) of the visitor's e-mail and message
  *     (asked), stored as a report then mailed to the app's recipient (`notify`: the framework's
  *     e-mail provider, sender, recipient).
  * The hand-over statistics are the turn log of this capability.
@@ -44,7 +44,7 @@ export function contact<P = unknown>(o: ContactOptions<P>): Capability<P> {
   const { notify } = o;
   return defineCapability({
     framework: true,
-    chatOnly: true,
+    offeredOn: ['button'],
     name: CONTACT_CAPABILITY,
     when: o.when,
     inputSchema: v.object({

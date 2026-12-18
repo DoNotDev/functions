@@ -1,5 +1,32 @@
 # @donotdev/functions
 
+## Unreleased
+
+### Minor Changes
+
+- **`SUPABASE_SERVER_SQL`, subpath `@donotdev/functions/supabase/sql`:** the SQL the Supabase functions call at runtime, owned by this package and composed into one current-state, re-runnable script (idempotency, `rate_limits` and `rate_limit_check`, `operation_metrics`, `webhook_events`, `crud_bulk`, the `cleanup-*` pg_cron jobs). Each piece sits next to the code that calls it (`IDEMPOTENCY_SQL`, `RATE_LIMIT_CHECK_SQL`, `OPERATION_METRICS_SQL`, `WEBHOOK_EVENTS_SQL`, `CRUD_BULK_SQL`, `CLEANUP_JOBS_SQL`); the existing exports of `IDEMPOTENCY_SQL`, `WEBHOOK_EVENTS_SQL` and `RATE_LIMIT_CHECK_SQL` still work. `dn deploy` applies it on every deploy (`@donotdev/tooling`), so an app no longer copies template migrations and a rewrite of this SQL reaches existing apps (framework 0.5.0 rewrote the idempotency SQL in place; apps created earlier answered 500 `Could not find the function public.idempotency_begin` on create and update). Migration: none; old template migration files in an app stay and stay valid. `RATE_LIMIT_CHECK_SQL` is now the hardened function (empty `search_path`, `service_role` only) with its RLS-protected `rate_limits` table.
+
+- **`createTenantAIFunction`, `createTenantAIAdminFunction` (Supabase):** one `ai` and one `ai-admin` function for an app with one bot per tenant, under `ai/<tenantId>` and `ai-admin/<tenantId>`. A visitor's site key opens its own tenant only; the admin function admits the app's admins and the tenant's members.
+
+- **`AIDefinition.name`:** the name agents and the OpenAPI document show; the bot's id without it.
+
+- **A guest reads through the API in one call:** a read-only capability no longer needs a `contextId` (from `POST <ai>/list`) outside a chat. A guest's writing call still does.
+
+### Patch Changes
+
+- **`answer` no longer stops mid-sentence:** current models think before they write, inside the same token limit, so 400 tokens cut the reply. The default ceiling is 2000 (the prompt keeps replies short), and `anthropicChatLLM` throws on a reply cut at the limit in place of returning half of it.
+- **An AI idempotency key belongs to its bot:** two bots of one database no longer share one. A key in flight while the function is redeployed is not replayed.
+
+## 0.5.1
+
+### Breaking Changes
+
+- **`offeredOn` says where a capability is offered** (owner 2026-12-17: the greetings were published in llms.txt, the API and MCP): a list of `chat` (typed text), `button`, `api` (`describe`, OpenAPI) and `mcp` (any agent), checked with `when` in one gate. Each built-in has its default, so an app writes only its exceptions: `greeting`, `goodbye`, `thanks` and `joke` are `chat` (no longer in OpenAPI, MCP or llms.txt, refused to an agent, no longer a button); the `contact` form, `rate` and `history` are `button`; browser capabilities are `chat` and `button`; entity `get` and `update` are `api` and `mcp`; the rest is offered everywhere. Migration: `api: true` → `offeredOn: ['api', 'mcp']`; `chatOnly: true` → `offeredOn: ['button']`; `personOnly: true` → `offeredOn: ['chat', 'button', 'api']`; in `defineCapability({ tables })`, `chat: true` → nothing, `chat: false` → `offeredOn: ['api', 'mcp']`. `entityCapabilities` options do not change.
+
+- **An agent calling a capability not offered on `mcp`** gets « Unknown tool » on MCP and 403 on HTTP, in place of the `capability.personOnly.refused` issue. The admin operations `approve` and `refuse` keep it.
+
+- **`describeTools(ai, caller, texts, place, disabled?)`, `unitAllowed` and `capabilityAllowed(…, places, settings, facts)`** take the place they answer for. `botCapabilities` rows carry `offeredOn` in place of `api` and `chatOnly`; a broken button of `botScript` is `button` in place of `api`. Migration: deploy the `ai` and `ai-admin` functions with the console, on the same version.
+
 ## 0.5.0
 
 ### Minor Changes

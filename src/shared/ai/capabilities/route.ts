@@ -3,11 +3,10 @@
 /**
  * @fileoverview `ai/route`: what a visitor's typed text means
  * @description ONE Jev `choice` question per typed text. The candidates are the capabilities the
- * caller may use now that have a description (disabled or `when` false: never a candidate; no
- * description: reachable by button only; an `api` capability, API and MCP only, and the chat's
- * own, `chatOnly` (the hand-over `contact` is a button only): never), each meaning its
+ * caller may use now in the `chat` (`unitAllowed`: `offeredOn`, the editor's switch, `when`) that
+ * have a description (none: typed text never reaches it), each meaning its
  * description in the request language; a capability over tables (the entity verbs `browse`,
- * `search`) is one candidate per table the chat offers (`chat`) and the caller may use, id
+ * `search`) is one candidate per table it is offered on in the chat and the caller may use, id
  * `"<verb>.<table>"`, meaning `capability.<verb>.<table>.description`; plus three internal
  * criteria: off-topic, gibberish, abuse. Jev only picks, it never writes. The router never runs
  * what it picks: the store decides (a browser capability is a button only), starting a table's
@@ -312,17 +311,14 @@ export async function routeText<P>(
   const criteria: Record<string, string> = {};
   /** What each candidate id starts: a capability, with a table's arguments. */
   const targets = new Map<string, { name: string; arguments?: { table: string } }>();
-  for (const cap of ai.capabilities) {
-    if (cap.api || cap.spec.chatOnly) continue;
+  for (const cap of ai.capabilities)
     for (const unit of capabilityUnits(cap)) {
-      if (unit.table !== null && !cap.spec.tables![unit.table]!.chat) continue;
       const meaning =
         texts.find(`capability.${unit.name}.description`) ?? (unit.table === null ? cap.spec.description : undefined);
-      if (!meaning || !(await unitAllowed(unit, settings, facts))) continue;
+      if (!meaning || !(await unitAllowed(unit, ['chat'], settings, facts))) continue;
       criteria[unit.name] = meaning;
       targets.set(unit.name, { name: cap.name, ...(unit.table !== null ? { arguments: { table: unit.table } } : {}) });
     }
-  }
   Object.assign(criteria, INTERNAL_CRITERIA);
   routeDebug.candidates = Object.keys(criteria);
 

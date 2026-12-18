@@ -4,7 +4,7 @@
  * @fileoverview The model call of the `answer` built-in through Anthropic
  * @description `anthropicChatLLM`: Anthropic `messages.create`, the key read per call (a missing
  * secret fails that call, never the cold start), no SDK retry (a retry is a second paid call: the
- * caller decides).
+ * caller decides). A reply cut at the token limit throws: half a sentence is never an answer.
  *
  * @version 0.1.0
  * @since 0.3.3
@@ -18,6 +18,12 @@ import { getEnv } from '../baseFunction.js';
 
 /** Environment variable holding the Anthropic key (server only). */
 export const ANTHROPIC_API_KEY_ENV = 'ANTHROPIC_API_KEY';
+
+/**
+ * Environment variable of the Anthropic workspace, for a key that is tied to none: Anthropic then
+ * wants the workspace on every call. Unset: the key's own workspace.
+ */
+export const ANTHROPIC_WORKSPACE_ID_ENV = 'ANTHROPIC_WORKSPACE_ID';
 
 /**
  * The `answer` built-in's model call through Anthropic `messages.create`.
@@ -39,11 +45,21 @@ export function anthropicChatLLM(
 ): AnswerLLM {
   let client: Anthropic | null = null;
   return async ({ model, system, text, maxTokens, signal }) => {
-    client ??= new Anthropic({ apiKey: apiKey(), maxRetries: 0 });
+    if (!client) {
+      const workspace = getEnv(ANTHROPIC_WORKSPACE_ID_ENV);
+      client = new Anthropic({
+        apiKey: apiKey(),
+        maxRetries: 0,
+        ...(workspace ? { defaultHeaders: { 'anthropic-workspace-id': workspace } } : {}),
+      });
+    }
     const response = await client.messages.create(
       { model, max_tokens: maxTokens, system, messages: [{ role: 'user', content: text }] },
       { signal }
     );
+    if (response.stop_reason === 'max_tokens') {
+      throw new Error(`The model reply was cut at ${maxTokens} tokens`);
+    }
     const block = response.content.find((part) => part.type === 'text');
     if (!block || block.type !== 'text') throw new Error('No text in the model reply');
     return { text: block.text.trim() };

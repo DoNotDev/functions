@@ -300,12 +300,25 @@ describe('runCapability', () => {
       status: 400,
       body: { code: 'idempotency-key-missing' },
     });
-    // a guest is known by its context alone: none, no call
+    // a guest is known by its context alone: without one it writes nothing
     expect(await run(outside({ identity: { sub: null } }))).toMatchObject({
       status: 403,
       body: { code: 'permission-denied' },
     });
     expect(problemHandler).toHaveBeenCalledTimes(1);
+  });
+
+  it('outside a chat, a guest reads in one call; no turn logged', async () => {
+    const price = defineCapability({
+      name: 'price',
+      inputSchema: v.object({}),
+      outputSchema: v.object({ text: v.string() }),
+      annotations: { readOnlyHint: true },
+      handler: async () => ({ resultType: 'complete' as const, structuredContent: { text: '25 €' } }),
+    });
+    const read = { name: 'price', body: { language: 'fr', arguments: {} }, idempotencyKey: null, identity: { sub: null }, channel: 'http' as const };
+    expect(await run(read, registry([problem, price]))).toMatchObject({ status: 200, body: { structuredContent: { text: '25 €' } } });
+    expect(stores.log).toHaveLength(0);
   });
 
   it('a writing capability without key, or with a key over 255: 400', async () => {

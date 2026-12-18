@@ -54,6 +54,7 @@ import type {
 } from '../../shared/ai/capabilities/stores.js';
 import { sha256Base64Url } from '../../shared/ai/capabilities/files.js';
 import type { PageRequest } from '../../shared/ai/capabilities/paging.js';
+import type { IdempotencyKeys, IdempotencyScope } from '../../shared/idempotency/index.js';
 import { postgresIdempotencyKeys } from '../../shared/idempotency/postgres.js';
 
 const UUID = new RegExp(UUID_PATTERN);
@@ -252,6 +253,17 @@ function isNotFound(error: { message: string }): boolean {
 function check<T>(what: string, result: { data: T; error: { message: string } | null }): T {
   if (result.error) throw new Error(`[ai] ${what} failed: ${result.error.message}`);
   return result.data;
+}
+
+/** The framework's idempotency keys, one namespace per bot: a key used on one bot is free on another. */
+function botIdempotencyKeys(admin: SupabaseClient, bot: string): IdempotencyKeys {
+  const keys = postgresIdempotencyKeys(admin);
+  const ofBot = (scope: IdempotencyScope): IdempotencyScope => ({ ...scope, operation: `${bot}/${scope.operation}` });
+  return {
+    begin: (scope, fingerprint, retentionMs) => keys.begin(ofBot(scope), fingerprint, retentionMs),
+    finish: (scope, owner, response) => keys.finish(ofBot(scope), owner, response),
+    release: (scope, owner) => keys.release(ofBot(scope), owner),
+  };
 }
 
 /**
@@ -464,7 +476,7 @@ export function createPostgresAIStores(admin: SupabaseClient, bot: string): AISt
         return v.parse(HandledCountSchema, marked);
       },
     },
-    idempotency: postgresIdempotencyKeys(admin),
+    idempotency: botIdempotencyKeys(admin, bot),
     tasks: {
       async create(task) {
         const row = check(

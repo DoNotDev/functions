@@ -42,6 +42,7 @@ import {
   AI_APPROVAL_SOURCES,
   AI_CAPABILITY_ORIGINS,
   AI_ENTITY_VERBS,
+  AI_PLACES,
   AI_BROKEN_TARGETS,
   AI_ENTRY_FEEDERS,
   AI_LIMITS,
@@ -186,7 +187,7 @@ function agentLowersApproval<P>(
 function brokenMessage<P>(ctx: AIAdminContext<P>, action: Action, broken: BrokenTarget): string {
   if (broken === 'capability')
     return ctx.t('capability.botSettingsPublish.unknownCapability', { name: action.name });
-  if (broken === 'api') return ctx.t('capability.botSettingsPublish.apiCapability', { name: action.name });
+  if (broken === 'button') return ctx.t('capability.botSettingsPublish.notButton', { name: action.name });
   const entry = entryOf(action);
   return entry === null
     ? ctx.t('capability.botSettingsPublish.noEntry')
@@ -254,7 +255,7 @@ const PublishOutputSchema = v.object({ publishedAt: IsoDateTime, versionId: Uuid
  * plural form of a known key is known), asks manual approval
  * of a capability that defines no `approval` (its run would throw), names a welcome variant the
  * code does not have, or holds a button whose target does not exist (a capability the app lacks,
- * a faq entry neither live nor stored) or is API and MCP only (`api`: never pressed in the chat).
+ * a faq entry neither live nor stored) or is not offered on `button` (`offeredOn`).
  * Checked here, once, for every adapter. Refused to an agent when the draft lowers an approval of
  * the published settings.
  */
@@ -663,7 +664,7 @@ const BotCapabilitiesOutputSchema = v.object({
       title: v.string(),
       description: v.nullable(v.string()),
       browser: v.boolean(),
-      api: v.boolean(),
+      offeredOn: v.array(v.picklist(AI_PLACES)),
       readOnly: v.boolean(),
       destructive: v.boolean(),
       openWorld: v.boolean(),
@@ -672,7 +673,6 @@ const BotCapabilitiesOutputSchema = v.object({
       undecided: v.array(Name),
       dependsOn: v.array(v.string()),
       conditions: v.array(v.string()),
-      chatOnly: v.boolean(),
       enabled: v.object({ draft: v.boolean(), published: v.boolean() }),
       approval: v.object({
         draft: v.picklist(AI_APPROVAL_MODES),
@@ -693,7 +693,7 @@ const BotCapabilitiesOutputSchema = v.object({
 
 /**
  * `botCapabilities`: every capability of the app (built-ins and its own, browser buttons and
- * API-only ones included: `api`), in the definition's order, one page; an entity verb is one row
+ * those the chat never offers included), in the definition's order, one page; an entity verb is one row
  * per table it is opted in on (`name` `"<verb>.<table>"`, `verb`, `table`, `tableTitle`: the
  * entity's plural; its `when`, switch, approval and use the table's), never a row of its own.
  * Each row: who wrote it (`origin`: the framework's built-ins and entity verbs, else the app's),
@@ -704,7 +704,7 @@ const BotCapabilitiesOutputSchema = v.object({
  * guessed; a persona whose set facts already make the `when` false, `can:pro` false in
  * `can:pro and orderCount > 0`, is settled, not undecided, as `whenSettledFor` answers;
  * `conditions`: those facts' conditions in words (`FactDeclaration.condition`), same order,
- * rendered as the title is), `chatOnly` (the chat window's own capability, never MCP or API),
+ * rendered as the title is), where it is offered (`offeredOn`),
  * whether it is on in the draft and the published settings, its effective approval mode
  * there (`approvalOf`) and where it comes from (the editor's setting, or the code), the code's
  * mode, and whether manual approval is possible (the capability defines `approval`), its calls
@@ -764,14 +764,13 @@ function botCapabilities<P>(optional: { canReply: boolean; canSyncFaq: boolean }
               description:
                 (table === null ? card.description : texts.find(`capability.${unit.name}.description`)) ?? null,
               browser: cap.browser,
-              api: cap.api,
+              offeredOn: [...unit.offeredOn],
               readOnly: annotations.readOnlyHint,
               destructive: annotations.destructiveHint,
               openWorld: annotations.openWorldHint,
               when: when ? describeWhen(when) : null,
               ...audiences,
               conditions: audiences.dependsOn.map((fact) => texts.t(factCondition(ctx, fact))),
-              chatOnly: cap.spec.chatOnly,
               enabled: { draft: !off(draft), published: !off(published) },
               approval: {
                 draft: inDraft.mode,
@@ -1022,7 +1021,7 @@ const BotScriptOutputSchema = v.object({
  * `crawl`); `editable`: an editor entry (the crawl's is its feeder's). An entry no button reaches
  * is no problem: typed questions reach every entry. Checks: `brokenButtons` (a target
  * that does not exist, in any layer: a capability the app lacks, a faq entry neither live nor
- * stored; or an API-only capability, `api`, never pressed in the chat), `unknownWelcome` (an override of a variant the code no longer has: never applied).
+ * stored; or a capability not offered on `button`), `unknownWelcome` (an override of a variant the code no longer has: never applied).
  * Labels are rendered through the draft's texts. Edits are the draft's (`ai_bots`: `welcome`,
  * `scope`) and the faq entries' (`ai_faq_entries`), through their generated CRUD; the paths of the
  * code live in the app's server code, hence an operation.

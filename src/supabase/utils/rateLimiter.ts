@@ -10,9 +10,9 @@
  * effectively bypassing the rate limit under load. The PostgreSQL function executes as a
  * single atomic transaction, eliminating the race.
  *
- * **Required migration:**
- * Deploy `RATE_LIMIT_CHECK_SQL` to your Supabase project before using this function.
- * Run: `supabase migration new rate_limit_check` then paste the SQL into the file.
+ * **Required SQL:**
+ * `RATE_LIMIT_CHECK_SQL` (`./rateLimitSql.ts`). `dn deploy` applies it from the installed
+ * package; there is no migration to write.
  *
  * **Fail behaviour:**
  * On RPC error or unexpected failure, this function FAILS CLOSED (blocks the request).
@@ -32,100 +32,7 @@ import type {
 
 export type { RateLimitConfig, RateLimitResult };
 
-/**
- * PostgreSQL function required for atomic rate limiting.
- * Deploy this SQL to your Supabase project via a migration.
- *
- * The function uses `INSERT … ON CONFLICT DO UPDATE` which executes as a single
- * atomic statement — no TOCTOU race between SELECT and UPDATE.
- *
- * @example
- * ```bash
- * supabase migration new rate_limit_check
- * # Paste RATE_LIMIT_CHECK_SQL into the generated migration file
- * supabase db push
- * ```
- */
-export const RATE_LIMIT_CHECK_SQL = `
--- Required table (create once if not already present)
-CREATE TABLE IF NOT EXISTS public.rate_limits (
-  key          TEXT PRIMARY KEY,
-  attempts     INT           NOT NULL DEFAULT 0,
-  window_start TIMESTAMPTZ   NOT NULL DEFAULT now(),
-  block_until  TIMESTAMPTZ,
-  last_updated TIMESTAMPTZ   NOT NULL DEFAULT now()
-);
-
--- Required atomic rate-limit function
-CREATE OR REPLACE FUNCTION public.rate_limit_check(
-  p_key              TEXT,
-  p_max_attempts     INT,
-  p_window_ms        BIGINT,
-  p_block_duration_ms BIGINT
-)
-RETURNS jsonb
-LANGUAGE plpgsql
-SECURITY DEFINER
-AS $$
-DECLARE
-  v_now             TIMESTAMPTZ := clock_timestamp();
-  v_window_interval INTERVAL    := (p_window_ms || ' milliseconds')::INTERVAL;
-  v_block_interval  INTERVAL    := (p_block_duration_ms || ' milliseconds')::INTERVAL;
-  v_row             public.rate_limits%ROWTYPE;
-BEGIN
-  -- Single atomic upsert: INSERT on first call, conditional UPDATE thereafter.
-  -- No separate SELECT → eliminates the TOCTOU race of the previous implementation.
-  INSERT INTO public.rate_limits (key, attempts, window_start, block_until, last_updated)
-  VALUES (p_key, 1, v_now, NULL, v_now)
-  ON CONFLICT (key) DO UPDATE SET
-    window_start = CASE
-      WHEN rate_limits.window_start + v_window_interval <= v_now THEN v_now
-      ELSE rate_limits.window_start
-    END,
-    attempts = CASE
-      -- Currently blocked: do not increment (request will be rejected below)
-      WHEN rate_limits.block_until IS NOT NULL AND v_now < rate_limits.block_until
-        THEN rate_limits.attempts
-      -- Window expired: reset counter
-      WHEN rate_limits.window_start + v_window_interval <= v_now
-        THEN 1
-      -- Within window: increment
-      ELSE rate_limits.attempts + 1
-    END,
-    block_until = CASE
-      -- Preserve existing block
-      WHEN rate_limits.block_until IS NOT NULL AND v_now < rate_limits.block_until
-        THEN rate_limits.block_until
-      -- Window just reset — no block
-      WHEN rate_limits.window_start + v_window_interval <= v_now
-        THEN NULL
-      -- Threshold just exceeded — apply block
-      WHEN rate_limits.attempts + 1 > p_max_attempts
-        THEN v_now + v_block_interval
-      ELSE NULL
-    END,
-    last_updated = v_now
-  RETURNING * INTO v_row;
-
-  -- Blocked?
-  IF v_row.block_until IS NOT NULL AND v_now < v_row.block_until THEN
-    RETURN jsonb_build_object(
-      'allowed',                   false,
-      'remaining',                 0,
-      'reset_at_epoch_ms',         EXTRACT(EPOCH FROM v_row.block_until)::BIGINT * 1000,
-      'block_remaining_seconds',   CEIL(EXTRACT(EPOCH FROM (v_row.block_until - v_now)))::INT
-    );
-  END IF;
-
-  RETURN jsonb_build_object(
-    'allowed',                 true,
-    'remaining',               GREATEST(0, p_max_attempts - v_row.attempts),
-    'reset_at_epoch_ms',       EXTRACT(EPOCH FROM (v_row.window_start + v_window_interval))::BIGINT * 1000,
-    'block_remaining_seconds', NULL
-  );
-END;
-$$;
-`;
+export { RATE_LIMIT_CHECK_SQL } from './rateLimitSql.js';
 
 /**
  * Default rate limits (same as Firebase equivalent).
@@ -168,7 +75,7 @@ interface RpcResult {
 
 /**
  * Atomically check and increment a rate limit counter using the `rate_limit_check`
- * PostgreSQL function. Requires the function to be deployed (see `RATE_LIMIT_CHECK_SQL`).
+ * PostgreSQL function. Requires `RATE_LIMIT_CHECK_SQL`, which `dn deploy` applies.
  *
  * **Fail behaviour:** FAILS CLOSED on any error — a broken rate limiter must not
  * allow unlimited access. Log the error and alert your team; do not suppress it.
@@ -209,7 +116,7 @@ export async function checkRateLimitWithPostgres(
       if (isNotFound) {
         console.error(
           '[rateLimit] rate_limit_check function not found. ' +
-            'Deploy the required SQL migration (see RATE_LIMIT_CHECK_SQL).',
+            'Run dn deploy: it applies the framework server SQL (RATE_LIMIT_CHECK_SQL).',
           error.message
         );
       } else {

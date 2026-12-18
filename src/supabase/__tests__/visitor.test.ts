@@ -10,7 +10,7 @@ import { SITE_KEY_HEADER, VISITOR_ID_HEADER, visitorOf, visitorSession } from '.
 
 const VISITOR = '0b0e4a5e-1c2d-4e3f-8a9b-0c1d2e3f4a5b';
 const LIMIT = { maxAttempts: 50, windowMs: 60_000, blockDurationMs: 60_000 };
-const resolveSiteKey = vi.fn(async (key: string) => (key === 'site-a' ? 'tenant-a' : null));
+const resolveSiteKey = vi.fn(async (key: string, _origin: string | null) => (key === 'site-a' ? 'tenant-a' : null));
 const options = { resolveSiteKey, rateLimit: LIMIT };
 
 describe('visitorOf', () => {
@@ -23,6 +23,13 @@ describe('visitorOf', () => {
   it("a known key: a visitor of its tenant, with the widget's id", async () => {
     const headers = new Headers({ [SITE_KEY_HEADER]: ' site-a ', [VISITOR_ID_HEADER]: VISITOR });
     expect(await visitorOf(headers, options)).toEqual(visitorSession('tenant-a', VISITOR));
+  });
+
+  it("the lookup gets the page's origin, null without one", async () => {
+    resolveSiteKey.mockClear();
+    await visitorOf(new Headers({ [SITE_KEY_HEADER]: 'site-a', origin: 'https://shop.example' }), options);
+    await visitorOf(new Headers({ [SITE_KEY_HEADER]: 'site-a' }), options);
+    expect(resolveSiteKey.mock.calls).toEqual([['site-a', 'https://shop.example'], ['site-a', null]]);
   });
 
   it('a malformed visitor id is replaced by a new one', async () => {

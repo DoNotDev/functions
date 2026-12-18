@@ -12,6 +12,8 @@
  *   (`unavailable`, nothing written). An entity with per-row fields (`<table>__private`) has no
  *   bulk: its rows are written one by one (`create_`, `update_`). The deleted rows' files are
  *   removed after the transaction, as the caller (`removeDeletedRowFiles`: a failure is logged).
+ *   `crud_bulk` is `CRUD_BULK_SQL` (`./bulkSql.ts`), applied by `dn deploy` with the rest of the
+ *   framework server SQL.
  *
  * @version 0.3.0
  * @since 0.6.0

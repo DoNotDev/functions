@@ -33,7 +33,7 @@ function getEnvOrThrow(key: string): string {
 
 /**
  * Create a Supabase Edge Function handler for Stripe webhooks.
- * Requires the `webhook_events` migration (see `WEBHOOK_EVENTS_SQL`).
+ * Requires `WEBHOOK_EVENTS_SQL` (`dn deploy` applies it).
  * Deploy with JWT verification disabled for this function: Stripe authenticates
  * with its signature, not a Supabase JWT.
  * Any failure answers non-2xx so Stripe retries the event.

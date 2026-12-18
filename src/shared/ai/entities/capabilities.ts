@@ -20,7 +20,7 @@
  *     `empty.actions` as buttons);
  *   - `get` {table, id}: one row as a card; `update` {table, id, fields}: changes some editable
  *     fields of one row (a write: an idempotency key, the table's approval), the row as a card.
- *     Both API and MCP only (`api`).
+ *     Both API and MCP only (`offeredOn: ['api', 'mcp']`).
  * A table's 1:1 extensions (`extend`, the `EntityExtensions` contract `EntityList` takes: e.g.
  * products → product_offers by `productId`, `where: { isDefault: true }`) are read once per
  * extension per call, through the port with the caller's rules (`field in ids` and its `where`),
@@ -68,6 +68,7 @@ import {
 } from '@donotdev/core/server';
 import type {
   AIEntityVerb,
+  AIPlace,
   AnyEntity,
   CapabilityCaller,
   CapabilityAnnotations,
@@ -470,6 +471,9 @@ function tableField(names: readonly string[]) {
 /** The verbs the chat offers on a table without `chat`. */
 export const ENTITY_CHAT_DEFAULT = ['browse', 'search'] as const;
 
+/** Where `get` and `update` are offered, and `browse` / `search` on a table whose `chat` leaves them out. */
+const OUT_OF_CHAT = ['api', 'mcp'] as const satisfies readonly AIPlace[];
+
 /** The gates of a verb's tables (`CapabilityDefinition.tables`): the chat offers the verb where the table lists it. */
 function gatesOf<P>(
   tables: readonly Table<P>[],
@@ -481,7 +485,7 @@ function gatesOf<P>(
       t.name,
       {
         when: t.options.when,
-        chat: (t.options.chat ?? ENTITY_CHAT_DEFAULT).some((offered) => offered === verb),
+        ...((t.options.chat ?? ENTITY_CHAT_DEFAULT).some((offered) => offered === verb) ? {} : { offeredOn: OUT_OF_CHAT }),
         ...(t.options.card ? { actions: t.options.card.actions } : {}),
         ...(approval?.[t.name] ? { approval: approval[t.name] } : {}),
       },
@@ -705,7 +709,7 @@ function getCapability<P>(tables: readonly Table<P>[], o: EntityCapabilitiesOpti
   return defineCapability({
     name: 'get',
     framework: true,
-    api: true,
+    offeredOn: OUT_OF_CHAT,
     tables: gatesOf(tables, 'get'),
     inputSchema: v.object({ table: tableField(tables.map((t) => t.name)), id: IdSchema }),
     outputSchema: v.object({ cards: cardsSchema(tables) }),
@@ -728,7 +732,7 @@ function updateCapability<P>(tables: readonly Table<P>[], o: EntityCapabilitiesO
   return defineCapability({
     name: 'update',
     framework: true,
-    api: true,
+    offeredOn: OUT_OF_CHAT,
     tables: gatesOf(tables, 'update', o.approval),
     inputSchema: v.object({
       table: tableField(tables.map((t) => t.name)),

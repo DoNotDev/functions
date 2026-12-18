@@ -2,11 +2,10 @@
 // The MCP wrapper as an OAuth 2.1 resource server: protected-resource metadata (no scopes); no
 // token or one verifyToken rejects → 401 + WWW-Authenticate resource_metadata; an agent has
 // exactly its user's can() (tools/list and tools/call, no 403); tools/list without browser
-// capabilities nor when-false ones nor person-only ones (refused on tools/call too) nor the chat
-// window's own (`chatOnly`: an unknown tool); the
-// idempotency key from _meta; the agent logged as actor, none for the user's own token; rate
+// capabilities nor when-false ones nor those not offered on mcp (`offeredOn`: an unknown tool on
+// tools/call); the idempotency key from _meta; the agent logged as actor, none for the user's own token; rate
 // limits; notifications; every call runs on the mcp channel and never in test mode; the
-// platform (the agent's user and role) is built per call. An API-only capability (`api`) is a
+// platform (the agent's user and role) is built per call. A capability kept out of the chat is a
 // tool: listed when its when holds, a missing field a tool error (never input_required), a
 // manual approval a task the agent cannot settle. server/discover (2026-07-28) and the revision named in _meta (-32022).
 // File arguments (io.modelcontextprotocol/files): the extension is declared; a call with files from
@@ -64,7 +63,7 @@ const options = (): McpOptions<unknown> => ({
   allow,
 });
 
-const rpc = (token: string | null, method: string, params?: Record<string, unknown>, id: number | null = 1) =>
+const rpc = (token: string | null, method: string, params?: Record<string, unknown>, id: number | null = 1, guests = false) =>
   handleMcp(
     {
       method: 'POST',
@@ -72,7 +71,7 @@ const rpc = (token: string | null, method: string, params?: Record<string, unkno
       headers: new Headers(token ? { authorization: `Bearer ${token}` } : {}),
       body: { jsonrpc: '2.0', ...(id === null ? {} : { id }), method, ...(params ? { params } : {}) },
     },
-    options()
+    { ...options(), guests }
   );
 
 describe('handleMcp', () => {
@@ -102,6 +101,22 @@ describe('handleMcp', () => {
     expect(forged.status).toBe(401);
     expect(forged.headers?.['WWW-Authenticate']).toBe(`Bearer error="invalid_token", resource_metadata="${METADATA}"`);
     expect(allow).not.toHaveBeenCalled();
+  });
+
+  it("open to guests: no token is a guest with a guest's tools, a refused token still a 401", async () => {
+    const names = async (token: string | null) =>
+      ((await rpc(token, 'tools/list', undefined, 1, true)).body as { result: { tools: { name: string }[] } }).result.tools.map((t) => t.name);
+    const guest = await names(null);
+    const member = await names('full');
+    expect(guest.length).toBeGreaterThan(0);
+    expect(guest.length).toBeLessThan(member.length);
+    for (const name of guest) expect(member).toContain(name);
+    // what only a member sees is refused to a guest who names it
+    expect(guest).not.toContain('problem');
+    const refused = await rpc(null, 'tools/call', { name: 'problem', arguments: { text: 'x' }, _meta: { idempotencyKey: 'k' } }, 1, true);
+    expect(refused.body).toMatchObject({ result: { isError: true, content: [{ text: 'Not allowed' }] } });
+    expect(allow).toHaveBeenCalledWith(null, 'ai-mcp', expect.anything());
+    expect((await rpc('forged', 'tools/list', undefined, 1, true)).status).toBe(401);
   });
 
   it('initialize; notifications get 202; unknown methods -32601', async () => {
@@ -248,14 +263,14 @@ describe('handleMcp', () => {
     expect((seen.mock.calls[0]![1] as { platform: unknown }).platform).toEqual({ uid: 'u1', userRole: 'admin' });
   });
 
-  it('a person-only capability: never in tools/list, refused on tools/call before its handler', async () => {
+  it('a capability offered everywhere but mcp: never in tools/list, an unknown tool on tools/call', async () => {
     const settle = vi.fn(async () => ({ resultType: 'complete' as const, structuredContent: {} }));
     const personal = defineCapability({
       name: 'settle',
       inputSchema: v.object({}),
       outputSchema: v.object({}),
       annotations: { readOnlyHint: true },
-      personOnly: true,
+      offeredOn: ['chat', 'button', 'api'],
       handler: settle,
     });
     const ai = shopAI({ capabilities: [faq, problem, orders, secret, contact, openCart, personal] });
@@ -272,19 +287,19 @@ describe('handleMcp', () => {
     const listed = ((await call('tools/list')).body as { result: { tools: { name: string }[] } }).result.tools;
     expect(listed.map((t) => t.name)).toEqual(['faq', 'problem', 'orders', 'contact']);
     expect((await call('tools/call', { name: 'settle', arguments: {} })).body).toMatchObject({
-      result: { isError: true, issues: [{ message: 'A person only' }] },
+      error: { code: -32602, message: 'Unknown tool: settle' },
     });
     expect(settle).not.toHaveBeenCalled();
   });
 
-  it("a chat-only capability (the chat window's own): never in tools/list, an unknown tool on tools/call", async () => {
+  it("a capability that is a button only: never in tools/list, an unknown tool on tools/call", async () => {
     const pressed = vi.fn(async () => ({ resultType: 'complete' as const, structuredContent: {} }));
     const windowOnly = defineCapability({
       name: 'pressed',
       inputSchema: v.object({}),
       outputSchema: v.object({}),
       annotations: { readOnlyHint: true },
-      chatOnly: true,
+      offeredOn: ['button'],
       handler: pressed,
     });
     const ai = shopAI({ capabilities: [faq, problem, orders, secret, contact, openCart, windowOnly] });
@@ -306,7 +321,7 @@ describe('handleMcp', () => {
     expect(pressed).not.toHaveBeenCalled();
   });
 
-  it('an api capability: a tool when its when holds; a missing field is a tool error; valid input waits for approval', async () => {
+  it('a capability offered on api and mcp only: a tool when its when holds; a missing field is a tool error; valid input waits for approval', async () => {
     const ai = shopAI({ capabilities: [faq, problem, orders, secret, contact, openCart, parcelLabel] });
     const call = (token: string, method: string, params?: Record<string, unknown>) =>
       handleMcp(

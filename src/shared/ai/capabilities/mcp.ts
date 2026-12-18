@@ -9,7 +9,8 @@
  * `_meta["io.modelcontextprotocol/protocolVersion"]` (2026-07-28: every request) gets
  * `UnsupportedProtocolVersionError` (-32022, HTTP 400) when this server does not speak it. Every authenticated request counts on the adapter's rate limiter. Every call goes
  * through `runCapability`, like the chatbot's. Authorization follows the MCP authorization spec:
- *   - no bearer token, or one `verifyToken` (the app's) rejects: 401 with
+ *   - no bearer token (unless the server is open to guests, `guests`: the caller is then a guest
+ *     with a guest's rights and limits), or one `verifyToken` (the app's) rejects: 401 with
  *     `WWW-Authenticate: Bearer resource_metadata="<resource>/.well-known/oauth-protected-resource"`
  *     (RFC 9728 discovery; the metadata is served at that sub-path);
  *   - no audience check (RFC 8707): the token is valid when `verifyToken` accepts it. The
@@ -22,10 +23,9 @@
  *   - caller = the user (`sub`), with the agent as actor (`act.sub` = the client id, RFC 8693)
  *     when the token names one. An agent has exactly the rights of its user: every `can:<p>`
  *     fact is the app's `can(p)` for that user; the token carries no scopes;
- *   - `tools/list` lists what this caller may call now: no browser capability, none of the
- *     chat's own (`chatOnly`: `rate`, `history`, `contact`; `tools/call` refuses them too), none
- *     disabled, none whose `when` is false (a capability over tables: on every table), none only
- *     a person may call (`personOnly`);
+ *   - `tools/list` lists what this caller may call now: only what is offered on `mcp`
+ *     (`offeredOn`; `tools/call` answers « Unknown tool » to the rest), none
+ *     disabled, none whose `when` is false (a capability over tables: on every table);
  *   - every call runs on the `mcp` channel (`AIChannel`): an agent, whatever its token, so what
  *     only a person may do (settle an approval task, lower an approval mode) is refused, and the
  *     admin's test mode is never open here.
@@ -69,10 +69,12 @@ import type {
 import { agentInstructions } from './agents.js';
 import { createFactResolver } from './caller.js';
 import { fileRefsOf } from './files.js';
+import { capabilityUnits, isOffered } from './define.js';
 import type { AIRegistry } from './define.js';
 import { describeTools } from './describe.js';
 import type { McpTool } from './describe.js';
 import { aiLimits } from './limits.js';
+import type { AILimits } from './limits.js';
 import type { AIHttpRequest, AIHttpResponse } from './dispatch.js';
 import { aiError, runCapability, textsFor } from './run.js';
 import type { CapabilityResponse, RunDeps } from './run.js';
@@ -169,8 +171,9 @@ export interface McpOptions<P> extends Omit<RunDeps<P>, 'platform' | 'spend'> {
   /**
    * The adapter's request context of an agent call, built once per request by the method that
    * needs it (`tools/list`, `tools/call`), after the rate limit: it may read the user (their role).
+   * `null`: a guest (`guests`).
    */
-  platform: (agent: AgentToken) => P | Promise<P>;
+  platform: (agent: AgentToken | null) => P | Promise<P>;
   ai: AIRegistry<P>;
   /**
    * This MCP endpoint's public URL, the one clients call: the `resource` of the metadata and its
@@ -182,11 +185,17 @@ export interface McpOptions<P> extends Omit<RunDeps<P>, 'platform' | 'spend'> {
   /** Verifies a bearer token (signature, expiry, session) and reads it; null when invalid. */
   verifyToken: (token: string) => Promise<AgentToken | null>;
   /**
-   * The adapter's rate limiter, per the agent's user (`agent.sub`): counts one call of
+   * The server is open to guests: a request without a token runs as a guest (`sub` null), with
+   * what `when` and `can` give a guest. A token, when sent, must still be valid.
+   */
+  guests?: boolean;
+  /**
+   * The adapter's rate limiter, per the agent's user (`agent.sub`; `null`: a guest, per client
+   * IP): counts one call of
    * `operation`, false over `limit`. A tool call counts on its capability's counter (`ai-<name>`, the same limit as the
    * chatbot path); `server/discover`, `initialize` and `tools/list` on `ai-mcp`.
    */
-  allow: (agent: AgentToken, operation: string, limit: ServerRateLimitConfig) => Promise<boolean>;
+  allow: (agent: AgentToken | null, operation: string, limit: ServerRateLimitConfig) => Promise<boolean>;
 }
 
 const JsonRpcRequestSchema = v.object({
@@ -279,7 +288,7 @@ export async function handleMcp<P>(req: AIHttpRequest, o: McpOptions<P>): Promis
         resource: o.resource,
         authorization_servers: o.authorizationServers,
         bearer_methods_supported: ['header'],
-        resource_name: ai.definition.bot,
+        resource_name: ai.definition.name ?? ai.definition.bot,
       },
     };
   }
@@ -288,10 +297,10 @@ export async function handleMcp<P>(req: AIHttpRequest, o: McpOptions<P>): Promis
   if (req.method !== 'POST') return { status: 405, headers: { Allow: 'POST' }, body: null };
 
   const token = getBearerToken(req.headers);
-  if (!token)
+  if (!token && !o.guests)
     return { status: 401, headers: challenge(), body: { error: 'Bearer token required', code: 'invalid_token' } };
-  const agent = await o.verifyToken(token);
-  if (!agent)
+  const agent = token ? await o.verifyToken(token) : null;
+  if (token && !agent)
     return {
       status: 401,
       headers: challenge('error="invalid_token", '),
@@ -319,15 +328,16 @@ export async function handleMcp<P>(req: AIHttpRequest, o: McpOptions<P>): Promis
     };
 
   const identity: CallerIdentity = {
-    sub: agent.sub,
-    ...(agent.clientId ? { act: { sub: agent.clientId } } : {}),
+    sub: agent?.sub ?? null,
+    ...(agent?.clientId ? { act: { sub: agent.clientId } } : {}),
   };
   const language = AI_TEXT_FALLBACK;
+  const limitOf = (limits: AILimits) => (agent ? limits.user : limits.guest);
   const limited = () => rpcError(id, -32000, 'Rate limit exceeded', 429);
   if (method !== 'tools/call' && !(await o.allow(agent, 'ai-mcp', AI_ROUTE.CHEAP_RATE_LIMIT)))
     return limited();
 
-  const serverInfo = { name: ai.definition.bot, version: '1' };
+  const serverInfo = { name: ai.definition.name ?? ai.definition.bot, version: '1' };
   // the same answer for every caller: the accounts an agent may act for and how a person gets each
   const instructions = async () => {
     const settings = await settingsFor(o.stores, ai.definition.bot, false);
@@ -364,21 +374,21 @@ export async function handleMcp<P>(req: AIHttpRequest, o: McpOptions<P>): Promis
           if (when) whenFacts(when, named);
       await facts.resolve(named);
       const texts = await textsFor(ai, language, settings, o.frameworkTexts);
-      return rpcResult(id, { resultType: 'complete', tools: describeTools(ai, facts.caller(), texts, settings.disabled, true).map(withKey) });
+      return rpcResult(id, { resultType: 'complete', tools: describeTools(ai, facts.caller(), texts, 'mcp', settings.disabled).map(withKey) });
     }
     case 'tools/call': {
       const call = v.safeParse(ToolCallParamsSchema, params);
       if (!call.success) return rpcError(id, -32602, 'Invalid params');
       const { name, arguments: args, requestState, _meta: meta } = call.output;
       const cap = ai.get(name);
-      if (!cap || cap.browser || cap.spec.chatOnly) return rpcError(id, -32602, `Unknown tool: ${name}`);
+      if (!cap || !capabilityUnits(cap).some((unit) => isOffered(unit, ['mcp']))) return rpcError(id, -32602, `Unknown tool: ${name}`);
       // files go up before the call runs: a client that cannot upload them gets -32021
       const sendsFiles = cap.spec.files !== undefined && fileRefsOf(cap.spec.files.fields, args ?? {}).length > 0;
       if (sendsFiles && !meta?.[CLIENT_CAPABILITIES_META]?.extensions?.[AI_FILES_EXTENSION])
         return rpcError(id, -32021, 'Missing required client capability', 400, undefined, {
           requiredCapabilities: { extensions: { [AI_FILES_EXTENSION]: { upload: {} } } },
         });
-      if (!(await o.allow(agent, `ai-${name}`, aiLimits(ai, name).user))) return limited();
+      if (!(await o.allow(agent, `ai-${name}`, limitOf(aiLimits(ai, name))))) return limited();
 
       // a writing tool's key argument is the envelope's, never the capability's input
       const writing = !cap.spec.annotations.readOnlyHint;
@@ -396,7 +406,7 @@ export async function handleMcp<P>(req: AIHttpRequest, o: McpOptions<P>): Promis
           identity,
           channel: 'mcp',
         },
-        { ...o, platform: await o.platform(agent), spend: (operation, limits) => o.allow(agent, operation, limits.user) }
+        { ...o, platform: await o.platform(agent), spend: (operation, limits) => o.allow(agent, operation, limitOf(limits)) }
       );
       if (response.status === 400 || response.status === 404)
         return rpcError(id, -32602, response.body.error);

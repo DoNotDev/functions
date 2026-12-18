@@ -5,7 +5,8 @@
  * @description The small talk a visitor types. Each is a read-only capability without input whose
  * whole answer is one text, `capability.<name>.reply`, rendered on the server in the visitor's
  * language (framework text, app `messages`, editor overrides). Jev routes typed text to them with
- * `capability.<name>.description`. No Jev or model call: the cheap rate limit applies.
+ * `capability.<name>.description`. Offered on `chat` only: a reply to typed words is nothing an
+ * API client, an agent or a button calls. No Jev or model call: the cheap rate limit applies.
  *
  * @version 0.1.0
  * @since 0.5.0
@@ -29,6 +30,7 @@ function textReply<P>(name: string, o: ReplyOptions): Capability<P> {
   return defineCapability({
     framework: true,
     name,
+    offeredOn: ['chat'],
     when: o.when,
     inputSchema: v.object({}),
     outputSchema: TextOutputSchema,

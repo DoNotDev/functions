@@ -1,6 +1,6 @@
 {
   "name": "@donotdev/functions",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": false,
   "description": "Backend functions for DoNotDev Framework - Firebase, Vercel, and platform-agnostic implementations for auth, billing, CRUD, and OAuth",
   "main": "./lib/firebase/index.js",
@@ -37,6 +37,11 @@
       "types": "./src/supabase/index.ts",
       "import": "./src/supabase/index.ts",
       "default": "./src/supabase/index.ts"
+    },
+    "./supabase/sql": {
+      "types": "./src/supabase/sql.ts",
+      "import": "./src/supabase/sql.ts",
+      "default": "./src/supabase/sql.ts"
     }
   },
   "type": "module",

@@ -143,14 +143,19 @@ export function aiOperation<P>(
  * @param ai - The AI registry
  * @param op - A GET operation ({@link aiOperation})
  * @param deps - Stores (published settings), framework texts, the base URL the `ai` function is
- *   served under (OpenAPI `servers`), the MCP server's public URL (`mcp.resource`; null: the
+ *   served under (OpenAPI `servers`), its path there (`basePath`: `ai`, or a tenant's
+ *   `ai/<tenantId>`), the MCP server's public URL (`mcp.resource`; null: the
  *   function has no MCP server)
  * @returns Status and JSON body
  */
 export async function describeAI<P>(
   ai: AIRegistry<P>,
   op: Extract<AIOperation, { kind: 'get' }>,
-  deps: Pick<ListDeps<P>, 'stores' | 'frameworkTexts'> & { serverUrl: string; mcpResource: string | null }
+  deps: Pick<ListDeps<P>, 'stores' | 'frameworkTexts'> & {
+    serverUrl: string;
+    basePath: string;
+    mcpResource: string | null;
+  }
 ): Promise<AIHttpResponse> {
   const language = v.safeParse(AILanguageSchema, op.query.get('language') ?? AI_TEXT_FALLBACK);
   if (!language.success) return aiError(ERROR_CODES.INVALID_ARGUMENT, 'Invalid language');
@@ -158,9 +163,9 @@ export async function describeAI<P>(
   const texts = await textsFor(ai, language.output, settings, deps.frameworkTexts);
   switch (op.name) {
     case 'describe':
-      return { status: 200, body: { tools: describeTools(ai, null, texts, settings.disabled) } };
+      return { status: 200, body: { tools: describeTools(ai, null, texts, 'api', settings.disabled) } };
     case 'openapi':
-      return { status: 200, body: toOpenApi(ai, { serverUrl: deps.serverUrl, texts }) };
+      return { status: 200, body: toOpenApi(ai, { serverUrl: deps.serverUrl, basePath: deps.basePath, texts }) };
     case 'agents':
       if (deps.mcpResource === null) return aiError(ERROR_CODES.NOT_FOUND, 'Unknown path');
       return { status: 200, body: agentsSummary(ai, texts, settings.disabled, deps.mcpResource) };

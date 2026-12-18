@@ -51,6 +51,7 @@ import {
   AI_ROUTE,
   ERROR_CODES,
   getClientIp,
+  GUEST_UID,
   JEV,
   rateLimitKey,
 } from '@donotdev/core/server';
@@ -84,8 +85,9 @@ import {
   readJsonBody,
 } from '../baseFunction.js';
 import type { SupabaseHandlerContext } from '../baseFunction.js';
-import { asCaller, verifyAccessToken } from '../caller.js';
+import { asCaller, GUEST_SESSION, verifyAccessToken } from '../caller.js';
 import { createAdminClient } from '../serviceClient.js';
+import { visitorSession } from '../visitor.js';
 import type { VisitorOptions } from '../visitor.js';
 import { checkRateLimitWithPostgres, isRateLimitBlocked } from '../utils/rateLimiter.js';
 import { createPostgresAIStores } from './postgresStores.js';
@@ -103,6 +105,13 @@ export interface AIFunctionOptions {
   /** Jev client, injectable for tests. Default `callJev`. */
   call?: ChatRouteJev['call'];
   /**
+   * The API's public address, when the app's host serves it under its own (e.g.
+   * `https://shop.example/api`, rewritten to `<SUPABASE_URL>/functions/v1/ai`, or a tenant's
+   * `ai/<tenantId>`): the server of `ai/openapi.json`, whose paths are then `/<capability>`.
+   * Absent: the document names the function's own address.
+   */
+  api?: { server: string };
+  /**
    * The MCP wrapper (`ai/mcp`). Absent: `ai/mcp` answers 404. `resource` is enough with the
    * project's Supabase Auth as the authorization server (its OAuth 2.1 server on).
    */
@@ -119,6 +128,12 @@ export interface AIFunctionOptions {
     authorizationServers?: readonly string[];
     /** The token check. Default: {@link supabaseAgentToken} (a Supabase Auth token). */
     verifyToken?: (token: string) => Promise<AgentToken | null>;
+    /**
+     * Open to agents without an account (e.g. a shop's customers): a request without a token runs
+     * as a guest, on a tenant's server (`createTenantAIFunction`) as a visitor of that tenant,
+     * counted per client IP at the guest limits. `when` and `can` decide what a guest may call.
+     */
+    guests?: boolean;
   };
 }
 
@@ -255,8 +270,8 @@ function write(response: AIHttpResponse): Response {
 
 /**
  * Creates the `ai` Edge Function: every endpoint of the app's AI behind one function (see the
- * file header). Needs the `ai_*` entities' SQL (`@donotdev/ai/entities`) and the limiter's
- * migration, like every framework function. Secret: `TYPESAFE_API_KEY` (Jev, for `ai/route`).
+ * file header). Needs the `ai_*` entities' SQL (`@donotdev/ai/entities`) and the framework server
+ * SQL (limiter; `dn deploy` applies it), like every framework function. Secret: `TYPESAFE_API_KEY` (Jev, for `ai/route`).
  *
  * @param options - The app's AI, an optional Jev client, the MCP wrapper's token check
  * @returns `(req: Request) => Promise<Response>` for `Deno.serve`
@@ -272,7 +287,33 @@ function write(response: AIHttpResponse): Response {
  * ```
  */
 export function createAIFunction(options: AIFunctionOptions): (req: Request) => Promise<Response> {
+  return serveAI(options, null);
+}
+
+/** A caller without a session, for the rate limits: its client IP. */
+const clientOf = (req: Request): RequestCaller => ({ kind: 'guest', ip: getClientIp(req.headers) });
+
+/** The visitors of one tenant: a site key of another tenant is an unknown key here. */
+function visitorsOfTenant(visitors: VisitorOptions, tenantId: string): VisitorOptions {
+  return {
+    ...visitors,
+    resolveSiteKey: async (siteKey, origin) => ((await visitors.resolveSiteKey(siteKey, origin)) === tenantId ? tenantId : null),
+  };
+}
+
+/**
+ * The `ai` function of one set of capabilities: the app's own ({@link createAIFunction}), or a
+ * tenant's (`createTenantAIFunction`, served under `ai/<tenantId>`). Not exported by the package.
+ *
+ * @param options - The set's options
+ * @param tenantId - The tenant the set belongs to, or null for the app's own
+ * @returns The request handler, on paths without the tenant (`ai/<operation>`)
+ */
+export function serveAI(options: AIFunctionOptions, tenantId: string | null): (req: Request) => Promise<Response> {
   const { ai } = options;
+  const basePath = tenantId === null ? AI_ROUTE.FUNCTION : `${AI_ROUTE.FUNCTION}/${tenantId}`;
+  const visitors =
+    options.visitors && tenantId !== null ? visitorsOfTenant(options.visitors, tenantId) : options.visitors;
   const jev = aiJev(ai, options.call);
   // one handler per POST path: each its own rate-limit counter and limits
   const handlers = new Map<string, (req: Request) => Promise<Response>>();
@@ -289,8 +330,7 @@ export function createAIFunction(options: AIFunctionOptions): (req: Request) => 
   ): Promise<Response> => {
     try {
       const supabaseAdmin = createAdminClient();
-      const client: RequestCaller = { kind: 'guest', ip: getClientIp(req.headers) };
-      const limited = await rateLimitCaller(supabaseAdmin, operation, client, AI_ROUTE.CHEAP_RATE_LIMIT);
+      const limited = await rateLimitCaller(supabaseAdmin, operation, clientOf(req), AI_ROUTE.CHEAP_RATE_LIMIT);
       if (limited) return limited;
       const read = req.method === 'POST' ? await readJsonBody(req) : { body: null };
       if (!read) return bodyTooLarge();
@@ -314,17 +354,33 @@ export function createAIFunction(options: AIFunctionOptions): (req: Request) => 
           resource: o.resource,
           authorizationServers: o.authorizationServers ?? [`${getEnv('SUPABASE_URL')}/auth/v1`],
           verifyToken: o.verifyToken ?? supabaseAgentToken,
+          guests: o.guests ?? false,
           stores: createPostgresAIStores(supabaseAdmin, ai.definition.bot),
           frameworkTexts: aiFrameworkTexts,
           jev,
           allow: async (agent, operation, limit) => {
-            const key = rateLimitKey(operation, { kind: 'user', uid: agent.sub });
+            const key = rateLimitKey(operation, agent ? { kind: 'user', uid: agent.sub } : clientOf(req));
             return (await checkRateLimitWithPostgres(supabaseAdmin, key, limit)).allowed;
           },
           // the agent has exactly its user's rights: the user read once per call (role, effective
           // tier), and its database client acts as that user (`asCaller`: the database decides);
           // the minted token keeps the agent's OAuth client (`client_id`: audit, attribution)
           platform: async (agent): Promise<SupabaseHandlerContext> => {
+            if (!agent) {
+              // no account: the tenant's public rows on a tenant's server, else the guest's
+              const session = tenantId === null ? GUEST_SESSION : visitorSession(tenantId, crypto.randomUUID());
+              const db = asCaller(session);
+              return {
+                uid: GUEST_UID,
+                userRole: session.caller.role,
+                guest: true,
+                caller: clientOf(req),
+                principal: session.caller,
+                session,
+                supabaseCaller: () => db,
+                headers: req.headers,
+              };
+            }
             const user = await callerById(agent.sub, supabaseAdmin);
             const session = agent.clientId ? { ...user, clientId: agent.clientId } : user;
             const db = asCaller(session);
@@ -359,7 +415,9 @@ export function createAIFunction(options: AIFunctionOptions): (req: Request) => 
         describeAI(ai, op, {
           stores: createPostgresAIStores(supabaseAdmin, ai.definition.bot),
           frameworkTexts: aiFrameworkTexts,
-          serverUrl: `${getEnv('SUPABASE_URL')}/functions/v1`,
+          ...(options.api
+            ? { serverUrl: options.api.server, basePath: '' }
+            : { serverUrl: `${getEnv('SUPABASE_URL')}/functions/v1`, basePath }),
           mcpResource: options.mcp ? options.mcp.resource : null,
         })
       );
@@ -398,7 +456,7 @@ export function createAIFunction(options: AIFunctionOptions): (req: Request) => 
         {
           rateLimit: op.limits.user,
           guests: { rateLimit: op.limits.guest },
-          ...(options.visitors ? { visitors: options.visitors } : {}),
+          ...(visitors ? { visitors } : {}),
         }
       );
       handlers.set(op.name, handler);

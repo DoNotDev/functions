@@ -9,7 +9,7 @@
  * call's context is checked against the caller before any handler runs (`runCapability` step 2);
  * a guest has no past conversation; a seq that is not a turn of it (or not the caller's) is
  * refused. `value` absent clears the rating. Pressed by the widget, never routed (no description),
- * never in MCP, `describe` or OpenAPI (`widget`: the chat window's plumbing).
+ * never in MCP, `describe` or OpenAPI (`offeredOn: ['button']`).
  *
  * @version 0.1.0
  * @since 0.5.0
@@ -36,6 +36,7 @@ export function rate<P = unknown>(o: { when?: When } = {}): Capability<P> {
     framework: true,
     name: 'rate',
     widget: true,
+    offeredOn: ['button'],
     when: o.when,
     inputSchema: v.object({
       seq: v.pipe(v.number(), v.integer(), v.minValue(1)),

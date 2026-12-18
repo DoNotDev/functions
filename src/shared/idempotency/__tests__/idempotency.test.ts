@@ -1,10 +1,7 @@
 /**
  * @fileoverview Unit tests of the provider-free idempotency rules (`readIdempotencyKey`,
- * `idempotent`, the memory store), the Postgres store's RPC calls and the CLI template migration.
+ * `idempotent`, the memory store), the Postgres store's RPC calls and IDEMPOTENCY_SQL.
  */
-
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 
 import { describe, it, expect, vi } from 'vitest';
 
@@ -202,22 +199,7 @@ describe('postgresIdempotencyKeys', () => {
   });
 });
 
-describe('the CLI template migration', () => {
-  const migration = readFileSync(
-    fileURLToPath(
-      new URL(
-        '../../../../../cli/templates/functions-supabase/supabase/migrations/20250101000000_idempotency.sql',
-        import.meta.url
-      )
-    ),
-    'utf8'
-  );
-  const body = migration.slice(migration.indexOf('\n\n') + 2);
-
-  it('ships IDEMPOTENCY_SQL verbatim', () => {
-    expect(IDEMPOTENCY_SQL.trim()).toBe(body.trim());
-  });
-
+describe('IDEMPOTENCY_SQL', () => {
   it('has no REVOKE, and every function but the guard starts with the service-role guard', () => {
     expect(IDEMPOTENCY_SQL).not.toContain('REVOKE');
     const functions = IDEMPOTENCY_SQL.split('CREATE OR REPLACE FUNCTION ').slice(1);

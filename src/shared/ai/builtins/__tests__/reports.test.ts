@@ -380,7 +380,7 @@ describe('report text from the routed message', () => {
     ]);
     expect(h.ai.get('problem')!.spec.fill).toEqual({ text: 'message' });
     expect(h.ai.get('contact')!.spec.fill).toEqual({});
-    expect(h.ai.get('contact')!.spec.chatOnly).toBe(true);
+    expect(h.ai.get('contact')!.spec.offeredOn).toEqual(['button']);
   });
 });
 

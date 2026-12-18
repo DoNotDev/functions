@@ -111,12 +111,13 @@ export { createAIFunction } from './ai/createAIFunction.js';
 export type { AIFunctionOptions } from './ai/createAIFunction.js';
 export { createAIAdminFunction } from './ai/createAIAdminFunction.js';
 export type { AIAdminFunctionOptions } from './ai/createAIAdminFunction.js';
+export { createTenantAIAdminFunction, createTenantAIFunction } from './ai/tenantFunctions.js';
 export { createPostgresAIStores } from './ai/postgresStores.js';
 // The built-in capabilities (opt-in) and the `answer` built-in's model call through Anthropic
 export * from '../shared/ai/builtins/index.js';
 // The admin function's operations (publish, restore, approve / refuse, report reply, stats, capabilities)
 export * from '../shared/ai/admin/index.js';
-export { anthropicChatLLM, ANTHROPIC_API_KEY_ENV } from './ai/anthropic.js';
+export { anthropicChatLLM, ANTHROPIC_API_KEY_ENV, ANTHROPIC_WORKSPACE_ID_ENV } from './ai/anthropic.js';
 // Entities as capabilities (search, get, aggregate, opt-in update) and their Supabase port
 export * from '../shared/ai/entities/index.js';
 export { supabaseEntityPort } from './ai/entityPort.js';

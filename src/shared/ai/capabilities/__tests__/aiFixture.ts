@@ -1,7 +1,7 @@
 // packages/functions/src/shared/ai/capabilities/__tests__/aiFixture.ts
 // Shared fixture of the W2 endpoint tests: one shop AI (faq read-only with a description,
 // problem writing and gated by can:orders:view, orders without description, admin-only secret,
-// contact, a browser openCart; an API-only parcelLabel, out of the default list), the app's can() over a mutable grant list, framework texts, a
+// contact, a browser openCart; a parcelLabel kept out of the chat, out of the default list), the app's can() over a mutable grant list, framework texts, a
 // clock, a fake Jev and per-caller escalation counters.
 
 import * as v from 'valibot';
@@ -79,7 +79,7 @@ export const contact = defineCapability({
 export const openCart = defineBrowserCapability({ name: 'openCart' });
 
 /**
- * An API-only write (`api`, not in `shopAI` by default): a list and a nested object the chat
+ * A write offered on api and mcp only (not in `shopAI` by default): a list and a nested object the chat
  * cannot ask, a manual approval, gated by can:orders:view.
  */
 export const parcelLabel = defineCapability({
@@ -93,7 +93,7 @@ export const parcelLabel = defineCapability({
   annotations: { readOnlyHint: false, destructiveHint: false },
   when: { fact: 'can:orders:view', op: 'truthy' },
   approval: { ttlMs: 86_400_000, default: 'manual' },
-  api: true,
+  offeredOn: ['api', 'mcp'],
   handler: async () => ({ resultType: 'complete', structuredContent: { labelId: 'L1' } }),
 });
 
@@ -130,7 +130,6 @@ const EN: Record<string, string> = {
   'capability.router.abuse': 'Stay courteous',
   'capability.router.blocked': 'Blocked',
   'capability.router.unavailable': 'Unavailable',
-  'capability.personOnly.refused': 'A person only',
 };
 for (const name of ['faq', 'problem', 'orders', 'secret', 'contact', 'openCart', 'parcelLabel'])
   EN[`capability.${name}.title`] = `${name} title`;

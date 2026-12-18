@@ -7,7 +7,7 @@
  * answered, the turn's number and the visitor's rating of it: History shows and changes them
  * through `rate` in that context). Never another account's: the store filters on the caller's `sub`. A guest has no
  * account, so no past conversation. The bot's settings may purge old turns (`retentionDays`).
- * The widget's own call (`widget`): never in MCP, `describe` or OpenAPI.
+ * The widget's own call (`widget`), offered on `button` only: never in MCP, `describe` or OpenAPI.
  *
  * @version 0.1.0
  * @since 0.5.0
@@ -37,6 +37,7 @@ export function history<P = unknown>(o: { when?: When } = {}): Capability<P> {
     framework: true,
     name: 'history',
     widget: true,
+    offeredOn: ['button'],
     when: o.when,
     inputSchema: v.object({}),
     outputSchema: v.object({

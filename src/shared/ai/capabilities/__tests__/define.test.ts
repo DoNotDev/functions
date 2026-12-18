@@ -145,7 +145,7 @@ describe('defineAI', () => {
     ).not.toThrow();
   });
 
-  it('an api capability takes any input: lists and nested objects, never asked in the chat', () => {
+  it('a capability kept out of the chat takes any input: lists and nested objects, never asked', () => {
     const label = defineCapability({
       name: 'parcelLabel',
       inputSchema: v.object({
@@ -153,35 +153,36 @@ describe('defineAI', () => {
         box: v.object({ length: v.number(), width: v.number() }),
       }),
       outputSchema: v.object({ ok: v.literal(true) }),
-      api: true,
+      offeredOn: ['api', 'mcp'],
       handler: done,
     });
-    expect(label.api).toBe(true);
-    expect(label.spec.api).toBe(true);
-    expect(cap('faq').api).toBe(false);
-    expect(defineBrowserCapability({ name: 'openCart' }).api).toBe(false);
+    expect(label.spec.offeredOn).toEqual(['api', 'mcp']);
+    // the defaults: everywhere, a browser capability in the chat
+    expect(cap('faq').spec.offeredOn).toEqual(['chat', 'button', 'api', 'mcp']);
+    expect(defineBrowserCapability({ name: 'openCart' }).spec.offeredOn).toEqual(['chat', 'button']);
     expect(() => defineAI(ai({ capabilities: [cap('faq'), label] }))).not.toThrow();
-    // the same input without `api`: the chat could not ask it
+    // the same input offered everywhere: the chat could not ask it
     expect(() => defineAI(ai({ capabilities: [cap('faq'), cap('parcelLabel', label.spec.inputSchema)] }))).toThrow(/required field "lineIds" cannot be asked/);
   });
 
-  it('refuses a capability both api and browser, and a button naming an api capability', () => {
-    const both = { ...defineBrowserCapability({ name: 'openCart' }), api: true };
-    expect(() => defineAI(ai({ capabilities: [cap('faq'), both] }))).toThrow(/api and browser exclude each other/);
+  it('refuses a browser capability offered on api or mcp, and a button naming a capability not offered as one', () => {
+    const cart = defineBrowserCapability({ name: 'openCart' });
+    const both = { ...cart, spec: { ...cart.spec, offeredOn: ['button', 'api'] as const } };
+    expect(() => defineAI(ai({ capabilities: [cap('faq'), both] }))).toThrow(/a browser capability is never offered on api or mcp/);
     const label = defineCapability({
       name: 'parcelLabel',
       inputSchema: v.object({}),
       outputSchema: v.object({ ok: v.literal(true) }),
-      api: true,
+      offeredOn: ['api', 'mcp'],
       handler: done,
     });
     const capabilities = [cap('faq'), label];
     expect(() => defineAI(ai({ capabilities, scope: [{ name: 'parcelLabel' }] }))).toThrow(
-      /scope: action "parcelLabel" names an api capability/
+      /scope: action "parcelLabel" is not offered as a button/
     );
     expect(() =>
       defineAI(ai({ capabilities, welcome: [{ id: 'all', text: 'Hi', actions: [{ name: 'parcelLabel' }] }] }))
-    ).toThrow(/welcome\[0\]: action "parcelLabel" names an api capability/);
+    ).toThrow(/welcome\[0\]: action "parcelLabel" is not offered as a button/);
   });
 
   it('refuses a named format or a password inside a nested field (checked at the top level only)', () => {
@@ -190,7 +191,7 @@ describe('defineAI', () => {
         name: 'parcelLabel',
         inputSchema: v.object({ lines: v.array(v.object({ order: v.pipe(v.string(), v.metadata({ format })) })) }),
         outputSchema: v.object({ ok: v.literal(true) }),
-        api: true,
+        offeredOn: ['api', 'mcp'],
         handler: done,
       });
     const formats = { orderNumber: { pattern: '^KB-\\d{6}$' } };
@@ -338,11 +339,11 @@ describe('a capability over tables', () => {
 
   it('needs at least one table and a table input field', () => {
     expect(() => rows({})).toThrow(/tables is empty/);
-    expect(() => rows({ orders: { chat: true } }, v.object({}))).toThrow(/needs a "table" input field/);
+    expect(() => rows({ orders: {} }, v.object({}))).toThrow(/needs a "table" input field/);
   });
 
-  it('a button names one of its chat tables; per-table whens are checked; approvals are per table', () => {
-    const browse = rows({ orders: { chat: true, when: { fact: 'can:orders:view', op: 'truthy' } }, notes: { chat: false } });
+  it('a button names one of its tables offered as a button; per-table whens are checked; approvals are per table', () => {
+    const browse = rows({ orders: { when: { fact: 'can:orders:view', op: 'truthy' } }, notes: { offeredOn: ['api', 'mcp'] } });
     const permissions = ['orders:view'];
     expect(() => defineAI(ai({ capabilities: [cap('faq'), browse], permissions, scope: [{ name: 'browse', arguments: { table: 'orders' } }] }))).not.toThrow();
     expect(() => defineAI(ai({ capabilities: [cap('faq'), browse], permissions, scope: [{ name: 'browse' }] }))).toThrow(
@@ -350,13 +351,13 @@ describe('a capability over tables', () => {
     );
     expect(() =>
       defineAI(ai({ capabilities: [cap('faq'), browse], permissions, scope: [{ name: 'browse', arguments: { table: 'notes' } }] }))
-    ).toThrow(/names table "notes", kept out of the chat/);
+    ).toThrow(/action "browse.notes" is not offered as a button/);
     expect(() => defineAI(ai({ capabilities: [cap('faq'), browse] }))).toThrow(/table "orders" when/);
-    const carded = rows({ orders: { chat: true, actions: [{ name: 'nope', fields: { purchase: 'id' } }] } });
+    const carded = rows({ orders: { actions: [{ name: 'nope', fields: { purchase: 'id' } }] } });
     expect(() => defineAI(ai({ capabilities: [cap('faq'), carded] }))).toThrow(
       /table "orders" card actions: action "nope" names no capability/
     );
-    const readApproval = rows({ orders: { chat: true, approval: { ttlMs: 1000 } } });
+    const readApproval = rows({ orders: { approval: { ttlMs: 1000 } } });
     expect(() => defineAI(ai({ capabilities: [cap('faq'), readApproval] }))).toThrow(
       /table "orders": approval needs a writing capability/
     );

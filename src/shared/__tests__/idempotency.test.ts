@@ -3,16 +3,12 @@
 /**
  * @fileoverview Tests for webhook idempotency stores
  * @description Three-state reservation and owner token for the in-memory,
- * Firestore (mocked Firestore) and Supabase (mocked RPC) stores; the shipped
- * migration must equal WEBHOOK_EVENTS_SQL.
+ * Firestore (mocked Firestore) and Supabase (mocked RPC) stores; WEBHOOK_EVENTS_SQL.
  *
  * @version 0.2.0
  * @since 0.0.1
  * @author AMBROISE PARK Consulting
  */
-
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 
@@ -272,19 +268,8 @@ describe('supabase idempotency store', () => {
     });
   });
 
-  it('the CLI template migration ships WEBHOOK_EVENTS_SQL verbatim', () => {
-    const migration = readFileSync(
-      fileURLToPath(
-        new URL(
-          '../../../../cli/templates/functions-supabase/supabase/migrations/20250101000005_webhook_events.sql',
-          import.meta.url
-        )
-      ),
-      'utf8'
-    );
-    const body = migration.slice(migration.indexOf('\n\n') + 2);
-    expect(WEBHOOK_EVENTS_SQL.trim()).toBe(body.trim());
-    expect(body).not.toContain('REVOKE');
-    expect(body).toContain("cron.schedule(\n  'cleanup-webhook-events'");
+  it('WEBHOOK_EVENTS_SQL has no REVOKE and schedules the cleanup job', () => {
+    expect(WEBHOOK_EVENTS_SQL).not.toContain('REVOKE');
+    expect(WEBHOOK_EVENTS_SQL).toContain("cron.schedule(\n  'cleanup-webhook-events'");
   });
 });

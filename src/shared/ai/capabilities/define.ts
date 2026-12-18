@@ -9,14 +9,16 @@
  * otherwise fail open or fail in front of a visitor: a `when` naming an undeclared fact or
  * comparing it with the wrong type, a fill naming an undeclared fact or an unknown field, a
  * required field the chatbot cannot ask (outside the MCP elicitation subset) in a capability the
- * chat offers (an `api` one is never asked in the chat), a password in chat, a named format the
+ * chat offers (`offeredOn` `chat` or `button`), a password in chat, a named format the
  * app did not declare or one inside a nested field (its server check would be skipped), a
- * capability both `api` and `browser`, duplicate or reserved names, an action naming no
- * capability or an `api` one (a button is the chat's), no unconditional welcome, a
+ * browser capability offered on `api` or `mcp`, duplicate or reserved names, an action naming no
+ * capability or one not offered on `button`, no unconditional welcome, a
  * welcome variant without a unique `id` (the editor's button overrides are keyed by it), a
  * persona with a duplicate id, an undeclared or mistyped fact, or a permission left unset, an
  * approval default other than `auto` / `manual`, a table's `when` or approval that would fail the
- * same way, a button naming a table its capability does not have or keeps out of the chat.
+ * same way, a button naming a table its capability does not have or does not offer on `button`.
+ * Two things decide whether a capability can be used: `offeredOn` (where: {@link AI_PLACES}) and
+ * `when` (who), read together by every entry ({@link isOffered}, `unitAllowed`).
  * A welcome line over `AI_LIMITS.WELCOME_TEXT_MAX` (W9) is only warned: a cosmetic limit never
  * stops the bot.
  * A capability over tables (`tables`: the entity verbs of `entityCapabilities`) is one endpoint
@@ -33,12 +35,14 @@ import * as v from 'valibot';
 import {
   AI_DEFAULT_PERMISSIONS,
   AI_LIMITS,
+  AI_PLACES,
   MCP_DEFAULT_ANNOTATIONS,
   UPLOAD_PATH_SEGMENT,
 } from '@donotdev/core/server';
 import type {
   Action,
   AIFileField,
+  AIPlace,
   CapabilityCaller,
   CallerIdentity,
   CapabilityAnnotations,
@@ -159,7 +163,7 @@ export type ServerFill = ClientFill | { fact: string };
 
 /**
  * One table of a capability over tables (an entity verb): who may use the capability on it, its
- * write's approval, whether the chat offers it. Gated like a capability of its own under the name
+ * write's approval, where it is offered. Gated like a capability of its own under the name
  * `"<capability>.<table>"` (the editor's switch, `BotSettings.disabled` and `approval`).
  */
 export interface CapabilityTable {
@@ -167,19 +171,21 @@ export interface CapabilityTable {
   when?: When;
   /** Manual approval of a write on this table (as {@link CapabilityDefinition.approval}). */
   approval?: { ttlMs: number; default?: ApprovalMode };
-  /** False: never a router candidate nor a button (API and MCP only on this table). */
-  chat: boolean;
+  /** Where the capability is offered on this table; absent: where the capability is. */
+  offeredOn?: readonly AIPlace[];
   /** The buttons of this table's cards (`cards.actions`), checked by `defineAI` as any configured button. */
   actions?: readonly CardAction[];
 }
 
-/** A capability (or one of its tables) as one gated unit: its name, condition and approval. */
+/** A capability (or one of its tables) as one gated unit: its name, places, condition and approval. */
 export interface CapabilityUnit<P> {
   cap: Capability<P>;
   /** The table of a capability over tables; null for any other. */
   table: string | null;
   /** `cap.name`, or `"<cap.name>.<table>"`: the name its switch, approval and use go by. */
   name: string;
+  /** Where it is offered: the table's own places, else the capability's. */
+  offeredOn: readonly AIPlace[];
   /** The table's condition (the capability's own `when` is checked too); undefined: none. */
   when?: When;
   approval?: { ttlMs: number; default?: ApprovalMode };
@@ -211,10 +217,29 @@ export interface CapabilityDefinition<
 > {
   /** Unique id: MCP `Tool.name`, OpenAPI `operationId`, path `ai/<name>`. */
   name: string;
-  /** Jev routes free text with it, agents read it. Absent: reachable by button only. */
+  /** Jev routes free text with it, agents read it. Absent: typed text never reaches it. */
   description?: string;
   /** Who may call it now, over the caller's facts; absent = everyone. Server only. */
   when?: When;
+  /**
+   * Where it is offered ({@link AI_PLACES}); absent: everywhere. `when` says who, `offeredOn` where:
+   *   - without `chat`: never a router candidate;
+   *   - without `button`: never a button (`allowedActions` drops it; `defineAI` and
+   *     `botSettingsPublish` refuse one naming it);
+   *   - with neither: no `list` card (the chat and the generated capability screens), and its
+   *     input may be any Valibot schema: `['api', 'mcp']` is for an operation whose input the chat
+   *     cannot ask, lists and nested objects (a parcel label's line ids and box). `defineAI`
+   *     refuses such a required field in a capability the chat offers;
+   *   - without `api`: not in `describe` nor OpenAPI (nothing published; a person's own call to
+   *     `POST ai/<name>`, the path the chat window uses too, still answers);
+   *   - without `mcp`: not in MCP `tools/list` nor the llms.txt summary, and refused to an agent
+   *     (`byAgent`), whatever the entry.
+   * The editor's switch and approval apply everywhere alike. A missing or wrong field is a
+   * validation error (`isError` + issues), never an `input_required` (MCP elicitation asks flat
+   * fields only). The published JSON Schema may be looser than the Valibot schema
+   * (`toCapabilitySchema` leaves out what it cannot express): the server validates with Valibot.
+   */
+  offeredOn?: readonly AIPlace[];
   inputSchema: I;
   outputSchema: O;
   /** MCP hints, defaults `MCP_DEFAULT_ANNOTATIONS`. `readOnlyHint: false` = summary, [Envoyer], key. */
@@ -237,12 +262,6 @@ export interface CapabilityDefinition<
   /** Set by the framework's factories (built-ins, entity verbs); absent: the app's own. */
   framework?: true;
   /**
-   * The chat window's own: pressed or called by the widget only, never a router candidate, never
-   * in MCP `tools/list` or `tools/call`, `describe` or OpenAPI (the hand-over `contact`, a button
-   * of the router's replies). A `widget` capability is always one (the widget's plumbing).
-   */
-  chatOnly?: true;
-  /**
    * The capability's own default limits (a built-in that calls Jev or a model is priced like
    * `route`); absent: `AI_ROUTE.CHEAP_RATE_LIMIT`. The app's `AIDefinition.rateLimits` win.
    */
@@ -250,30 +269,9 @@ export interface CapabilityDefinition<
   /**
    * The widget's own call (a rating, reading History): no message of the conversation and no
    * act, so its chat turn stores no `message` (the conversation a signed-in visitor continues).
+   * It says how the call is logged, not where it is offered (`offeredOn`).
    */
   widget?: true;
-  /**
-   * Only a person may call it: an agent (`byAgent`: MCP, or `act`) never sees it in MCP
-   * `tools/list` and is refused by `runCapability` (`capability.personOnly.refused`), before its
-   * handler runs. (Settling an approval task is the admin function's `approve` / `refuse`, a
-   * person only too.)
-   */
-  personOnly?: true;
-  /**
-   * API and MCP only (as a browser capability is browser only): for an operation whose input the
-   * chat cannot ask, lists and nested objects (a parcel label's line ids and box). Any Valibot
-   * input is accepted (`defineAI` skips the chat-askable check). It is in MCP `tools/list`,
-   * `describe`, OpenAPI and callable at `POST ai/<name>`, but never in the chat's entry points: no
-   * `list` card (the chat and the generated capability screens), no router candidate, never a
-   * button (welcome, scope, a FAQ answer's, a result's: `allowedActions` drops it; `defineAI` and
-   * `botSettingsPublish` refuse one naming it). `when`, the editor's switch, approval
-   * (`approval.default: 'manual'` waits for a person) and `personOnly` apply as to any capability.
-   * A missing or wrong field is a validation error (`isError` + issues), never an `input_required`
-   * (MCP elicitation asks flat fields only). The published JSON Schema may be looser than the
-   * Valibot schema (`toCapabilitySchema` leaves out what it cannot express): the server validates
-   * with Valibot.
-   */
-  api?: true;
   /**
    * The storage folder of its file arguments ({@link aiFile} fields): the collection whose
    * entity's private files field holds them, so that entity's storage rules decide who reads
@@ -310,8 +308,8 @@ export interface CapabilityDefinition<
 export interface CapabilitySpec<P> {
   readonly name: string;
   readonly browser: boolean;
-  /** API and MCP only, never offered in the chat (see `CapabilityDefinition.api`). */
-  readonly api: boolean;
+  /** Where it is offered (see `CapabilityDefinition.offeredOn`); a table may narrow its own. */
+  readonly offeredOn: readonly AIPlace[];
   readonly description?: string;
   readonly when?: When;
   readonly inputSchema: CapabilityInputSchema;
@@ -323,11 +321,8 @@ export interface CapabilitySpec<P> {
   readonly tables?: Readonly<Record<string, CapabilityTable>>;
   /** Who wrote it (`CapabilityDefinition.framework`). */
   readonly origin: CapabilityOrigin;
-  /** Never in MCP, `describe` or OpenAPI (`chatOnly`, or `widget`). */
-  readonly chatOnly: boolean;
   readonly rateLimits?: { user: RateLimitConfig; guest: RateLimitConfig };
   readonly widget?: true;
-  readonly personOnly?: true;
   /** Its file arguments and their folder (`CapabilityDefinition.files`); absent: none. */
   readonly files?: { readonly folder: string; readonly fields: Readonly<Record<string, AIFileField>> };
   /** JSON Schema 2020-12 of the input (fact-filled fields included). */
@@ -346,8 +341,6 @@ export interface Capability<P = unknown> {
   readonly name: string;
   /** A browser action: a button only, never called on the server, never in MCP / OpenAPI. */
   readonly browser: boolean;
-  /** API and MCP only: never a chat card, router candidate or button (`CapabilityDefinition.api`). */
-  readonly api: boolean;
   readonly spec: CapabilitySpec<P>;
 }
 
@@ -408,7 +401,10 @@ export interface AIPersona {
 
 /** The app's AI: one bot, its capabilities, facts, permissions and texts. */
 export interface AIDefinition<P> {
+  /** The bot's id: what its stored rows carry, and the tenant's id in an app with one bot per tenant. */
   bot: string;
+  /** The name agents read (MCP server, OpenAPI title). Default: `bot`. */
+  name?: string;
   capabilities: readonly Capability<P>[];
   /**
    * Permission strings the app's whens check (`can:<p>`). `AI_DEFAULT_PERMISSIONS` (`signed-in`,
@@ -515,15 +511,30 @@ export function tableUnitName(capability: string, table: string): string {
  * @returns Its units, in table order
  */
 export function capabilityUnits<P>(cap: Capability<P>): CapabilityUnit<P>[] {
-  const { tables, approval } = cap.spec;
-  if (!tables) return [{ cap, table: null, name: cap.name, ...(approval ? { approval } : {}) }];
+  const { tables, approval, offeredOn } = cap.spec;
+  if (!tables) return [{ cap, table: null, name: cap.name, offeredOn, ...(approval ? { approval } : {}) }];
   return Object.entries(tables).map(([table, t]) => ({
     cap,
     table,
     name: tableUnitName(cap.name, table),
+    offeredOn: t.offeredOn ?? offeredOn,
     ...(t.when ? { when: t.when } : {}),
     ...(t.approval ? { approval: t.approval } : {}),
   }));
+}
+
+/** The places of the chat window: typed text and its buttons. */
+export const CHAT_PLACES = ['chat', 'button'] as const satisfies readonly AIPlace[];
+
+/**
+ * Whether a unit is offered on one of these places: the one reading of `offeredOn`.
+ *
+ * @param unit - The unit ({@link capabilityUnits})
+ * @param places - The places asked
+ * @returns True when it is offered on at least one
+ */
+export function isOffered(unit: Pick<CapabilityUnit<unknown>, 'offeredOn'>, places: readonly AIPlace[]): boolean {
+  return places.some((place) => unit.offeredOn.includes(place));
 }
 
 /**
@@ -537,6 +548,20 @@ export function tableOf<P>(cap: Capability<P>, args: Readonly<Record<string, unk
   const table = args?.[TABLE_FIELD];
   const { tables } = cap.spec;
   return tables && typeof table === 'string' && Object.hasOwn(tables, table) ? table : undefined;
+}
+
+/**
+ * The unit a call (or a button) runs as: the capability's own, or its table's (the call's
+ * `table`). A capability over tables called without a known table has no unit: its input
+ * validation refuses the call.
+ *
+ * @param cap - The capability
+ * @param args - The call's arguments, unchecked
+ * @returns The unit, or undefined
+ */
+export function unitOf<P>(cap: Capability<P>, args: Readonly<Record<string, unknown>> | undefined): CapabilityUnit<P> | undefined {
+  const table = tableOf(cap, args);
+  return capabilityUnits(cap).find((unit) => unit.table === (cap.spec.tables ? table : null));
 }
 
 /** Path segments of the `ai` function that are not capabilities. */
@@ -581,7 +606,6 @@ export function defineCapability<
     if (!(TABLE_FIELD in def.inputSchema.entries))
       throw new Error(`capability "${def.name}": a capability over tables needs a "${TABLE_FIELD}" input field`);
   }
-  const api = def.api === true;
   const inputJson = toCapabilitySchema(def.inputSchema);
   const fileFields = fileFieldsOf(inputJson);
   const hasFiles = Object.keys(fileFields).length > 0;
@@ -596,7 +620,7 @@ export function defineCapability<
   const spec: CapabilitySpec<P> = {
     name: def.name,
     browser: false,
-    api,
+    offeredOn: def.offeredOn ?? AI_PLACES,
     description: def.description,
     when: def.when,
     inputSchema: def.inputSchema,
@@ -606,10 +630,8 @@ export function defineCapability<
     approval: def.approval,
     tables: def.tables,
     origin: def.framework ? 'framework' : 'app',
-    chatOnly: def.chatOnly === true || def.widget === true,
     rateLimits: def.rateLimits,
     widget: def.widget,
-    personOnly: def.personOnly,
     ...(def.files !== undefined ? { files: { folder: def.files, fields: fileFields } } : {}),
     inputJson,
     outputJson: toCapabilitySchema(def.outputSchema),
@@ -619,7 +641,7 @@ export function defineCapability<
     // stored ones (`takeUploads`), so it is CapabilityInput<InferOutput<I>>
     handler: def.handler as CapabilitySpec<P>['handler'],
   };
-  return { name: def.name, browser: false, api, spec };
+  return { name: def.name, browser: false, spec };
 }
 
 /**
@@ -636,9 +658,10 @@ const BROWSER_ANNOTATIONS = {
 } as const satisfies Required<CapabilityAnnotations>;
 
 /**
- * Defines a browser action (open the cart, open sign-up): a button only, run by the host's
- * browser handler on the visitor's press. Never called on the server, never routed to run, never
- * in the MCP / OpenAPI description. Hints default to `BROWSER_ANNOTATIONS` (read-only).
+ * Defines a browser action (open the cart, open sign-up): offered in the chat window only
+ * ({@link CHAT_PLACES}), run by the host's browser handler on the visitor's press (typed text
+ * offers the button, it never runs it). Never called on the server, never in the MCP / OpenAPI
+ * description. Hints default to `BROWSER_ANNOTATIONS` (read-only).
  *
  * @param def - Name, condition, button arguments schema, hints
  * @returns The capability
@@ -656,17 +679,15 @@ export function defineBrowserCapability(def: {
   return {
     name: def.name,
     browser: true,
-    api: false,
     spec: {
       name: def.name,
       browser: true,
-      api: false,
+      offeredOn: CHAT_PLACES,
       when: def.when,
       inputSchema,
       outputSchema: null,
       annotations: { ...BROWSER_ANNOTATIONS, ...def.annotations },
       origin: def.framework ? 'framework' : 'app',
-      chatOnly: false,
       fill: {},
       inputJson: toCapabilitySchema(inputSchema),
       outputJson: null,
@@ -749,23 +770,22 @@ export function defineAI<P>(def: AIDefinition<P>): AIRegistry<P> {
   const checkActions = (actions: readonly Action[] | undefined, path: string) => {
     for (const action of actions ?? []) {
       const target = byName.get(action.name);
-      if (!target) problems.push(`${path}: action "${action.name}" names no capability`);
-      // a button is the chat's: an API-only capability is never offered there
-      else if (target.api) problems.push(`${path}: action "${action.name}" names an api capability (never in the chat)`);
-      else if (target.spec.tables) {
-        const table = tableOf(target, action.arguments);
-        if (table === undefined)
-          problems.push(`${path}: action "${action.name}" names no table of it (arguments.${TABLE_FIELD})`);
-        else if (!target.spec.tables[table]!.chat)
-          problems.push(`${path}: action "${action.name}" names table "${table}", kept out of the chat`);
+      if (!target) {
+        problems.push(`${path}: action "${action.name}" names no capability`);
+        continue;
       }
+      const unit = unitOf(target, action.arguments);
+      if (!unit) problems.push(`${path}: action "${action.name}" names no table of it (arguments.${TABLE_FIELD})`);
+      else if (!isOffered(unit, ['button']))
+        problems.push(`${path}: action "${unit.name}" is not offered as a button (offeredOn)`);
     }
   };
 
   for (const cap of byName.values()) {
     const { spec } = cap;
     const at = `capability "${cap.name}"`;
-    if (cap.api && cap.browser) problems.push(`${at}: api and browser exclude each other`);
+    if (cap.browser && isOffered(spec, ['api', 'mcp']))
+      problems.push(`${at}: a browser capability is never offered on api or mcp (nothing runs on the server)`);
     checkWhen(spec.when, `${at} when`);
     const { properties, required } = objectFields(spec.inputJson);
     for (const [field, property] of Object.entries(properties)) {
@@ -784,11 +804,11 @@ export function defineAI<P>(def: AIDefinition<P>): AIRegistry<P> {
     for (const [field, fill] of Object.entries(spec.fill))
       if (typeof fill === 'object' && !facts.has(fill.fact))
         problems.push(`${at}: fill "${field}" names undeclared fact "${fill.fact}"`);
-    // the chat asks a required field as a step; the browser and the API never do
-    if (!cap.browser && !cap.api)
+    // the chat asks a required field as a step; a browser button, the API and MCP never do
+    if (!cap.browser && capabilityUnits(cap).some((unit) => isOffered(unit, CHAT_PLACES)))
       for (const field of required)
         if (!(field in spec.fill) && !isElicitationField(properties[field], formatNames) && !spec.files?.fields[field])
-          problems.push(`${at}: required field "${field}" cannot be asked in chat (outside the elicitation subset) and has no fill`);
+          problems.push(`${at}: required field "${field}" cannot be asked in chat (outside the elicitation subset) and has no fill: fill it, or keep the capability out of the chat (offeredOn: ['api', 'mcp'])`);
     if (spec.tables && spec.approval)
       problems.push(`${at}: a capability over tables sets its approval per table`);
     for (const unit of capabilityUnits(cap)) {
