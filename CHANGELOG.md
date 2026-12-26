@@ -1,6 +1,6 @@
 # @donotdev/functions
 
-## Unreleased
+## 0.5.2
 
 ### Minor Changes
 

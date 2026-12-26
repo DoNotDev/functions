@@ -64,7 +64,7 @@ function toAuthUserSummary(user: User): AuthUserSummary {
  * Create the admin-only Supabase Edge Function handler that lists every auth user.
  * Pages through `auth.admin.listUsers` (1000 per page) until the last page.
  * Callers without `app_metadata.role` admin (or super) get 403.
- * Client side: `useAuthUsers()` / `useAuth('listUsers')` from `@donotdev/auth`.
+ * Client side: `useAuth('users')` from `@donotdev/auth`.
  *
  * @returns `(req: Request) => Promise<Response>` handler answering `{ users }`
  *

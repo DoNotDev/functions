@@ -5,7 +5,7 @@ import { fileURLToPath } from 'url';
 
 import { defineConfig } from 'vitest/config';
 
-import { sharedAliases } from '../../vitest.shared';
+import { sharedAliases, sharedLimits } from '../../vitest.shared';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const root = resolve(__dirname, '../..');
@@ -28,6 +28,7 @@ export default defineConfig({
     extensions: ['.ts', '.tsx', '.js', '.mjs'],
   },
   test: {
+    ...sharedLimits,
     environment: 'node',
     globals: true,
     include: ['src/**/__tests__/**/*.test.ts'],

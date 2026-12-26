@@ -81,7 +81,7 @@ async function listAuthUsersLogic(
 /**
  * Lists every auth user. Admin only: callers without the `admin` (or `super`) role
  * claim are refused (the base function rejects them before the listing runs).
- * Client side: `useAuthUsers()` / `useAuth('listUsers')` from `@donotdev/auth`
+ * Client side: `useAuth('users')` from `@donotdev/auth`
  * (the Firebase auth provider calls the callable named `listAuthUsers`).
  *
  * @example
