@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/oauth/refreshToken.ts
-
 /**
  * @fileoverview OAuth token refresh Supabase Edge Function
  * @description Supabase Edge Function for refreshing OAuth tokens
@@ -16,18 +14,12 @@ import {
   type OAuthRefreshRequest,
 } from '@donotdev/core/server';
 
+import { readEnv } from '../../shared/env.js';
+import { DoNotDevError } from '../../shared/errorHandling.js';
+import { parseTokenResponse } from '../../shared/oauth/tokenResponse.js';
 import { createSupabaseHandler } from '../baseFunction.js';
-import { createAdminClient } from '../serviceClient.js';
 import type { SupabaseHandlerContext } from '../baseFunction.js';
-
-/** Cross-runtime env var access (Deno Edge Functions + Node tests) */
-function getEnv(key: string): string | undefined {
-  return typeof Deno !== 'undefined' ? Deno.env.get(key) : process.env[key];
-}
-
-declare const Deno:
-  | { env: { get(key: string): string | undefined } }
-  | undefined;
+import { createAdminClient } from '../serviceClient.js';
 
 const refreshTokenSchema = v.object({
   provider: v.string() as v.BaseSchema<
@@ -40,7 +32,8 @@ const refreshTokenSchema = v.object({
 });
 
 /**
- * Create an OAuth token refresh Edge Function handler
+ * Create an OAuth token refresh Edge Function handler. The new token is stored on the caller's
+ * connection holding the sent refresh token (a user may have one connection per purpose).
  *
  * @example
  * ```typescript
@@ -58,22 +51,35 @@ export function createRefreshToken() {
     async (data: OAuthRefreshRequest, ctx: SupabaseHandlerContext) => {
       const { provider, refreshToken: refreshTokenValue, redirectUri } = data;
 
-      // Get provider endpoints
       const endpoints = OAUTH_PARTNERS[provider];
       if (!endpoints?.endpoints?.tokenUrl) {
         throw new Error(`Provider ${provider} does not support token refresh`);
       }
 
-      // Get client credentials: {PROVIDER}_CLIENT_ID, {PROVIDER}_CLIENT_SECRET
       const upper = provider.toUpperCase();
-      const clientId = getEnv(`${upper}_CLIENT_ID`);
-      const clientSecret = getEnv(`${upper}_CLIENT_SECRET`);
+      const clientId = readEnv(`${upper}_CLIENT_ID`);
+      const clientSecret = readEnv(`${upper}_CLIENT_SECRET`);
 
       if (!clientId || !clientSecret) {
         throw new Error(`Provider ${provider} is not configured`);
       }
 
-      // Refresh the token
+      const supabaseAdmin = createAdminClient();
+      const { data: connections, error: readError } = await supabaseAdmin
+        .from('oauth_connections')
+        .select('id, credentials')
+        .eq('user_id', ctx.uid)
+        .eq('provider', provider);
+      if (readError) {
+        throw new DoNotDevError(`Failed to read connections: ${readError.message}`, 'internal');
+      }
+      const connection = connections.find(
+        (row) => row.credentials?.refreshToken === refreshTokenValue
+      );
+      if (!connection) {
+        throw new DoNotDevError('OAuth connection not found', 'not-found');
+      }
+
       const response = await fetch(endpoints.endpoints.tokenUrl, {
         method: 'POST',
         headers: {
@@ -95,8 +101,7 @@ export function createRefreshToken() {
         throw new Error(`Failed to refresh token: ${response.status}`);
       }
 
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: untrusted OAuth token response; needs a valibot schema (strict vs loose expires_in is an open owner decision)
-      const tokenData = (await response.json()) as any;
+      const tokenData = parseTokenResponse(await response.json());
 
       const credentials = {
         accessToken: tokenData.access_token,
@@ -107,18 +112,16 @@ export function createRefreshToken() {
         scope: tokenData.scope ? tokenData.scope.split(' ') : [],
       };
 
-      // Update connection in Supabase
-      const { error: updateError } = await createAdminClient()
+      const { error: updateError } = await supabaseAdmin
         .from('oauth_connections')
         .update({
           credentials,
           updated_at: new Date().toISOString(),
         })
-        .eq('user_id', ctx.uid)
-        .eq('provider', provider);
+        .eq('id', connection.id);
 
       if (updateError) {
-        console.error('Error updating OAuth connection:', updateError);
+        throw new DoNotDevError(`Failed to store the new token: ${updateError.message}`, 'internal');
       }
 
       return { success: true, credentials };

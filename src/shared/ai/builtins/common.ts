@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/builtins/common.ts
-
 /**
  * @fileoverview What the built-in capabilities share: hints, the text output, the contact offer
  * @description Built-ins are framework capabilities with the same shape as an app's own

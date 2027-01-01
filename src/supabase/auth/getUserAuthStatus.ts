@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/auth/getUserAuthStatus.ts
-
 /**
  * @fileoverview Get User Auth Status Supabase Edge Function
  * @description Returns the authenticated user's profile and custom claims.
@@ -14,15 +12,7 @@ import * as v from 'valibot';
 import { createSupabaseHandler } from '../baseFunction.js';
 import { createAdminClient } from '../serviceClient.js';
 
-// =============================================================================
-// Schema
-// =============================================================================
-
 const getUserAuthStatusSchema = v.object({});
-
-// =============================================================================
-// Handler
-// =============================================================================
 
 /**
  * Create a Supabase Edge Function handler for retrieving user auth status.
@@ -59,7 +49,7 @@ export function createGetUserAuthStatus() {
         email: user.email,
         emailVerified: user.email_confirmed_at != null,
         customClaims: user.app_metadata ?? {},
-        disabled: user.banned_until != null,
+        disabled: user.banned_until != null && Date.parse(user.banned_until) > Date.now(),
       };
     },
     'user'

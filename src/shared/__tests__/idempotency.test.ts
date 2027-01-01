@@ -1,5 +1,3 @@
-// packages/functions/src/shared/__tests__/idempotency.test.ts
-
 /**
  * @fileoverview Tests for webhook idempotency stores
  * @description Three-state reservation and owner token for the in-memory,

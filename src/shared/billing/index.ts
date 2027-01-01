@@ -1,5 +1,3 @@
-// packages/functions/src/shared/billing/index.ts
-
 /**
  * @fileoverview Billing utilities barrel exports
  * @description Centralized exports for billing-related functions

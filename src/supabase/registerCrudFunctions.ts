@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/registerCrudFunctions.ts
-
 /**
  * @fileoverview Auto-register CRUD handlers from entities for Supabase Edge Functions
  * @description Utility to automatically generate CRUD Edge Function handlers for all entities
@@ -11,7 +9,6 @@
 
 import type { Entity } from '@donotdev/core/server';
 
-import { isEntity } from '../shared/crud/access.js';
 import {
   createSupabaseGetEntity,
   createSupabaseCreateEntity,
@@ -24,6 +21,7 @@ import {
 } from './crud/index.js';
 import type { CrudFunctionOptions } from './crud/index.js';
 import { createEdgeFunction } from './edgeFunction.js';
+import { isEntity } from '../shared/crud/access.js';
 
 type SupabaseHandler = (req: Request) => Promise<Response>;
 
@@ -65,14 +63,12 @@ export function createSupabaseCrudFunctions(
     handlers[`list_${col}`] = createSupabaseListEntities(value, false, options);
     handlers[`listCard_${col}`] = createSupabaseListEntities(value, true, options);
     handlers[`aggregate_${col}`] = createSupabaseAggregateEntities(value, options);
-    // A read-only view entity has no write functions (a call is `Unknown function`)
     if (value.view !== undefined) continue;
     handlers[`create_${col}`] = createSupabaseCreateEntity(value, options);
     handlers[`update_${col}`] = createSupabaseUpdateEntity(value, options);
     handlers[`delete_${col}`] = createSupabaseDeleteEntity(value, options);
     handlers[`bulk_${col}`] = createSupabaseBulkEntity(value, options);
   }
-  // The upload functions of the buckets the entities' upload fields name
   Object.assign(handlers, createSupabaseUploadFunctions(defined, options));
 
   /**
@@ -95,10 +91,8 @@ export function createSupabaseCrudFunctions(
         return ctx.error(`Unknown function: ${functionName}`, 404);
       }
 
-      // Remove _functionName from body before passing to handler
       const { _functionName, ...handlerData } = body as Record<string, unknown>;
 
-      // Create new request with cleaned body
       const handlerReq = new Request(req.url, {
         method: req.method,
         headers: req.headers,

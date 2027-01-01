@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/registerCrudFunctions.ts
-
 /**
  * @fileoverview Auto-register CRUD functions from entities
  * @description Utility to automatically generate CRUD Cloud Functions for all entities
@@ -9,7 +7,7 @@
  * @author AMBROISE PARK Consulting
  */
 
-import type { HttpsFunction } from 'firebase-functions/v2/https';
+import type { CallableFunction } from 'firebase-functions/v2/https';
 
 import { createSchemas, getListCardFieldNames } from '@donotdev/core/server';
 import type { Entity } from '@donotdev/core/server';
@@ -28,7 +26,7 @@ interface RegisterOptions {
 }
 
 /** CRUD functions object returned by createCrudFunctions */
-export type CrudFunctions = Record<string, HttpsFunction>;
+export type CrudFunctions = Record<string, CallableFunction<unknown, Promise<unknown>>>;
 
 /**
  * Create CRUD functions for all entities (ESM-friendly)
@@ -55,16 +53,13 @@ export function createCrudFunctions(
   const { prefix = '' } = options;
   const functions: CrudFunctions = {};
 
-  for (const [key, value] of Object.entries(entities)) {
+  for (const [, value] of Object.entries(entities)) {
     if (!isEntity(value)) continue;
 
     const entity = value as Entity;
     const col = entity.collection;
     const schemas = createSchemas(entity);
     const access = entity.access;
-    // Every caller reaches the handlers: the entity's audiences decide in each operation
-    // (`assertCanRead`, `assertReadAudience`, `assertCanWrite`, `executeBulk`) for the caller
-    // of the ID token (`callerOfAuth`: role, effective tier)
     const gate = 'guest';
 
     functions[`${prefix}create_${col}`] = createEntity(
@@ -82,8 +77,6 @@ export function createCrudFunctions(
       undefined,
       entity
     );
-    // Use schemas.get for visibility filtering, entity.listFields for field selection
-    // When ownership is set: list = "mine" filter, listCard = public condition
     functions[`${prefix}list_${col}`] = listEntities(
       col,
       schemas.get,
@@ -94,7 +87,6 @@ export function createCrudFunctions(
       false,
       entity
     );
-    // Always create listCard - uses same schemas.get, field selection via listCardFields ?? listFields ?? undefined
     functions[`${prefix}listCard_${col}`] = listEntities(
       col,
       schemas.get,

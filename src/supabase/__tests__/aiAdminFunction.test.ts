@@ -1,6 +1,6 @@
 /**
  * @fileoverview Unit tests for `createAIAdminFunction`, the Supabase adapter of the bot's admin
- * function: one `createSupabaseHandler` per operation, each with the `admin` role (the session's
+ * function: one `createSupabaseHandler` per operation, each with the operation's role (the session's
  * CRUD role, checked before anything runs) and its own counter `ai-admin-<operation>`;
  * `reportReply` only when the app gives its report mail; `POST ai-admin/<operation>` reaches its
  * handler, an unknown path is 404, another method 405, OPTIONS the CORS preflight. The base
@@ -23,7 +23,6 @@ vi.mock('../baseFunction.js', async (importOriginal) => ({
   }),
 }));
 
-// Import after the mock so the adapter picks it up.
 import { AI_ADMIN_OPERATIONS } from '@donotdev/core/server';
 
 import { defineAI } from '../../shared/ai/capabilities/define.js';
@@ -47,7 +46,7 @@ const at = (path: string, method = 'POST') =>
   new Request(`https://x.supabase.co/functions/v1/${path}`, { method });
 
 describe('createAIAdminFunction', () => {
-  it('one admin-role handler per operation, its own counter; reportReply only with the report mail, faqSync only with the sitemap', () => {
+  it('one handler per operation, each for the admins of the app, its own counter; reportReply only with the report mail, faqSync only with the sitemap', () => {
     handlers.clear();
     createAIAdminFunction({ ai });
     expect([...handlers.keys()]).toEqual(
@@ -55,7 +54,7 @@ describe('createAIAdminFunction', () => {
         (name) => `ai-admin-${name}`
       )
     );
-    for (const { role } of handlers.values()) expect(role).toBe('admin');
+    expect(new Set([...handlers.values()].map(({ role }) => role))).toEqual(new Set(['admin']));
     handlers.clear();
     createAIAdminFunction({ ai, reportReply: { mail }, faqSync: { sitemap: 'https://shop.test/sitemap.xml' } });
     expect([...handlers.keys()]).toEqual(AI_ADMIN_OPERATIONS.map((name) => `ai-admin-${name}`));
@@ -71,9 +70,7 @@ describe('createAIAdminFunction', () => {
 
     expect((await serve(at('ai-admin/nope'))).status).toBe(404);
     expect((await serve(at('ai-admin'))).status).toBe(404);
-    // not configured: no such path
     expect((await serve(at('ai-admin/reportReply'))).status).toBe(404);
-    // the ai function's paths are not the admin function's
     expect((await serve(at('ai/stats'))).status).toBe(404);
 
     const get = await serve(at('ai-admin/stats', 'GET'));

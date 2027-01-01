@@ -1,23 +1,9 @@
-// packages/functions/src/shared/ai/capabilities/__tests__/mcp.test.ts
-// The MCP wrapper as an OAuth 2.1 resource server: protected-resource metadata (no scopes); no
-// token or one verifyToken rejects → 401 + WWW-Authenticate resource_metadata; an agent has
-// exactly its user's can() (tools/list and tools/call, no 403); tools/list without browser
-// capabilities nor when-false ones nor those not offered on mcp (`offeredOn`: an unknown tool on
-// tools/call); the idempotency key from _meta; the agent logged as actor, none for the user's own token; rate
-// limits; notifications; every call runs on the mcp channel and never in test mode; the
-// platform (the agent's user and role) is built per call. A capability kept out of the chat is a
-// tool: listed when its when holds, a missing field a tool error (never input_required), a
-// manual approval a task the agent cannot settle. server/discover (2026-07-28) and the revision named in _meta (-32022).
-// File arguments (io.modelcontextprotocol/files): the extension is declared; a call with files from
-// a client that does not declare it is -32021 (HTTP 400, the capability in data); with it the first
-// call is upload_required and the same call with params.requestState, once the bytes are put, runs.
-
 import * as v from 'valibot';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AI_FILES_EXTENSION } from '@donotdev/core/server';
 
-import { defineCapability } from '../define';
+import { defineAI, defineCapability } from '../define';
 import type { AIRegistry } from '../define';
 import { aiFile } from '../files';
 import { handleMcp } from '../mcp';
@@ -41,7 +27,6 @@ const RESOURCE = 'https://x.supabase.co/functions/v1/ai/mcp';
 const METADATA = `${RESOURCE}/.well-known/oauth-protected-resource`;
 
 const tokens: Record<string, AgentToken> = {
-  // u1 holds signed-in and orders:view, u2 signed-in only (aiFixture grants)
   full: { sub: 'u1', clientId: 'agent-1' },
   narrow: { sub: 'u2', clientId: 'agent-2' },
   own: { sub: 'u1', clientId: null },
@@ -75,6 +60,47 @@ const rpc = (token: string | null, method: string, params?: Record<string, unkno
   );
 
 describe('handleMcp', () => {
+  it("a guest's retry with the same key runs once per guest", async () => {
+    const seen = vi.fn();
+    const note = defineCapability({
+      name: 'note',
+      inputSchema: v.object({ text: v.string() }),
+      outputSchema: v.object({}),
+      annotations: { readOnlyHint: false, destructiveHint: false },
+      handler: async () => {
+        seen();
+        return { resultType: 'complete', structuredContent: {} };
+      },
+    });
+    ai = defineAI<unknown>({
+      bot: 'shop',
+      capabilities: [note],
+      can: async () => true,
+      welcome: [{ id: 'all', text: 'capability.welcome.default' }],
+      jev: { model: 'jev-test' },
+    });
+    const send = (guest: string) =>
+      handleMcp(
+        {
+          method: 'POST',
+          path: '',
+          headers: new Headers(),
+          body: {
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: 'note', arguments: { text: 'x' }, _meta: { idempotencyKey: 'k' } },
+          },
+        },
+        { ...options(), guests: true, guest }
+      );
+    await send('ip-1');
+    await send('ip-1');
+    expect(seen).toHaveBeenCalledTimes(1);
+    await send('ip-2');
+    expect(seen).toHaveBeenCalledTimes(2);
+  });
+
   beforeEach(() => {
     stores = freshStores();
     allow = vi.fn(async () => true);
@@ -111,7 +137,6 @@ describe('handleMcp', () => {
     expect(guest.length).toBeGreaterThan(0);
     expect(guest.length).toBeLessThan(member.length);
     for (const name of guest) expect(member).toContain(name);
-    // what only a member sees is refused to a guest who names it
     expect(guest).not.toContain('problem');
     const refused = await rpc(null, 'tools/call', { name: 'problem', arguments: { text: 'x' }, _meta: { idempotencyKey: 'k' } }, 1, true);
     expect(refused.body).toMatchObject({ result: { isError: true, content: [{ text: 'Not allowed' }] } });
@@ -124,7 +149,6 @@ describe('handleMcp', () => {
       result: {
         protocolVersion: '2025-11-25',
         serverInfo: { name: 'shop' },
-        // file arguments are uploaded first (the MCP files extension)
         capabilities: { tools: { listChanged: false }, extensions: { [AI_FILES_EXTENSION]: { upload: {} } } },
       },
     });
@@ -148,10 +172,8 @@ describe('handleMcp', () => {
         _meta: { 'io.modelcontextprotocol/serverInfo': { name: 'shop', version: '1' } },
       },
     });
-    // no persona has an access text: no instructions
     expect(res.body).not.toHaveProperty('result.instructions');
     expect(allow).toHaveBeenCalledWith(tokens.full, 'ai-mcp', expect.anything());
-    // a 2026-07-28 request without a handshake: tools/list answers, with its resultType
     expect((await rpc('full', 'tools/list', { _meta: meta })).body).toMatchObject({ result: { resultType: 'complete' } });
   });
 
@@ -235,7 +257,6 @@ describe('handleMcp', () => {
     );
     expect(res.status).toBe(200);
     expect((seen.mock.calls[0]![1] as { channel: string }).channel).toBe('mcp');
-    // no test turn: MCP never opens the test mode
     expect(stores.log.every((turn) => !turn.test)).toBe(true);
   });
 
@@ -263,14 +284,14 @@ describe('handleMcp', () => {
     expect((seen.mock.calls[0]![1] as { platform: unknown }).platform).toEqual({ uid: 'u1', userRole: 'admin' });
   });
 
-  it('a capability offered everywhere but mcp: never in tools/list, an unknown tool on tools/call', async () => {
+  it('a capability started in the chat, never by a call: never in tools/list, an unknown tool on tools/call', async () => {
     const settle = vi.fn(async () => ({ resultType: 'complete' as const, structuredContent: {} }));
     const personal = defineCapability({
       name: 'settle',
       inputSchema: v.object({}),
       outputSchema: v.object({}),
       annotations: { readOnlyHint: true },
-      offeredOn: ['chat', 'button', 'api'],
+      startedBy: ['text', 'button'],
       handler: settle,
     });
     const ai = shopAI({ capabilities: [faq, problem, orders, secret, contact, openCart, personal] });
@@ -299,7 +320,7 @@ describe('handleMcp', () => {
       inputSchema: v.object({}),
       outputSchema: v.object({}),
       annotations: { readOnlyHint: true },
-      offeredOn: ['button'],
+      startedBy: ['button'],
       handler: pressed,
     });
     const ai = shopAI({ capabilities: [faq, problem, orders, secret, contact, openCart, windowOnly] });
@@ -321,7 +342,7 @@ describe('handleMcp', () => {
     expect(pressed).not.toHaveBeenCalled();
   });
 
-  it('a capability offered on api and mcp only: a tool when its when holds; a missing field is a tool error; valid input waits for approval', async () => {
+  it('a capability started by a call only: a tool when its when holds; a missing field is a tool error; valid input waits for approval', async () => {
     const ai = shopAI({ capabilities: [faq, problem, orders, secret, contact, openCart, parcelLabel] });
     const call = (token: string, method: string, params?: Record<string, unknown>) =>
       handleMcp(
@@ -336,7 +357,6 @@ describe('handleMcp', () => {
     const names = async (token: string) =>
       ((await call(token, 'tools/list')).body as { result: { tools: { name: string }[] } }).result.tools.map((t) => t.name);
     expect(await names('full')).toContain('parcelLabel');
-    // u2 lacks orders:view: parcelLabel's when is false
     expect(await names('narrow')).not.toContain('parcelLabel');
     const missing = await call('full', 'tools/call', {
       name: 'parcelLabel',
@@ -376,7 +396,6 @@ describe('handleMcp', () => {
       },
     });
     expect(stores.log.at(-1)).toMatchObject({ capability: 'problem', sub: 'u1', actor: 'agent-1' });
-    // the user's own token (no client): the user calls, no actor
     await rpc('own', 'tools/call', { name: 'problem', arguments: { text: 'y' }, _meta: { idempotencyKey: 'k-2' } });
     expect(stores.log.at(-1)).toMatchObject({ capability: 'problem', sub: 'u1', actor: null });
     expect((await rpc('full', 'tools/call', { name: 'openCart' })).body).toMatchObject({ error: { code: -32602 } });
@@ -433,7 +452,6 @@ describe('handleMcp', () => {
       } };
       for (const params of [
         { arguments: { photo, idempotencyKey: 'k-1' } },
-        // other extensions declared, not this one
         { arguments: { photo, idempotencyKey: 'k-1' }, _meta: { 'io.modelcontextprotocol/clientCapabilities': { extensions: { 'other/ext': {} } } } },
         { arguments: { photo, idempotencyKey: 'k-1' }, _meta: { 'io.modelcontextprotocol/clientCapabilities': {} } },
       ]) {
@@ -441,7 +459,6 @@ describe('handleMcp', () => {
         expect(res).toEqual({ status: 400, body: wanted });
       }
       expect(seen).not.toHaveBeenCalled();
-      // no file sent: the client needs nothing
       expect((await tool({ arguments: { note: 'hi', idempotencyKey: 'k-2' } })).body).toMatchObject({
         result: { resultType: 'complete' },
       });

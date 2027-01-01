@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/crud/create.ts
-
 /**
  * @fileoverview Supabase function creating an entity row as its caller
  * @description The write pipeline (`createRow`: MFA, the CRUD rules, unique keys, PII, audit
@@ -15,12 +13,12 @@ import * as v from 'valibot';
 import { GUEST_UID, IDEMPOTENCY_KEY_HEADER } from '@donotdev/core/server';
 import type { AnyEntity } from '@donotdev/core/server';
 
-import { idempotent, readIdempotencyKey } from '../../shared/idempotency/index.js';
-import { supabaseIdempotencyKeys } from '../utils/idempotency.js';
 import { crudFunction } from './handler.js';
 import type { CrudFunctionOptions } from './handler.js';
 import { crudTargetOf } from './rows.js';
 import { createRow } from './write.js';
+import { idempotent, readIdempotencyKey } from '../../shared/idempotency/index.js';
+import { supabaseIdempotencyKeys } from '../utils/idempotency.js';
 
 /** Request payload for creating an entity with optional idempotency. */
 export type CreateEntityRequest = {

@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/crud/bulk.ts
-
 /**
  * @fileoverview Supabase bulk CRUD function, as its caller
  * @description Thin Supabase adapter on the shared `executeBulk` orchestrator (validation with
@@ -10,7 +8,8 @@
  *   (`security.requireMfa`) and PII encryption of each row. `crud_bulk` re-checks each updated
  *   row's status under lock (`p_expected_statuses`); a changed status rejects the whole bulk
  *   (`unavailable`, nothing written). An entity with per-row fields (`<table>__private`) has no
- *   bulk: its rows are written one by one (`create_`, `update_`). The deleted rows' files are
+ *   bulk: its rows are written one by one (`create_`, `update_`). A delete follows the single one
+ *   (`removalColumnsOf`): a soft delete for an entity with owners or a tenant scope. The hard-deleted rows' files are
  *   removed after the transaction, as the caller (`removeDeletedRowFiles`: a failure is logged).
  *   `crud_bulk` is `CRUD_BULK_SQL` (`./bulkSql.ts`), applied by `dn deploy` with the rest of the
  *   framework server SQL.
@@ -31,12 +30,13 @@ import {
 } from '@donotdev/core/server';
 import type { AnyEntity, BulkRequest, BulkResponse } from '@donotdev/core/server';
 
-import { executeBulk } from '../../shared/crud/bulkCore.js';
-import { uploadFieldsOf } from '../../shared/crud/rowFiles.js';
 import { crudFunction } from './handler.js';
 import type { CrudFunctionOptions } from './handler.js';
 import { crudTargetOf, databaseError, rowOf, selectOf } from './rows.js';
-import { assertMfa, removeDeletedRowFiles } from './write.js';
+import { assertMfa, removalColumnsOf, removeDeletedRowFiles } from './write.js';
+import { executeBulk } from '../../shared/crud/bulkCore.js';
+import { uploadFieldsOf } from '../../shared/crud/rowFiles.js';
+import { lowercaseUniqueKeys } from '../../shared/crud/uniqueKeys.js';
 
 /**
  * SQLSTATE `crud_bulk` raises when an updated row's status is not the one read before the RPC
@@ -55,7 +55,7 @@ const DATABASE_DECIDES = { create: 'guest', read: 'guest', update: 'guest', dele
 
 /** Client-sent timestamps dropped (triggers own them). */
 function withoutTimestamps(row: Record<string, unknown>): Record<string, unknown> {
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+   
   const { createdAt, updatedAt, created_at, updated_at, ...rest } = row;
   return rest;
 }
@@ -76,8 +76,10 @@ export function createSupabaseBulkEntity(entity: AnyEntity, options: CrudFunctio
   const target = crudTargetOf(entity, options.security);
   const { collection, schemas, mapper } = target;
   const hasUploads = uploadFieldsOf(entity).length > 0;
-  const seal = (row: Record<string, unknown>): Record<string, unknown> =>
-    target.security && target.piiFields.length > 0 ? target.security.encryptPii(row, [...target.piiFields]) : row;
+  const seal = (values: Record<string, unknown>): Record<string, unknown> => {
+    const row = lowercaseUniqueKeys(values, entity.uniqueKeys ?? []);
+    return target.security && target.piiFields.length > 0 ? target.security.encryptPii(row, [...target.piiFields]) : row;
+  };
 
   return crudFunction(target, 'create', `bulk_${collection}`, BulkRequestSchema, async (data: BulkEntityRequest, actor): Promise<BulkResponse> => {
     assertNotView(entity, 'bulk');
@@ -87,7 +89,6 @@ export function createSupabaseBulkEntity(entity: AnyEntity, options: CrudFunctio
     assertMfa(target, actor.caller);
     const { uid } = actor.caller;
     const author = uid && !actor.caller.visitor ? uid : null;
-    // Status of each updated row as read (id → status), re-checked by `crud_bulk` under lock.
     const expectedStatuses: Record<string, string | null> = {};
     try {
       return await executeBulk({
@@ -97,7 +98,6 @@ export function createSupabaseBulkEntity(entity: AnyEntity, options: CrudFunctio
         draftCreateSchema: schemas.draft,
         updateSchema: schemas.update,
         access: DATABASE_DECIDES,
-        // What each row must send for this caller (CRUD rule 9); who writes it is the database's
         fieldRules: describeEntity(entity),
         caller: actor.caller,
         readStored: async (ids) => {
@@ -111,17 +111,28 @@ export function createSupabaseBulkEntity(entity: AnyEntity, options: CrudFunctio
           }
           return stored;
         },
-        // the author columns are the database's (`set_audit_fields`), never sent
         stampInsertMetadata: (row) => mapper.toBackendKeys(seal(withoutTimestamps(row))),
         stampUpdateMetadata: (patch) => {
-          // eslint-disable-next-line @typescript-eslint/no-unused-vars
+           
           const { id: _id, ...rest } = withoutTimestamps(patch);
           return mapper.toBackendKeys(seal(rest));
         },
         transact: async ({ inserts, updates, deletes }) => {
-          // The deleted rows' files are not keyed by the row: read them before they go (rowFiles.ts)
+          const removals = deletes.flatMap((id) => {
+            const patch = removalColumnsOf(target, id);
+            return patch ? [{ id, patch }] : [];
+          });
+          const soft = new Set(removals.map(({ id }) => id));
+          if (soft.size > 0) {
+            const { data: rows, error } = await actor.db.from(collection).select('id, status').in('id', [...soft]);
+            if (error) throw databaseError(error, target, 'read');
+            for (const row of (rows ?? []) as { id: string; status: string | null }[]) expectedStatuses[row.id] = row.status;
+            if ([...soft].some((id) => !(id in expectedStatuses))) {
+              throw databaseError({ code: 'PGRST116', message: 'no row' }, target, 'delete');
+            }
+          }
           let deleting: Record<string, unknown>[] = [];
-          if (deletes.length > 0 && hasUploads) {
+          if (deletes.length > soft.size && hasUploads) {
             const { data: rows, error } = await actor.db.from(collection).select(selectOf(target, actor.caller)).in('id', [...deletes]);
             if (error) throw databaseError(error, target, 'read');
             deleting = ((rows ?? []) as unknown as Record<string, unknown>[]).map((raw) => rowOf(target, raw));
@@ -129,8 +140,8 @@ export function createSupabaseBulkEntity(entity: AnyEntity, options: CrudFunctio
           const { data: result, error } = await actor.db.rpc('crud_bulk', {
             p_collection: collection,
             p_inserts: inserts.map((i) => i.row),
-            p_updates: updates.map((u) => ({ id: u.id, patch: u.patch })),
-            p_deletes: deletes,
+            p_updates: [...updates.map((u) => ({ id: u.id, patch: u.patch })), ...removals],
+            p_deletes: soft.size > 0 ? [] : deletes,
             p_expected_statuses: expectedStatuses,
           });
           if (error?.code === STATUS_CHANGED_SQLSTATE) {
@@ -141,12 +152,13 @@ export function createSupabaseBulkEntity(entity: AnyEntity, options: CrudFunctio
           const ids = (camel: string, snake: string): string[] =>
             Array.isArray(raw[camel]) ? (raw[camel] as string[]) : Array.isArray(raw[snake]) ? (raw[snake] as string[]) : [];
           const deletedIds = ids('deletedIds', 'deleted_ids');
+          const writtenIds = ids('updatedIds', 'updated_ids');
           const deleted = new Set(deletedIds);
           await removeDeletedRowFiles(target, actor, deleting.filter((row) => deleted.has(String(row.id))));
           return {
             insertedIds: ids('insertedIds', 'inserted_ids'),
-            updatedIds: ids('updatedIds', 'updated_ids'),
-            deletedIds,
+            updatedIds: writtenIds.filter((id) => !soft.has(id)),
+            deletedIds: [...deletedIds, ...writtenIds.filter((id) => soft.has(id))],
           };
         },
         audit: (event, { counts }) => {

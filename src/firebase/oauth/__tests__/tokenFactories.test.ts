@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/oauth/__tests__/tokenFactories.test.ts
-
 /**
  * @fileoverview OAuth token callables are built per enabled provider list
  * @description `createExchangeToken` / `createRefreshToken` declare

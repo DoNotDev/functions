@@ -1,5 +1,3 @@
-// packages/functions/src/shared/github.ts
-
 /**
  * @fileoverview GitHub API Service for functions
  * @description Server-safe GitHub API utilities for repository management
@@ -10,6 +8,9 @@
  */
 
 import * as v from 'valibot';
+
+import { DoNotDevError } from '@donotdev/core/server';
+import type { ErrorCode } from '@donotdev/core/server';
 
 /** Configuration for authenticating with the GitHub API. */
 export interface GitHubApiConfig {
@@ -71,8 +72,22 @@ function validateGitHubName(name: string, label: string): void {
   }
 }
 
+/** The error code of a refused GitHub call: 404, busy (429, 5xx, a spent rate limit), or refused. */
+function codeOf(response: Response): ErrorCode {
+  if (response.status === 404) return 'not-found';
+  const limited =
+    response.headers.get('x-ratelimit-remaining') === '0' ||
+    response.headers.has('retry-after');
+  if (response.status === 429 || response.status >= 500 || limited) {
+    return 'unavailable';
+  }
+  return response.status === 422 ? 'invalid-argument' : 'permission-denied';
+}
+
 /**
- * GitHub API Service for server-side operations
+ * GitHub API Service for server-side operations. A call GitHub refuses throws a
+ * `DoNotDevError`: `not-found`, `unavailable` (rate limit, GitHub down), `invalid-argument`
+ * or `permission-denied`. The `boolean` of a write is always true: a failure never reads as an answer.
  *
  * @version 0.1.0
  * @since 0.0.1
@@ -127,21 +142,16 @@ export class GitHubApiService {
     validateGitHubName(request.owner, 'owner');
     validateGitHubName(request.repo, 'repo');
     validateGitHubName(request.username, 'username');
-    try {
-      await this.request(
-        `/repos/${request.owner}/${request.repo}/collaborators/${request.username}`,
-        {
-          method: 'PUT',
-          body: JSON.stringify({
-            permission: request.permission || 'push',
-          }),
-        }
-      );
-      return true;
-    } catch (error) {
-      console.error('Failed to add collaborator:', error);
-      return false;
-    }
+    await this.request(
+      `/repos/${request.owner}/${request.repo}/collaborators/${request.username}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          permission: request.permission || 'push',
+        }),
+      }
+    );
+    return true;
   }
 
   /**
@@ -160,19 +170,7 @@ export class GitHubApiService {
     validateGitHubName(owner, 'owner');
     validateGitHubName(repo, 'repo');
     validateGitHubName(username, 'username');
-    try {
-      // GitHub returns 204 if user is collaborator, 404 if not
-      await this.request(`/repos/${owner}/${repo}/collaborators/${username}`, {
-        method: 'GET',
-      });
-      return true;
-    } catch (error) {
-      if (error instanceof Error && error.message.includes('404')) {
-        return false;
-      }
-      console.error('Failed to check collaborator status:', error);
-      return false;
-    }
+    return this.exists(`/repos/${owner}/${repo}/collaborators/${username}`);
   }
 
   /**
@@ -190,15 +188,10 @@ export class GitHubApiService {
     validateGitHubName(owner, 'owner');
     validateGitHubName(repo, 'repo');
     validateGitHubName(username, 'username');
-    try {
-      await this.request(`/repos/${owner}/${repo}/collaborators/${username}`, {
-        method: 'DELETE',
-      });
-      return true;
-    } catch (error) {
-      console.error('Failed to remove collaborator:', error);
-      return false;
-    }
+    await this.request(`/repos/${owner}/${repo}/collaborators/${username}`, {
+      method: 'DELETE',
+    });
+    return true;
   }
 
   /**
@@ -217,19 +210,14 @@ export class GitHubApiService {
     validateGitHubName(org, 'org');
     validateGitHubName(teamSlug, 'teamSlug');
     validateGitHubName(username, 'username');
-    try {
-      await this.request(
-        `/orgs/${org}/teams/${teamSlug}/memberships/${username}`,
-        {
-          method: 'PUT',
-          body: JSON.stringify({ role }),
-        }
-      );
-      return true;
-    } catch (error) {
-      console.error('Failed to add team member:', error);
-      return false;
-    }
+    await this.request(
+      `/orgs/${org}/teams/${teamSlug}/memberships/${username}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ role }),
+      }
+    );
+    return true;
   }
 
   /**
@@ -247,18 +235,13 @@ export class GitHubApiService {
     validateGitHubName(org, 'org');
     validateGitHubName(teamSlug, 'teamSlug');
     validateGitHubName(username, 'username');
-    try {
-      await this.request(
-        `/orgs/${org}/teams/${teamSlug}/memberships/${username}`,
-        {
-          method: 'DELETE',
-        }
-      );
-      return true;
-    } catch (error) {
-      console.error('Failed to remove team member:', error);
-      return false;
-    }
+    await this.request(
+      `/orgs/${org}/teams/${teamSlug}/memberships/${username}`,
+      {
+        method: 'DELETE',
+      }
+    );
+    return true;
   }
 
   /**
@@ -276,37 +259,32 @@ export class GitHubApiService {
     validateGitHubName(org, 'org');
     validateGitHubName(teamSlug, 'teamSlug');
     validateGitHubName(username, 'username');
-    try {
-      await this.request(
-        `/orgs/${org}/teams/${teamSlug}/memberships/${username}`,
-        {
-          method: 'GET',
-        }
-      );
-      return true;
-    } catch (error) {
-      if (error instanceof Error && error.message.includes('404')) {
-        return false;
-      }
-      console.error('Failed to check team membership:', error);
-      return false;
-    }
+    return this.exists(
+      `/orgs/${org}/teams/${teamSlug}/memberships/${username}`
+    );
   }
 
-  /**
-   * Make an authenticated request to the GitHub API
-   *
-   * @version 0.1.0
-   * @since 0.0.1
-   * @author AMBROISE PARK Consulting
-   */
+  /** Whether GitHub has the resource: 404 is no, any other refusal throws. */
+  private async exists(endpoint: string): Promise<boolean> {
+    const response = await this.send(endpoint);
+    if (response.status === 404) return false;
+    if (!response.ok) throw await this.refusal(response);
+    return true;
+  }
+
+  /** The body GitHub answers, undefined for an answer without one (204). */
   private async request<T>(
     endpoint: string,
     options: RequestInit = {}
   ): Promise<T> {
-    const url = `${this.config.baseUrl}${endpoint}`;
+    const response = await this.send(endpoint, options);
+    if (!response.ok) throw await this.refusal(response);
+    if (response.status === 204) return undefined as T;
+    return response.json() as Promise<T>;
+  }
 
-    const response = await fetch(url, {
+  private send(endpoint: string, options: RequestInit = {}): Promise<Response> {
+    return fetch(`${this.config.baseUrl}${endpoint}`, {
       ...options,
       headers: {
         Authorization: `Bearer ${this.config.accessToken}`,
@@ -316,22 +294,15 @@ export class GitHubApiService {
         ...options.headers,
       },
     });
+  }
 
-    if (!response.ok) {
-      const errorBody: unknown = await response.json().catch(() => ({}));
-      const parsed = v.safeParse(GitHubErrorBodySchema, errorBody);
-      const errorData = parsed.success ? parsed.output : {};
-      const error: GitHubApiError = {
-        message:
-          errorData.message ||
-          `HTTP ${response.status}: ${response.statusText}`,
-        documentation_url: errorData.documentation_url,
-        status: response.status,
-      };
-      throw new Error(`GitHub API Error: ${error.message}`);
-    }
-
-    return response.json() as Promise<T>;
+  private async refusal(response: Response): Promise<DoNotDevError> {
+    const body: unknown = await response.json().catch(() => ({}));
+    const parsed = v.safeParse(GitHubErrorBodySchema, body);
+    const message =
+      (parsed.success && parsed.output.message) ||
+      `HTTP ${response.status}: ${response.statusText}`;
+    return new DoNotDevError(`GitHub API Error: ${message}`, codeOf(response));
   }
 }
 

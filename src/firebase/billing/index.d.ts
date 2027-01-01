@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/billing/index.d.ts
-
 /**
  * @fileoverview Firebase Billing Functions
  * @description Type definitions for Firebase Cloud Functions related to billing, payment processing, and subscription management.

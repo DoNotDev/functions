@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/crud/rows.ts
-
 /**
  * @fileoverview What every Supabase CRUD operation of one entity shares
  * @description Every CRUD read and write runs as its caller (`asCaller`): row policies decide
@@ -160,7 +158,6 @@ export interface DatabaseError {
 
 /** The entity field of a column. */
 function fieldOfColumn(target: CrudTarget, column: string): string {
-  // One column in, one field name out (the mapper maps every key)
   return Object.keys(target.mapper.fromBackendRow({ [column]: null }))[0] ?? column;
 }
 

@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/when.ts
-
 /**
  * @fileoverview The `when` condition: validation at definition, fail-closed evaluation at run time
  * @description A `When` is the one condition of a capability (and of a welcome variant, typing,
@@ -36,7 +34,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function fitsType(value: unknown, type: FactType): boolean {
-  // null is the one value any fact may be compared with ("no status yet")
   return value === null || typeof value === type;
 }
 
@@ -109,7 +106,6 @@ function holds(when: When, facts: FactMap): boolean {
   if ('all' in when) return when.all.every((child) => holds(child, facts));
   if ('any' in when) return when.any.some((child) => holds(child, facts));
   if ('not' in when) return !holds(when.not, facts);
-  // every named fact is resolved here (checked by evaluateWhen before any leaf is read)
   const value = facts.get(when.fact) as FactValue;
   switch (when.op) {
     case 'eq':

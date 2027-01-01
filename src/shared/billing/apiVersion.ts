@@ -1,5 +1,3 @@
-// packages/functions/src/shared/billing/apiVersion.ts
-
 /**
  * @fileoverview Stripe API version pin
  * @description Single source of truth for the Stripe API version the framework

@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/auth/setCustomClaims.ts
-
 /**
  * @fileoverview Set custom claims Firebase function
  * @description Firebase callable function for setting custom user claims
@@ -23,28 +21,12 @@ import {
   idempotent,
   readIdempotencyKey,
 } from '../../shared/idempotency/index.js';
+import {
+  assertClaimsAllowed,
+  selfAssignableClaims,
+} from '../../shared/utils/internal/claims.js';
 import { createBaseFunction } from '../baseFunction.js';
 import { AUTH_CONFIG } from '../config/constants.js';
-
-/**
- * Claim keys that must NEVER be self-assignable — privilege escalation vectors.
- */
-const BLOCKED_CLAIM_KEYS = new Set([
-  'admin',
-  'isAdmin',
-  'isSuper',
-  'isSuperAdmin',
-  'role',
-  'roles',
-  'permissions',
-  'superuser',
-  'moderator',
-  'staff',
-  'elevated',
-  'plan',
-  'tier',
-  'subscription',
-]);
 
 const setCustomClaimsSchema = v.object({
   customClaims: v.record(v.string(), v.any()),
@@ -56,15 +38,13 @@ export type SetCustomClaimsRequest = v.InferOutput<
 >;
 export type SetCustomClaimsResponse = {
   success: boolean;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-  customClaims: Record<string, any>;
+  customClaims: Record<string, unknown>;
 };
 
 export interface SetCustomClaimsOptions {
   /** Explicit allowlist of claim keys users may set on themselves. Required. */
   allowedClaimKeys: string[];
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  customSchema?: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>;
+  customSchema?: v.BaseSchema<unknown, SetCustomClaimsRequest, v.BaseIssue<unknown>>;
 }
 
 /**
@@ -75,7 +55,7 @@ export interface SetCustomClaimsOptions {
  * @since 0.0.1
  * @author AMBROISE PARK Consulting
  */
-function createSetCustomClaimsLogic(allowedKeys: Set<string>) {
+function createSetCustomClaimsLogic(allowedKeys: ReadonlySet<string>) {
   return async function setCustomClaimsLogic(
     data: SetCustomClaimsRequest,
     context: {
@@ -89,14 +69,8 @@ function createSetCustomClaimsLogic(allowedKeys: Set<string>) {
       throw new Error('customClaims must be an object');
     }
 
-    const disallowedKeys = Object.keys(customClaims).filter(
-      (k) => !allowedKeys.has(k)
-    );
-    if (disallowedKeys.length > 0) {
-      throw new Error(`Claim keys not allowed: ${disallowedKeys.join(', ')}`);
-    }
+    assertClaimsAllowed(customClaims, allowedKeys);
 
-    // One claims change per key (header, else body `idempotencyKey`): a retry replays the result
     const key = readIdempotencyKey(
       context.request.rawRequest.get(IDEMPOTENCY_KEY_HEADER),
       data
@@ -113,7 +87,6 @@ function createSetCustomClaimsLogic(allowedKeys: Set<string>) {
         const user = await getFirebaseAdminAuth().getUser(context.uid);
         const currentClaims = user.customClaims || {};
 
-        // Merge with existing claims
         const updatedClaims = { ...currentClaims, ...customClaims };
 
         await getFirebaseAdminAuth().setCustomUserClaims(
@@ -143,16 +116,7 @@ export const setCustomClaims = (
   SetCustomClaimsRequest,
   Promise<SetCustomClaimsResponse>
 > => {
-  const allowedKeys = new Set(options.allowedClaimKeys);
-
-  // Fail fast if consumer accidentally allows a privilege key
-  for (const key of allowedKeys) {
-    if (BLOCKED_CLAIM_KEYS.has(key)) {
-      throw new Error(
-        `Claim key "${key}" is blocked — it is a privilege-escalation vector and cannot be self-assigned.`
-      );
-    }
-  }
+  const allowedKeys = selfAssignableClaims(options.allowedClaimKeys);
 
   const schema = options.customSchema || setCustomClaimsSchema;
   return createBaseFunction(

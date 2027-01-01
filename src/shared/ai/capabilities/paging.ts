@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/paging.ts
-
 /**
  * @fileoverview Paging of list capabilities: the CRUD contract and cursor
  * @description A list capability pages like a CRUD list: input `limit` and `startAfter`

@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/builtins/contact.ts
-
 /**
  * @fileoverview The `contact` built-in: the hand-over to a person
  * @description A button (owner decision D7, 2026-12-14): what the router's off-topic,
@@ -7,7 +5,7 @@
  * `describe` or OpenAPI. Two channels, one name (`contact`):
  *   - `mailto`: a browser capability (typed text may offer its button). The visitor's press runs the host's handler (the widget's
  *     hand-over e-mail); typed text never opens their mail app, and agents never see it.
- *   - `form`: offered on `button` only, never a router candidate. A write (summary, [Envoyer], idempotency key) of the visitor's e-mail and message
+ *   - `form`: started by `button` only, never a router candidate. A write (summary, [Envoyer], idempotency key) of the visitor's e-mail and message
  *     (asked), stored as a report then mailed to the app's recipient (`notify`: the framework's
  *     e-mail provider, sender, recipient).
  * The hand-over statistics are the turn log of this capability.
@@ -21,12 +19,12 @@ import * as v from 'valibot';
 
 import type { When } from '@donotdev/core/server';
 
-import { defineBrowserCapability, defineCapability } from '../capabilities/define.js';
-import type { Capability } from '../capabilities/define.js';
-import { CONTACT_CAPABILITY } from '../capabilities/route.js';
 import { RECEIVED, ReceivedOutputSchema, REPORT_WRITE } from './common.js';
 import { fileReport, ReportTextSchema } from './reportReply.js';
 import type { ReportMail } from './reportReply.js';
+import { defineBrowserCapability, defineCapability } from '../capabilities/define.js';
+import type { Capability } from '../capabilities/define.js';
+import { CONTACT_CAPABILITY } from '../capabilities/route.js';
 
 /** The channel of `contact`, and who may use it. */
 export type ContactOptions<P> =
@@ -44,7 +42,7 @@ export function contact<P = unknown>(o: ContactOptions<P>): Capability<P> {
   const { notify } = o;
   return defineCapability({
     framework: true,
-    offeredOn: ['button'],
+    startedBy: ['button'],
     name: CONTACT_CAPABILITY,
     when: o.when,
     inputSchema: v.object({

@@ -1,5 +1,3 @@
-// packages/functions/src/shared/billing/__tests__/firestoreIdempotency.emulator.test.ts
-
 /**
  * @fileoverview Firestore idempotency store against the Firestore emulator
  * @description Runs only when FIRESTORE_EMULATOR_HOST is set, e.g.

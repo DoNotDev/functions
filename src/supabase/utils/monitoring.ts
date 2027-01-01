@@ -1,8 +1,8 @@
-// packages/functions/src/supabase/utils/monitoring.ts
-
 /**
  * @fileoverview Monitoring and metrics utilities for Supabase Edge Functions
- * @description Provides metrics collection and analytics queries using Postgres table
+ * @description Provides metrics collection and analytics queries using Postgres table.
+ * The queries count and average in the database (data API aggregates, `pgrst.db_aggregates_enabled`,
+ * set by the generated SQL): reading the rows would stop at the API's row limit.
  *
  * @version 0.1.0
  * @since 0.5.0
@@ -19,8 +19,7 @@ export interface OperationMetrics {
   userId?: string;
   status: 'success' | 'failed' | 'pending';
   durationMs?: number;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-  metadata?: Record<string, any>;
+  metadata?: Record<string, unknown>;
   errorCode?: string;
   errorMessage?: string;
 }
@@ -48,11 +47,9 @@ export async function recordOperationMetrics(
 
     if (error) {
       console.error('[monitoring] Record failed:', error);
-      // Don't throw - metrics failure shouldn't break the operation
     }
   } catch (error) {
     console.error('[monitoring] Record failed:', error);
-    // Don't throw - metrics failure shouldn't break the operation
   }
 }
 
@@ -75,16 +72,15 @@ export async function getFailureRate(
 
     const { data, error } = await supabaseAdmin
       .from('operation_metrics')
-      .select('status')
+      .select('status, count:count()')
       .eq('operation', operation)
       .gte('timestamp', cutoffTime.toISOString());
+    if (error) throw error;
 
-    if (error || !data || data.length === 0) {
-      return 0;
-    }
-
-    const failed = data.filter((m) => m.status === 'failed').length;
-    return (failed / data.length) * 100;
+    const counts = data as unknown as { status: string; count: number }[];
+    const total = counts.reduce((sum, { count }) => sum + count, 0);
+    const failed = counts.find(({ status }) => status === 'failed')?.count ?? 0;
+    return total === 0 ? 0 : (failed / total) * 100;
   } catch (error) {
     console.error('[monitoring] Get failure rate failed:', error);
     return 0;
@@ -110,20 +106,13 @@ export async function getOperationCounts(
 
     const { data, error } = await supabaseAdmin
       .from('operation_metrics')
-      .select('operation')
+      .select('operation, count:count()')
       .eq('user_id', userId)
       .gte('timestamp', cutoffTime.toISOString());
+    if (error) throw error;
 
-    if (error || !data) {
-      return {};
-    }
-
-    const counts: Record<string, number> = {};
-    for (const metric of data) {
-      counts[metric.operation] = (counts[metric.operation] || 0) + 1;
-    }
-
-    return counts;
+    const counts = data as unknown as { operation: string; count: number }[];
+    return Object.fromEntries(counts.map(({ operation, count }) => [operation, count]));
   } catch (error) {
     console.error('[monitoring] Get operation counts failed:', error);
     return {};
@@ -149,42 +138,17 @@ export async function getSlowOperations(
 
     const { data, error } = await supabaseAdmin
       .from('operation_metrics')
-      .select('operation, duration_ms')
+      .select('operation, avgDuration:duration_ms.avg(), count:count()')
       .gte('timestamp', cutoffTime.toISOString())
       .not('duration_ms', 'is', null);
+    if (error) throw error;
 
-    if (error || !data) {
-      return [];
-    }
-
-    // Group by operation and calculate average
-    const grouped: Record<string, { sum: number; count: number }> = {};
-    for (const metric of data) {
-      if (!metric.duration_ms) continue;
-      if (!grouped[metric.operation]) {
-        grouped[metric.operation] = { sum: 0, count: 0 };
-      }
-      grouped[metric.operation].sum += metric.duration_ms;
-      grouped[metric.operation].count += 1;
-    }
-
-    const results: Array<{
-      operation: string;
-      avgDuration: number;
-      count: number;
-    }> = [];
-    for (const [operation, stats] of Object.entries(grouped)) {
-      const avgDuration = stats.sum / stats.count;
-      if (avgDuration >= thresholdMs) {
-        results.push({
-          operation,
-          avgDuration: Math.round(avgDuration),
-          count: stats.count,
-        });
-      }
-    }
-
-    return results.sort((a, b) => b.avgDuration - a.avgDuration);
+    const operations = data as unknown as { operation: string; avgDuration: number | string; count: number }[];
+    return operations
+      .map(({ operation, avgDuration, count }) => ({ operation, avgDuration: Number(avgDuration), count }))
+      .filter(({ avgDuration }) => avgDuration >= thresholdMs)
+      .sort((a, b) => b.avgDuration - a.avgDuration)
+      .map((row) => ({ ...row, avgDuration: Math.round(row.avgDuration) }));
   } catch (error) {
     console.error('[monitoring] Get slow operations failed:', error);
     return [];

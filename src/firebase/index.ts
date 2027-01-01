@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/index.ts
-
 /**
  * @fileoverview Firebase functions barrel exports
  * @description Centralized exports for Firebase function implementations
@@ -18,10 +16,8 @@ export { firestoreIdempotencyKeys } from '../shared/idempotency/firestore.js';
 export * from './oauth/index.js';
 export * from './scheduled/index.js';
 
-// Base function for creating Firebase functions
 export { createBaseFunction } from './baseFunction.js';
 
-// CRUD function registration utility
 export {
   createCrudFunctions,
   type CrudFunctions,

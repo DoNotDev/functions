@@ -1,5 +1,3 @@
-// packages/functions/src/shared/email/provider.ts
-
 /**
  * @fileoverview Email Provider Adapter Interface
  * @description Abstract interface for email sending. Providers implement this.

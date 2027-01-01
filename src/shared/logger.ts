@@ -1,5 +1,3 @@
-// packages/functions/src/shared/logger.ts
-
 /**
  * @fileoverview Server-side logging utility with Sentry integration
  * @description Structured logging for server environments with Sentry integration
@@ -23,10 +21,6 @@
  * @author AMBROISE PARK Consulting
  */
 
-// Server-only by package: @donotdev/functions is never imported by client code,
-// so no runtime browser check (Supabase Edge defines `window`, which made such a
-// check throw on every edge function).
-
 /** An `Error` has no enumerable field: without this it prints as `{}`. */
 const errorAsFields = (_key: string, value: unknown): unknown =>
   value instanceof Error
@@ -39,7 +33,6 @@ let sentryClient: Pick<
   'captureException' | 'captureMessage'
 > | null = null;
 
-// Initialize Sentry lazily to avoid Firebase Functions issues
 let sentryInitialized = false;
 
 /**
@@ -54,10 +47,8 @@ async function initializeSentry(): Promise<void> {
   if (sentryInitialized) return;
 
   try {
-    // Check if Sentry is available (consumer must install @sentry/node)
     const sentryDsn = process.env.SENTRY_DSN;
     if (sentryDsn) {
-      // Dynamic import to avoid build errors if @sentry/node is not installed
       const { init, captureException, captureMessage } =
         await import('@sentry/node');
 
@@ -69,8 +60,7 @@ async function initializeSentry(): Promise<void> {
       sentryClient = { captureException, captureMessage };
       sentryEnabled = true;
     }
-  } catch (error) {
-    // Sentry not available, continue without it
+  } catch {
     sentryEnabled = false;
   } finally {
     sentryInitialized = true;
@@ -86,18 +76,6 @@ export enum LogLevel {
   WARN = 2,
   ERROR = 3,
   FATAL = 4,
-}
-
-/**
- * Log entry interface for structured logging
- */
-export interface LogEntry {
-  level: LogLevel;
-  message: string;
-  timestamp: string;
-  context?: Record<string, unknown>;
-  error?: Error;
-  metadata?: Record<string, unknown>;
 }
 
 /**
@@ -182,12 +160,10 @@ export const logger = {
   ): Promise<void> {
     this.log(LogLevel.ERROR, message, context);
 
-    // Initialize Sentry lazily if needed
     if (!sentryInitialized) {
       await initializeSentry();
     }
 
-    // Send to Sentry if available
     if (sentryEnabled && sentryClient) {
       try {
         if (context?.error instanceof Error) {
@@ -196,7 +172,6 @@ export const logger = {
           sentryClient.captureMessage(message, 'error');
         }
       } catch (sentryError) {
-        // Don't let Sentry errors break logging
         console.error('Sentry error:', sentryError);
       }
     }
@@ -217,12 +192,10 @@ export const logger = {
   ): Promise<void> {
     this.log(LogLevel.FATAL, message, context);
 
-    // Initialize Sentry lazily if needed
     if (!sentryInitialized) {
       await initializeSentry();
     }
 
-    // Send to Sentry if available
     if (sentryEnabled && sentryClient) {
       try {
         if (context?.error instanceof Error) {
@@ -231,7 +204,6 @@ export const logger = {
           sentryClient.captureMessage(message, 'fatal');
         }
       } catch (sentryError) {
-        // Don't let Sentry errors break logging
         console.error('Sentry error:', sentryError);
       }
     }
@@ -255,13 +227,10 @@ export const logger = {
     context?: Record<string, unknown>
   ): void {
     const timestamp = new Date().toISOString();
-    // Format log entry for console output
-    const levelName = LogLevel[level];
     const contextStr = context
       ? ` ${JSON.stringify(context, errorAsFields)}`
       : '';
 
-    // Use appropriate console method based on level
     switch (level) {
       case LogLevel.DEBUG:
         console.debug(`[${timestamp}] [DEBUG] ${message}${contextStr}`);
@@ -297,34 +266,3 @@ export const logger = {
     return LogLevel.DEBUG;
   },
 };
-
-/**
- * Create a child logger with additional context
- * @param context - Additional context to include in all logs
- * @returns Child logger instance
- */
-export function createChildLogger(context: Record<string, unknown>) {
-  return {
-    debug: (message: string, additionalContext?: Record<string, unknown>) => {
-      logger.debug(message, { ...context, ...additionalContext });
-    },
-    info: (message: string, additionalContext?: Record<string, unknown>) => {
-      logger.info(message, { ...context, ...additionalContext });
-    },
-    warn: (message: string, additionalContext?: Record<string, unknown>) => {
-      logger.warn(message, { ...context, ...additionalContext });
-    },
-    error: async (
-      message: string,
-      additionalContext?: Record<string, unknown>
-    ) => {
-      await logger.error(message, { ...context, ...additionalContext });
-    },
-    fatal: async (
-      message: string,
-      additionalContext?: Record<string, unknown>
-    ) => {
-      await logger.fatal(message, { ...context, ...additionalContext });
-    },
-  };
-}

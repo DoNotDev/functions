@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/admin/operations.ts
-
 /**
  * @fileoverview The operations of the admin function: the bot's management that is not a plain row edit
  * @description The bot console manages the bot's capabilities (public-facing labels, buttons,
@@ -8,8 +6,8 @@
  * conversations view). What is not a plain row edit, or reads what lives in the app's server
  * code, is an operation of the admin function (`AI_ADMIN_FUNCTION`, one path each), never a
  * capability: the capabilities are the public API, what the bot and agents expose to end users
- * with their rights. The adapter lets the app's admins in (the session's CRUD role,
- * checked on the server) and runs each through `runAIAdmin` (`./run.ts`).
+ * with their rights. The adapter checks each operation's `task` (`AI_TENANT_ACCESS`, on the
+ * server) and runs it through `runAIAdmin` (`./run.ts`).
  * - `botSettingsPublish`: the draft becomes the settings the server applies, with a version, in
  *   one store step (`ai_bot_publish`), after its checks (`publishIssues`);
  * - `botSettingsRestore`: a version into the draft, never published;
@@ -24,6 +22,8 @@
  *   caller may test the bot (`canTest`) and which optional operations the app configured
  *   (`canReply`, `canSyncFaq`);
  * - `botTexts`: every text key, its default (the framework's and the app's code) and overrides;
+ * - `botTextsSave`, `botTextsPublish`: the wording alone, for who may not change the rest of the
+ *   settings (a tenant's admin): the draft's texts edited, then published over the published settings;
  * - `botScript`: the personas, welcome variants, scope and faq entries as a tree, with its checks.
  * An agent (a call carrying `act`) can never lower an approval: publish and restore refuse it any
  * change that turns a capability's effective mode (`approvalOf`) from manual to automatic. Each
@@ -42,19 +42,22 @@ import {
   AI_APPROVAL_SOURCES,
   AI_CAPABILITY_ORIGINS,
   AI_ENTITY_VERBS,
-  AI_PLACES,
+  AI_STARTS,
   AI_BROKEN_TARGETS,
   AI_ENTRY_FEEDERS,
   AI_LIMITS,
   AI_ROUTER_OUTCOMES,
   AI_SETTINGS_LAYERS,
   AI_TASK_STATUSES,
+  applyTextEdits,
   DEFAULT_BOT_SETTINGS,
   FAQ_CAPABILITY,
+  withDraftTexts,
 } from '@donotdev/core/server';
 import type {
   Action,
   AIAdminOperationName,
+  AIBotTask,
   ApprovalDecisionInput,
   ApprovalSettled,
   BotCapabilitiesInput,
@@ -66,6 +69,7 @@ import type {
   BotStats,
   BotTextsInput,
   BotTextsPage,
+  BotTextsSaveInput,
   BrokenTarget,
   CapabilityResult,
   CardAction,
@@ -74,6 +78,7 @@ import type {
   ReportReplied,
   ReportReplyInput,
   RestoreResult,
+  SavedResult,
   StatsInput,
   UnansweredHandledInput,
   UnansweredHandledResult,
@@ -92,6 +97,7 @@ import type { AIAdminContext, AIPersona, CapabilityUnit } from '../capabilities/
 import { capabilityCard } from '../capabilities/list.js';
 import { PageInputFields, PageOutputFields, pageOf, readPage } from '../capabilities/paging.js';
 import { approvalOf, textsFor } from '../capabilities/run.js';
+import { settingsFor } from '../capabilities/stores.js';
 import { scriptOf } from '../capabilities/script.js';
 import { readTask } from '../capabilities/tasks.js';
 import { textKeyBase } from '../capabilities/translate.js';
@@ -101,9 +107,6 @@ import { buttonTargets, entryOf, own, textDefaults } from './bot.js';
 import type { ScriptEntry } from './bot.js';
 import { Count, Language, Name, PersonaLabelSchema, Uuid, UuidInput } from './schemas.js';
 
-// =============================================================================
-// The operation shape
-// =============================================================================
 
 /** Input schemas are flat Valibot objects, like a capability's. */
 type AdminInputSchema =
@@ -123,6 +126,8 @@ export interface AIAdminOperation<P> {
   readonly write: boolean;
   /** Only a person runs it: refused to an agent (`byAgent`), before it runs. */
   readonly personOnly: boolean;
+  /** What it does to the bot: who runs it on a tenant's bot (`AI_TENANT_ACCESS`), checked by the adapter first. */
+  readonly task: AIBotTask;
   /** Runs the validated input for the caller. */
   readonly run: (input: unknown, ctx: AIAdminContext<P>) => Promise<CapabilityResult>;
 }
@@ -134,6 +139,7 @@ interface AdminOperationDefinition<I extends AdminInputSchema, O extends v.Gener
   outputSchema: O;
   write: boolean;
   personOnly?: true;
+  task: AIBotTask;
   run: (input: v.InferOutput<I>, ctx: AIAdminContext<P>) => Promise<CapabilityResult<v.InferOutput<O>>>;
 }
 
@@ -146,14 +152,12 @@ function defineAdminOperation<I extends AdminInputSchema, O extends v.GenericSch
     outputSchema: def.outputSchema,
     write: def.write,
     personOnly: def.personOnly === true,
+    task: def.task,
     // why: runAIAdmin parses the input with def.inputSchema before any run, so it is InferOutput<I>
     run: (input, ctx) => def.run(input as v.InferOutput<I>, ctx),
   };
 }
 
-// =============================================================================
-// Settings: publish, restore
-// =============================================================================
 
 /** The note of a publish ("what changed?"), trimmed, required. */
 const Note = v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(AI_LIMITS.VERSION_NOTE_MAX));
@@ -206,7 +210,7 @@ async function publishIssues<P>(
   const issues: { path: string; message: string }[] = [];
   const { bases } = textDefaults(ctx, [draft]);
   for (const [language, texts] of Object.entries(draft.texts))
-    for (const [key, text] of Object.entries(texts)) {
+    for (const key of Object.keys(texts)) {
       const path = `texts.${language}.${key}`;
       if (!bases.has(textKeyBase(key)))
         issues.push({
@@ -245,6 +249,24 @@ const BotSettingsPublishInputSchema = v.object({ note: Note });
 
 const PublishOutputSchema = v.object({ publishedAt: IsoDateTime, versionId: Uuid });
 
+/** Publishes checked settings as a new version, or answers why they cannot be ({@link publishIssues}). */
+async function publishSettings<P>(
+  ctx: AIAdminContext<P>,
+  settings: BotSettings,
+  note: string
+): Promise<CapabilityResult<PublishResult>> {
+  const issues = await publishIssues(ctx, settings);
+  if (issues.length > 0) return { resultType: 'complete', isError: true, issues };
+  const publishedAt = ctx.now().toISOString();
+  const versionId = await ctx.stores.settings.publish({
+    settings,
+    note,
+    author: ctx.caller.sub,
+    at: publishedAt,
+  });
+  return { resultType: 'complete', structuredContent: { publishedAt, versionId } };
+}
+
 /**
  * `botSettingsPublish`: the draft becomes the settings the server applies, recorded as a version
  * with the editor's `note` ("what changed?", required) and the caller's account as author: one
@@ -255,7 +277,7 @@ const PublishOutputSchema = v.object({ publishedAt: IsoDateTime, versionId: Uuid
  * plural form of a known key is known), asks manual approval
  * of a capability that defines no `approval` (its run would throw), names a welcome variant the
  * code does not have, or holds a button whose target does not exist (a capability the app lacks,
- * a faq entry neither live nor stored) or is not offered on `button` (`offeredOn`).
+ * a faq entry neither live nor stored) or that `button` does not start (`startedBy`).
  * Checked here, once, for every adapter. Refused to an agent when the draft lowers an approval of
  * the published settings.
  */
@@ -265,20 +287,31 @@ function botSettingsPublish<P>(): AIAdminOperation<P> {
     inputSchema: BotSettingsPublishInputSchema,
     outputSchema: PublishOutputSchema,
     write: true,
+    task: 'setup',
     run: async (input, ctx) => {
       const { draft, published } = await ctx.stores.settings.read();
       const lowered = agentLowersApproval(ctx, published ?? DEFAULT_BOT_SETTINGS, draft);
       if (lowered) return lowered;
-      const issues = await publishIssues(ctx, draft);
-      if (issues.length > 0) return { resultType: 'complete', isError: true, issues };
-      const publishedAt = ctx.now().toISOString();
-      const versionId = await ctx.stores.settings.publish({
-        settings: draft,
-        note: input.note,
-        author: ctx.caller.sub,
-        at: publishedAt,
-      });
-      return { resultType: 'complete', structuredContent: { publishedAt, versionId } };
+      return publishSettings(ctx, draft, input.note);
+    },
+  });
+}
+
+/**
+ * `botTextsPublish`: the draft's texts go live, with their version and note; everything else stays
+ * as published (never published: the code's). What the draft holds besides its texts stays a
+ * draft. Checked and recorded as {@link botSettingsPublish} does.
+ */
+function botTextsPublish<P>(): AIAdminOperation<P> {
+  return defineAdminOperation({
+    name: 'botTextsPublish',
+    inputSchema: BotSettingsPublishInputSchema,
+    outputSchema: PublishOutputSchema,
+    write: true,
+    task: 'words',
+    run: async (input, ctx) => {
+      const { draft, published } = await ctx.stores.settings.read();
+      return publishSettings(ctx, withDraftTexts(published ?? DEFAULT_BOT_SETTINGS, draft), input.note);
     },
   });
 }
@@ -309,6 +342,7 @@ function botSettingsRestore<P>(): AIAdminOperation<P> {
     inputSchema: BotSettingsRestoreInputSchema,
     outputSchema: RestoreOutputSchema,
     write: true,
+    task: 'setup',
     run: async (input, ctx) => {
       const [found, { draft }] = await Promise.all([
         ctx.stores.settings.version(input.versionId),
@@ -331,9 +365,6 @@ function botSettingsRestore<P>(): AIAdminOperation<P> {
   });
 }
 
-// =============================================================================
-// Held operations: approve, refuse
-// =============================================================================
 
 const TaskInputSchema = v.object({ taskId: v.pipe(v.string(), v.minLength(1), v.maxLength(128)) });
 
@@ -363,6 +394,7 @@ function approve<P>(): AIAdminOperation<P> {
     inputSchema: TaskInputSchema,
     outputSchema: SettledSchema,
     write: true,
+    task: 'review',
     personOnly: true,
     run: async (input, ctx) => {
       const task = await waiting(ctx, input.taskId);
@@ -391,6 +423,7 @@ function refuse<P>(): AIAdminOperation<P> {
     inputSchema: TaskInputSchema,
     outputSchema: SettledSchema,
     write: true,
+    task: 'review',
     personOnly: true,
     run: async (input, ctx) => {
       const task = await waiting(ctx, input.taskId);
@@ -401,9 +434,6 @@ function refuse<P>(): AIAdminOperation<P> {
   });
 }
 
-// =============================================================================
-// Reports: reply
-// =============================================================================
 
 /** What `reportReply` needs from the app: how replies are mailed, and its accounts' addresses. */
 export interface AIReportReplyOptions<P> {
@@ -429,7 +459,7 @@ const ReportRepliedSchema = v.object({ replied: v.literal(true) });
 
 /**
  * `reportReply`: `{ reportId, text }` → the reply mailed to the author (subject
- * `capability.reportReply.subject`, the text escaped) and recorded on the report. An unknown
+ * `capability.reportReply.subject` in the report's language, the text escaped) and recorded on the report. An unknown
  * report: `capability.reportReply.unknown`; an author with no address:
  * `capability.reportReply.noAddress`; nothing sent.
  */
@@ -439,6 +469,7 @@ function reportReply<P>(o: AIReportReplyOptions<P>): AIAdminOperation<P> {
     inputSchema: ReportReplyInputSchema,
     outputSchema: ReportRepliedSchema,
     write: true,
+    task: 'review',
     run: async (input, ctx) => {
       const report = await ctx.stores.reports.get(input.reportId);
       if (!report) return fieldError('reportId', ctx.t('capability.reportReply.unknown'));
@@ -446,11 +477,13 @@ function reportReply<P>(o: AIReportReplyOptions<P>): AIAdminOperation<P> {
         report.email ??
         (report.sub !== null && o.address ? await o.address(report.sub, ctx.platform) : null);
       if (!to) return fieldError('reportId', ctx.t('capability.reportReply.noAddress'));
+      const settings = await settingsFor(ctx.stores, ctx.ai.definition.bot, false);
+      const texts = await textsFor(ctx.ai, report.language, settings, ctx.frameworkTexts);
       const addresses = await resolveAddresses(o.mail, ctx.platform);
       await o.mail.email.send({
         from: addresses.from,
         to,
-        subject: ctx.t('capability.reportReply.subject'),
+        subject: texts.t('capability.reportReply.subject'),
         html: `<p>${escapeHtml(input.text).replace(/\n/g, '<br>')}</p>`,
       });
       if (!(await ctx.stores.reports.reply(report.reportId, input.text, ctx.now().toISOString())))
@@ -460,9 +493,6 @@ function reportReply<P>(o: AIReportReplyOptions<P>): AIAdminOperation<P> {
   });
 }
 
-// =============================================================================
-// FAQ: the site's crawl
-// =============================================================================
 
 /** What `faqSync` needs from the app: its site's sitemap. */
 export interface AIFaqSyncOptions {
@@ -494,6 +524,7 @@ function faqSync<P>(o: AIFaqSyncOptions): AIAdminOperation<P> {
     inputSchema: FaqSyncInputSchema,
     outputSchema: FaqSyncedSchema,
     write: true,
+    task: 'words',
     run: async (_input, ctx) => {
       const crawl = await ctx.stores.faq.sync('crawl', await toRows(await crawlFaq(get, o.sitemap)));
       return { resultType: 'complete', structuredContent: { crawl } };
@@ -501,9 +532,6 @@ function faqSync<P>(o: AIFaqSyncOptions): AIAdminOperation<P> {
   });
 }
 
-// =============================================================================
-// The overview: stats, unanswered questions, capabilities
-// =============================================================================
 
 /** Longest stats period, in days. */
 const STATS_DAYS_MAX = 366;
@@ -539,6 +567,7 @@ function unansweredHandled<P>(): AIAdminOperation<P> {
     inputSchema: UnansweredHandledInputSchema,
     outputSchema: UnansweredHandledOutputSchema,
     write: true,
+    task: 'review',
     run: async (input, ctx) => ({
       resultType: 'complete',
       structuredContent: { handled: await ctx.stores.turns.markHandled(input.text, input.language) },
@@ -588,6 +617,7 @@ function stats<P>(): AIAdminOperation<P> {
     inputSchema: StatsInputSchema,
     outputSchema: StatsOutputSchema,
     write: false,
+    task: 'review',
     run: async (input, ctx) => {
       const until = ctx.now().toISOString();
       const since = sinceDays(ctx, input.days);
@@ -664,7 +694,7 @@ const BotCapabilitiesOutputSchema = v.object({
       title: v.string(),
       description: v.nullable(v.string()),
       browser: v.boolean(),
-      offeredOn: v.array(v.picklist(AI_PLACES)),
+      startedBy: v.array(v.picklist(AI_STARTS)),
       readOnly: v.boolean(),
       destructive: v.boolean(),
       openWorld: v.boolean(),
@@ -704,7 +734,7 @@ const BotCapabilitiesOutputSchema = v.object({
  * guessed; a persona whose set facts already make the `when` false, `can:pro` false in
  * `can:pro and orderCount > 0`, is settled, not undecided, as `whenSettledFor` answers;
  * `conditions`: those facts' conditions in words (`FactDeclaration.condition`), same order,
- * rendered as the title is), where it is offered (`offeredOn`),
+ * rendered as the title is), what starts it (`startedBy`),
  * whether it is on in the draft and the published settings, its effective approval mode
  * there (`approvalOf`) and where it comes from (the editor's setting, or the code), the code's
  * mode, and whether manual approval is possible (the capability defines `approval`), its calls
@@ -721,6 +751,7 @@ function botCapabilities<P>(optional: { canReply: boolean; canSyncFaq: boolean }
     inputSchema: BotCapabilitiesInputSchema,
     outputSchema: BotCapabilitiesOutputSchema,
     write: false,
+    task: 'review',
     run: async (input, ctx) => {
       const { draft, published: stored } = await ctx.stores.settings.read();
       const published = stored ?? DEFAULT_BOT_SETTINGS;
@@ -764,7 +795,7 @@ function botCapabilities<P>(optional: { canReply: boolean; canSyncFaq: boolean }
               description:
                 (table === null ? card.description : texts.find(`capability.${unit.name}.description`)) ?? null,
               browser: cap.browser,
-              offeredOn: [...unit.offeredOn],
+              startedBy: [...unit.startedBy],
               readOnly: annotations.readOnlyHint,
               destructive: annotations.destructiveHint,
               openWorld: annotations.openWorldHint,
@@ -793,9 +824,6 @@ function botCapabilities<P>(optional: { canReply: boolean; canSyncFaq: boolean }
   });
 }
 
-// =============================================================================
-// The bot as the code and the settings make it: texts, script
-// =============================================================================
 
 /** Longest text search (`botTexts`). */
 const SEARCH_MAX = 200;
@@ -888,6 +916,7 @@ function botTexts<P>(): AIAdminOperation<P> {
     inputSchema: BotTextsInputSchema,
     outputSchema: BotTextsOutputSchema,
     write: false,
+    task: 'words',
     run: async (input, ctx) => {
       const { draft, published } = await ctx.stores.settings.read();
       const layers = published ? [draft, published] : [draft];
@@ -938,6 +967,32 @@ function botTexts<P>(): AIAdminOperation<P> {
         (row) => ({ id: row.key, orderBy: { key: row.key } })
       );
       return { resultType: 'complete', structuredContent: { texts, ...paging } };
+    },
+  });
+}
+
+const BotTextsSaveInputSchema = v.object({
+  textEdits: v.array(v.object({ language: Language, key: Name, text: v.nullable(v.string()) })),
+});
+
+const SavedSchema = v.object({ saved: v.literal(true) });
+
+/**
+ * `botTextsSave`: merges text edits into the draft (`applyTextEdits`), the rest of the draft
+ * untouched: how an admin of a tenant changes the wording without the right to write the draft
+ * itself (`ai_bots.draft`, its CRUD).
+ */
+function botTextsSave<P>(): AIAdminOperation<P> {
+  return defineAdminOperation({
+    name: 'botTextsSave',
+    inputSchema: BotTextsSaveInputSchema,
+    outputSchema: SavedSchema,
+    write: true,
+    task: 'words',
+    run: async (input, ctx) => {
+      const { draft } = await ctx.stores.settings.read();
+      await ctx.stores.settings.saveDraft({ ...draft, texts: applyTextEdits(draft.texts, input.textEdits) });
+      return { resultType: 'complete', structuredContent: { saved: true as const } };
     },
   });
 }
@@ -1021,7 +1076,7 @@ const BotScriptOutputSchema = v.object({
  * `crawl`); `editable`: an editor entry (the crawl's is its feeder's). An entry no button reaches
  * is no problem: typed questions reach every entry. Checks: `brokenButtons` (a target
  * that does not exist, in any layer: a capability the app lacks, a faq entry neither live nor
- * stored; or a capability not offered on `button`), `unknownWelcome` (an override of a variant the code no longer has: never applied).
+ * stored; or a capability `button` does not start), `unknownWelcome` (an override of a variant the code no longer has: never applied).
  * Labels are rendered through the draft's texts. Edits are the draft's (`ai_bots`: `welcome`,
  * `scope`) and the faq entries' (`ai_faq_entries`), through their generated CRUD; the paths of the
  * code live in the app's server code, hence an operation.
@@ -1032,12 +1087,12 @@ function botScript<P>(): AIAdminOperation<P> {
     inputSchema: BotScriptInputSchema,
     outputSchema: BotScriptOutputSchema,
     write: false,
+    task: 'words',
     run: async (_input, ctx) => {
       const { draft, published } = await ctx.stores.settings.read();
       const texts: Texts = await textsFor(ctx.ai, ctx.language, draft, ctx.frameworkTexts);
       const targets = await buttonTargets(ctx);
       const { welcome, scope = [], personas = [] } = ctx.ai.definition;
-      // each table's card buttons, once (every verb over the table carries the same ones)
       const cards = new Map<string, { title: string; actions: readonly CardAction[] }>();
       for (const cap of ctx.ai.capabilities)
         for (const [table, spec] of Object.entries(cap.spec.tables ?? {}))
@@ -1082,8 +1137,6 @@ function botScript<P>(): AIAdminOperation<P> {
         ...Object.keys(published?.welcome ?? {}).map((id) => ({ id, layer: 'published' as const })),
       ].filter(({ id }) => !variantIds.has(id));
 
-      // what the draft's buttons reach (faq buttons open entries, whose buttons open more): the
-      // site's crawled entries are listed only then, typed questions reach the rest
       const effective = scriptOf(ctx.ai, draft);
       const byKey = new Map<string, ScriptEntry[]>();
       for (const entry of targets.entries) byKey.set(entry.key, [...(byKey.get(entry.key) ?? []), entry]);
@@ -1149,9 +1202,6 @@ function botScript<P>(): AIAdminOperation<P> {
   });
 }
 
-// =============================================================================
-// The operations of one app
-// =============================================================================
 
 /** What only the app gives the admin function. */
 export interface AIAdminOptions<P> {
@@ -1189,14 +1239,13 @@ export function aiAdminOperations<P>(o: AIAdminOptions<P> = {}): AIAdminOperatio
     stats<P>(),
     botCapabilities<P>({ canReply: o.reportReply !== undefined, canSyncFaq: o.faqSync !== undefined }),
     botTexts<P>(),
+    botTextsSave<P>(),
+    botTextsPublish<P>(),
     botScript<P>(),
   ];
   return new Map(operations.map((operation) => [operation.name, operation]));
 }
 
-// =============================================================================
-// The wire contract: each schema is its @donotdev/core type
-// =============================================================================
 
 /**
  * Every operation's schemas have exactly the shape of their wire types in `@donotdev/core`
@@ -1204,7 +1253,7 @@ export function aiAdminOperations<P>(o: AIAdminOptions<P> = {}): AIAdminOperatio
  * fails the typecheck here. Inputs as a client sends them (`InferInput`: a field with a server
  * default is optional), outputs as returned.
  */
-type AdminOperationWire = [
+type _AdminOperationWire = [
   Expect<SameShape<v.InferInput<typeof BotSettingsPublishInputSchema>, BotSettingsPublishInput>>,
   Expect<SameShape<v.InferOutput<typeof PublishOutputSchema>, PublishResult>>,
   Expect<SameShape<v.InferInput<typeof BotSettingsRestoreInputSchema>, BotSettingsRestoreInput>>,
@@ -1222,5 +1271,7 @@ type AdminOperationWire = [
   Expect<SameShape<v.InferOutput<typeof BotCapabilitiesOutputSchema>, BotCapabilitiesPage>>,
   Expect<SameShape<v.InferInput<typeof BotTextsInputSchema>, BotTextsInput>>,
   Expect<SameShape<v.InferOutput<typeof BotTextsOutputSchema>, BotTextsPage>>,
+  Expect<SameShape<v.InferInput<typeof BotTextsSaveInputSchema>, BotTextsSaveInput>>,
+  Expect<SameShape<v.InferOutput<typeof SavedSchema>, SavedResult>>,
   Expect<SameShape<v.InferOutput<typeof BotScriptOutputSchema>, BotScript>>,
 ];

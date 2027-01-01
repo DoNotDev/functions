@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/ai/tenantFunctions.ts
-
 /**
  * @fileoverview The `ai` and `ai-admin` functions of an app serving one bot per tenant
  * @description One deployed function for every tenant, the tenant named in the path:
@@ -9,7 +7,10 @@
  *
  * - **Unknown tenant:** 404, before anything runs.
  * - **Visitors:** a site key is accepted on its own tenant's paths only.
- * - **Admin function:** the app's admins, and the tenant's members (`dndev_memberships`).
+ * - **Admin function:** the app's admins, and the tenant's members (`dndev_memberships`): role
+ *   `user` reviews the bot, role `admin` also changes and publishes its
+ *   wording (`botTextsSave`, `botTextsPublish`); publishing or restoring the whole settings is the app's
+ *   super role's alone.
  * - **MCP:** each tenant's options name its own `mcp.resource` (e.g. the tenant's address,
  *   rewritten by the app's host to `ai/<tenantId>/mcp`).
  *
@@ -92,7 +93,7 @@ export function createTenantAIFunction(resolve: (tenantId: string) => AIFunction
 /**
  * Creates the `ai-admin` Edge Function of an app with one bot per tenant:
  * `ai-admin/<tenantId>/<operation>`, every operation of {@link createAIAdminFunction}, for the
- * app's admins and the tenant's members. Needs the membership entity (`dndev_memberships`).
+ * app's admins and the tenant's members (the operations of the super role stay its own). Needs the membership entity (`dndev_memberships`).
  *
  * @param resolve - The tenant's options, or null for an unknown tenant (as
  *   {@link createTenantAIFunction})

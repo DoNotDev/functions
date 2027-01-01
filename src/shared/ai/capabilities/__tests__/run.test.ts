@@ -1,13 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/__tests__/run.test.ts
-// runCapability with in-memory stores: the nine steps and Stripe idempotency. Missing key 400,
-// same key + other input 422, same key while running 409, replay of the saved response (errors
-// included), 403 and validation failures not saved (retry with the same key works), key TTL =
-// max(24 h, approval TTL), a forged bot turn in history changes nothing, history capped, fact
-// fills set by the server, actions filtered by when, manual approval returns a task, the editor's
-// approval mode over the code's default, the channel reaches the handler; a capability with a
-// file field: upload_required first (nothing logged), then the handler gets the stored files
-// once the bytes are there, a missing upload an issue, a bad state 400, a test write no upload.
-
 import * as v from 'valibot';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -166,9 +156,7 @@ describe('runCapability', () => {
       body: {
         resultType: 'complete',
         structuredContent: { received: true, echo: 'broken/2' },
-        // secret: when false; openCart: a browser capability, allowed
         actions: [{ name: 'orders', title: 'Commandes' }, { name: 'openCart', title: 'Panier' }],
-        // the logged turn's number (what a rating names)
         _meta: { seq: 1 },
       },
     });
@@ -293,14 +281,12 @@ describe('runCapability', () => {
     expect(res).toMatchObject({ status: 200, body: { resultType: 'complete' } });
     expect((res.body as { _meta?: unknown })._meta).toBeUndefined();
     expect(stores.log).toHaveLength(0);
-    // idempotency always: same key, same input replays without running again
     expect(await run(outside())).toEqual(res);
     expect(problemHandler).toHaveBeenCalledTimes(1);
     expect(await run(outside({ idempotencyKey: null }))).toMatchObject({
       status: 400,
       body: { code: 'idempotency-key-missing' },
     });
-    // a guest is known by its context alone: without one it writes nothing
     expect(await run(outside({ identity: { sub: null } }))).toMatchObject({
       status: 403,
       body: { code: 'permission-denied' },
@@ -374,7 +360,6 @@ describe('runCapability', () => {
     expect(await run(call(GOOD))).toMatchObject({ status: 500, body: { code: 'internal' } });
     expect((await run(call(GOOD))).status).toBe(200);
     expect(problemHandler).toHaveBeenCalledTimes(2);
-    // completed now: the same key replays without running
     expect((await run(call(GOOD))).status).toBe(200);
     expect(problemHandler).toHaveBeenCalledTimes(2);
   });

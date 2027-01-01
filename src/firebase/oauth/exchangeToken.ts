@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/oauth/exchangeToken.ts
-
 /**
  * @fileoverview OAuth token exchange Firebase function
  * @description Factory for the Firebase callable that exchanges OAuth codes for
@@ -23,8 +21,10 @@ import {
   FieldValue,
 } from '@donotdev/firebase/server';
 
-import { assertAuthenticated } from '../../shared/utils/internal/auth.js';
+import { callableError } from './callableError.js';
 import { defineOAuthProviderSecrets } from './providerSecrets.js';
+import { parseTokenResponse } from '../../shared/oauth/tokenResponse.js';
+import { assertAuthenticated } from '../../shared/utils/internal/auth.js';
 
 /**
  * Create the callable that exchanges an OAuth authorization code for tokens.
@@ -73,12 +73,10 @@ async function exchangeTokenHandler(
   data: ExchangeTokenRequest,
   allowed: ReadonlySet<string>
 ): Promise<unknown> {
-  // Verify authentication
   const uid = assertAuthenticated(authUid);
 
   const { provider, purpose, code, redirectUri } = data;
 
-  // Validate required parameters
   if (!provider || !purpose || !code || !redirectUri) {
     throw new HttpsError('invalid-argument', 'Missing required parameters');
   }
@@ -101,7 +99,6 @@ async function exchange(
 ): Promise<unknown> {
   const { purpose, code, redirectUri, codeVerifier } = data;
   try {
-    // Get provider endpoints
     const endpoints = OAUTH_PARTNERS[provider];
     if (!endpoints) {
       throw new HttpsError(
@@ -110,7 +107,6 @@ async function exchange(
       );
     }
 
-    // Get client credentials: {PROVIDER}_CLIENT_ID, {PROVIDER}_CLIENT_SECRET
     const upper = provider.toUpperCase();
     const clientId = process.env[`${upper}_CLIENT_ID`];
     const clientSecret = process.env[`${upper}_CLIENT_SECRET`];
@@ -122,7 +118,6 @@ async function exchange(
       );
     }
 
-    // Exchange code for token
     const tokenResponse = await fetch(endpoints.endpoints.tokenUrl, {
       method: 'POST',
       headers: {
@@ -140,7 +135,6 @@ async function exchange(
     });
 
     if (!tokenResponse.ok) {
-      const errorData = await tokenResponse.text();
       console.error(
         `Token exchange error for ${provider}: ${tokenResponse.status} ${tokenResponse.statusText}`
       );
@@ -149,10 +143,8 @@ async function exchange(
       );
     }
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: untrusted OAuth token response; needs a valibot schema (strict vs loose expires_in is an open owner decision)
-    const tokenData = (await tokenResponse.json()) as any;
+    const tokenData = parseTokenResponse(await tokenResponse.json());
 
-    // Format the credentials
     const credentials = {
       accessToken: tokenData.access_token,
       refreshToken: tokenData.refresh_token || null,
@@ -163,13 +155,11 @@ async function exchange(
       scope: tokenData.scope ? tokenData.scope.split(' ') : [],
     };
 
-    // Get user profile from provider
     let profile = null;
     if (credentials.accessToken) {
       profile = await fetchUserProfile(provider, credentials.accessToken);
     }
 
-    // Save connection to Firestore
     await saveOAuthConnection({
       uid,
       provider,
@@ -190,12 +180,7 @@ async function exchange(
       `OAuth token exchange error for ${provider}:`,
       error instanceof Error ? error.message : 'Unknown error'
     );
-    throw new HttpsError(
-      'internal',
-      error instanceof Error
-        ? error.message
-        : 'Failed to exchange code for token'
-    );
+    throw callableError(error, 'Failed to exchange code for token');
   }
 }
 
@@ -266,17 +251,15 @@ async function saveOAuthConnection(data: {
     };
 
     if (snapshot.empty) {
-      // Create new connection
       await getFirebaseAdminFirestore()
         .collection('oauth_connections')
         .add(connectionData);
     } else {
-      // Update existing connection
       const existingDoc = snapshot.docs[0];
       if (existingDoc) {
         await existingDoc.ref.update({
           ...connectionData,
-          createdAt: existingDoc.data()?.createdAt, // Preserve original creation time
+          createdAt: existingDoc.data()?.createdAt,
         });
       }
     }

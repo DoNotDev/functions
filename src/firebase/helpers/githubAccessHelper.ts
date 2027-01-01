@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/helpers/githubAccessHelper.ts
-
 /**
  * @fileoverview GitHub Access Helper Functions
  * @description Helper functions that can be called directly without Firebase Function wrapper
@@ -18,10 +16,12 @@ import {
 
 import { handleError } from '../../shared/errorHandling.js';
 import { GitHubApiService } from '../../shared/index.js';
+import { withRepositoryAccess } from '../../shared/oauth/githubAccess.js';
 
 /**
  * Grant GitHub repository access to a user (helper function)
- * Can be called directly from other functions
+ * Can be called directly from other functions. With `customClaims`, writes them and records the
+ * access in the `githubAccess` claim, as `grantGitHubAccess` does.
  *
  * @version 0.1.0
  * @since 0.0.1
@@ -32,19 +32,15 @@ export async function grantGitHubAccessHelper(
   githubUsername: string,
   repoConfig: { owner: string; repo: string },
   permission: 'pull' | 'triage' | 'push' | 'maintain' | 'admin' = 'pull',
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-  customClaims?: Record<string, any>
+  customClaims?: Record<string, unknown>
 ): Promise<void> {
-  // Get GitHub Personal Access Token
   const githubToken = process.env.GITHUB_PERSONAL_ACCESS_TOKEN;
   if (!githubToken) {
     throw handleError(new Error('GitHub Personal Access Token not configured'));
   }
 
-  // Create GitHub API service
   const githubApi = new GitHubApiService({ accessToken: githubToken });
 
-  // Check if user is already a collaborator
   const isAlreadyCollaborator = await githubApi.isCollaborator(
     repoConfig.owner,
     repoConfig.repo,
@@ -52,7 +48,6 @@ export async function grantGitHubAccessHelper(
   );
 
   if (!isAlreadyCollaborator) {
-    // Add user as collaborator
     await githubApi.addCollaborator({
       owner: repoConfig.owner,
       repo: repoConfig.repo,
@@ -61,7 +56,6 @@ export async function grantGitHubAccessHelper(
     });
   }
 
-  // Update custom claims if provided
   if (customClaims) {
     const user = await getFirebaseAdminAuth().getUser(userId);
     const currentClaims = user.customClaims || {};
@@ -69,18 +63,14 @@ export async function grantGitHubAccessHelper(
     await getFirebaseAdminAuth().setCustomUserClaims(userId, {
       ...currentClaims,
       ...customClaims,
-      githubAccess: true,
-      githubUsername,
-      githubRepoAccess: {
-        owner: repoConfig.owner,
-        repo: repoConfig.repo,
+      githubAccess: withRepositoryAccess(currentClaims, {
+        ...repoConfig,
+        username: githubUsername,
         permission,
-        grantedAt: new Date().toISOString(),
-      },
+      }),
     });
   }
 
-  // Save to Firestore for redundancy
   if (process.env.SAVE_GITHUB_ACCESS_TO_FIRESTORE === 'true') {
     const db = getFirebaseAdminFirestore();
     await db.collection('githubAccess').doc(userId).set(
@@ -114,13 +104,10 @@ export async function grantGitHubAccessHelper(
 export async function getCustomClaimsHelper(
   userId: string,
   claimKeys?: string[]
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-): Promise<Record<string, any>> {
-  // Get user and claims
+): Promise<Record<string, unknown>> {
   const user = await getFirebaseAdminAuth().getUser(userId);
   const allClaims = user.customClaims || {};
 
-  // Filter claims if specific keys requested
   const requestedClaims = claimKeys
     ? Object.fromEntries(
         claimKeys
@@ -134,7 +121,8 @@ export async function getCustomClaimsHelper(
 
 /**
  * Set custom claims for a user (helper function)
- * Can be called directly from other functions
+ * Can be called directly from other functions. With `merge`, a failed read of the current
+ * claims throws and writes nothing: the merge would erase them.
  *
  * @version 0.1.0
  * @since 0.0.1
@@ -142,28 +130,15 @@ export async function getCustomClaimsHelper(
  */
 export async function setCustomClaimsHelper(
   userId: string,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-  claims: Record<string, any>,
+  claims: Record<string, unknown>,
   merge: boolean = true
 ): Promise<void> {
-  // Get current claims if merging
-  let currentClaims = {};
-  if (merge) {
-    try {
-      const user = await getFirebaseAdminAuth().getUser(userId);
-      currentClaims = user.customClaims || {};
-    } catch (error) {
-      logger.warn('Could not fetch current claims for user', { userId, error });
-    }
-  }
+  const newClaims = merge
+    ? { ...(await getFirebaseAdminAuth().getUser(userId)).customClaims, ...claims }
+    : claims;
 
-  // Merge or replace claims
-  const newClaims = merge ? { ...currentClaims, ...claims } : claims;
-
-  // Set custom claims
   await getFirebaseAdminAuth().setCustomUserClaims(userId, newClaims);
 
-  // Optionally save to Firestore for redundancy
   if (process.env.SAVE_CLAIMS_TO_FIRESTORE === 'true') {
     const db = getFirebaseAdminFirestore();
     await db.collection('userClaims').doc(userId).set(

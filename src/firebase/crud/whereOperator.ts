@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/crud/whereOperator.ts
-
 /**
  * @fileoverview The Firestore operator of a CRUD where clause
  * @description `CrudOperator` has `contains` (a part of a text, any case), which Firestore has no

@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/auth/getCustomClaims.ts
-
 /**
  * @fileoverview Get custom claims Firebase function
  * @description Firebase callable function for retrieving custom user claims
@@ -54,8 +52,7 @@ async function getCustomClaimsLogic(
  * @author AMBROISE PARK Consulting
  */
 export const getCustomClaims = (
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  customSchema?: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>
+  customSchema?: v.BaseSchema<unknown, GetCustomClaimsRequest, v.BaseIssue<unknown>>
 ): CallableFunction<
   GetCustomClaimsRequest,
   Promise<GetCustomClaimsResponse>

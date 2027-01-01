@@ -1,6 +1,6 @@
 {
   "name": "@donotdev/functions",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "private": false,
   "description": "Backend functions for DoNotDev Framework - Firebase, Vercel, and platform-agnostic implementations for auth, billing, CRUD, and OAuth",
   "main": "./lib/firebase/index.js",
@@ -27,6 +27,11 @@
       "types": "./src/vercel/api/index.ts",
       "import": "./src/vercel/api/index.ts",
       "default": "./src/vercel/api/index.ts"
+    },
+    "./vercel/crud": {
+      "types": "./src/vercel/crud.ts",
+      "import": "./src/vercel/crud.ts",
+      "default": "./src/vercel/crud.ts"
     },
     "./shared": {
       "types": "./src/shared/index.ts",

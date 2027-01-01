@@ -1,5 +1,3 @@
-// packages/functions/src/shared/crud/access.ts
-
 /**
  * @fileoverview Write access check wiring for the CRUD server functions.
  * @description The Supabase Edge CRUD functions read and write through the service role and
@@ -19,6 +17,8 @@
  * @author AMBROISE PARK Consulting
  */
 
+import type * as v from 'valibot';
+
 import {
   audienceVerdict,
   describeEntity,
@@ -28,6 +28,7 @@ import {
   getEntityByCollection,
   GUEST_UID,
   guestCaller,
+  USER_ROLES,
   isAdminCaller,
   isFieldVisible,
 } from '@donotdev/core/server';
@@ -39,7 +40,6 @@ import type {
   EntityOwnershipConfig,
   UserRole,
 } from '@donotdev/core/server';
-import type * as v from 'valibot';
 
 /**
  * The caller of a CRUD operation, as the server function's context names it: the account id
@@ -124,7 +124,7 @@ export function entityOf(collection: string, entity?: AnyEntity | Entity): AnyEn
  * @since 0.3.9
  */
 export function callerUid(ctx: { uid: string; userRole: string }): string | null {
-  return ctx.userRole === 'guest' || ctx.uid === GUEST_UID ? null : ctx.uid;
+  return ctx.userRole === USER_ROLES.GUEST || ctx.uid === GUEST_UID ? null : ctx.uid;
 }
 
 /**
@@ -216,28 +216,30 @@ export function ownershipFilterOf(
 
 /**
  * Refuses a read naming a field the caller does not see (`visibility`, rule 9): a filter, a
- * sort or a total over it would disclose its values. Owner and tenant visibilities are refused
- * (they are per row); `hidden` ones always, except `id` (every row's key); a name the entity
- * does not have too.
+ * sort or a total over it would disclose its values. Owner and tenant visibilities are per
+ * row: refused, unless `row` holds what every row of the read has in common (the owner filter
+ * of the caller's own list). `hidden` ones are always refused, except `id` (every row's key);
+ * a name the entity does not have too.
  *
  * @param descriptor - `describeEntity(entity)`
  * @param fields - The fields the read filters, sorts or totals on
  * @param caller - The caller
+ * @param row - The owner and tenant values every row of the read holds
  * @throws {DoNotDevError} `permission-denied`, `details: { collection, field }`
  *
- * @version 0.1.0
+ * @version 0.2.0
  * @since 0.5.0
  */
 export function assertFieldsReadable(
   descriptor: EntityDescriptor,
   fields: Iterable<string>,
-  caller: Caller
+  caller: Caller,
+  row?: Record<string, unknown>
 ): void {
   for (const field of fields) {
-    // a row's id is every read's (its base field is `hidden`: never a column shown, always the key)
     if (field === 'id') continue;
     const described = descriptor.fields[field];
-    if (described && isFieldVisible(described.visibleAt, caller)) continue;
+    if (described && isFieldVisible(described.visibleAt, caller, row, descriptor.access)) continue;
     throw new DoNotDevError('Not allowed', ERROR_CODES.PERMISSION_DENIED, {
       details: { collection: descriptor.collection, field },
     });

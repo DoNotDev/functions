@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/entities/capabilities.ts
-
 /**
  * @fileoverview Entities as capabilities: four verbs taking the table as a parameter
  * (`entityCapabilities`)
@@ -20,7 +18,7 @@
  *     `empty.actions` as buttons);
  *   - `get` {table, id}: one row as a card; `update` {table, id, fields}: changes some editable
  *     fields of one row (a write: an idempotency key, the table's approval), the row as a card.
- *     Both API and MCP only (`offeredOn: ['api', 'mcp']`).
+ *     Both started by `call` only (`startedBy: ['call']`).
  * A table's 1:1 extensions (`extend`, the `EntityExtensions` contract `EntityList` takes: e.g.
  * products → product_offers by `productId`, `where: { isDefault: true }`) are read once per
  * extension per call, through the port with the caller's rules (`field in ids` and its `where`),
@@ -68,7 +66,7 @@ import {
 } from '@donotdev/core/server';
 import type {
   AIEntityVerb,
-  AIPlace,
+  AIStart,
   AnyEntity,
   CapabilityCaller,
   CapabilityAnnotations,
@@ -80,15 +78,6 @@ import type {
   When,
 } from '@donotdev/core/server';
 
-import { isEntity } from '../../crud/access.js';
-import { READ_ONLY } from '../builtins/common.js';
-import { defineCapability } from '../capabilities/define.js';
-import type { Capability, CapabilityContext, CapabilityTable } from '../capabilities/define.js';
-import { ROUTE_LIMITS } from '../capabilities/limits.js';
-import { PageInputFields, PageOutputFields, readPage } from '../capabilities/paging.js';
-import type { ApprovalMode } from '../capabilities/stores.js';
-import { AI_TEXT_FALLBACK } from '../capabilities/translate.js';
-import type { MessagesByLanguage } from '../capabilities/translate.js';
 import {
   browseQuerySchema,
   entityFields,
@@ -114,6 +103,15 @@ import {
 import type { LabelledChoice, SearchExclusion, SearchSubject } from './rank.js';
 import { entityMessages, fallbackLabel } from './texts.js';
 import type { EntityLocales } from './texts.js';
+import { isEntity } from '../../crud/access.js';
+import { READ_ONLY } from '../builtins/common.js';
+import { defineCapability } from '../capabilities/define.js';
+import type { Capability, CapabilityContext, CapabilityTable } from '../capabilities/define.js';
+import { ROUTE_LIMITS } from '../capabilities/limits.js';
+import { PageInputFields, PageOutputFields, readPage } from '../capabilities/paging.js';
+import type { ApprovalMode } from '../capabilities/stores.js';
+import { AI_TEXT_FALLBACK } from '../capabilities/translate.js';
+import type { MessagesByLanguage } from '../capabilities/translate.js';
 
 /** Hints of an entity update: it overwrites values (destructive), the same update twice is one. */
 const ENTITY_UPDATE: CapabilityAnnotations = {
@@ -471,8 +469,8 @@ function tableField(names: readonly string[]) {
 /** The verbs the chat offers on a table without `chat`. */
 export const ENTITY_CHAT_DEFAULT = ['browse', 'search'] as const;
 
-/** Where `get` and `update` are offered, and `browse` / `search` on a table whose `chat` leaves them out. */
-const OUT_OF_CHAT = ['api', 'mcp'] as const satisfies readonly AIPlace[];
+/** What starts `get` and `update`, and `browse` / `search` on a table whose `chat` leaves them out. */
+const OUT_OF_CHAT = ['call'] as const satisfies readonly AIStart[];
 
 /** The gates of a verb's tables (`CapabilityDefinition.tables`): the chat offers the verb where the table lists it. */
 function gatesOf<P>(
@@ -485,7 +483,7 @@ function gatesOf<P>(
       t.name,
       {
         when: t.options.when,
-        ...((t.options.chat ?? ENTITY_CHAT_DEFAULT).some((offered) => offered === verb) ? {} : { offeredOn: OUT_OF_CHAT }),
+        ...((t.options.chat ?? ENTITY_CHAT_DEFAULT).some((offered) => offered === verb) ? {} : { startedBy: OUT_OF_CHAT }),
         ...(t.options.card ? { actions: t.options.card.actions } : {}),
         ...(approval?.[t.name] ? { approval: approval[t.name] } : {}),
       },
@@ -608,7 +606,6 @@ async function groupCard<P>(
   try {
     row = await o.port.get(entity, { id }, ctx);
   } catch (error) {
-    // a group the caller may not see is no group, never the search's failure
     if (error instanceof DoNotDevError && error.code === ERROR_CODES.NOT_FOUND) return null;
     throw error;
   }
@@ -649,7 +646,6 @@ function searchCapability<P>(tables: readonly Table<P>[], o: EntityCapabilitiesO
           },
           actions: (t.options.empty?.actions ?? []).map((name) => ({ name })),
         };
-        // 1. the rows the table offers, of at most SEARCH_READ_MAX read; none: Jev is not asked
         const readRows = (where: readonly EntityFilter[]) =>
           offered.read({
             where,
@@ -659,12 +655,10 @@ function searchCapability<P>(tables: readonly Table<P>[], o: EntityCapabilitiesO
           });
         let read = await readRows([]);
         if (read.length === 0) return nothing;
-        // 2. more than Jev scores: the criteria the text asks for, over the choice fields, pick them
         let filters: EntityFilter[] = [];
         if (read.length > AI_LIMITS.SEARCH_SCORED_MAX) {
           const criteria = buildCriteriaRequest(ctx.jev.model, t.subject, t.choices, input.text);
           if (criteria) filters = criteriaFilters(t.choices, (await ctx.jev.call(criteria, { apiKey })).response);
-          // a table longer than one read: first its rows under the single choices every row fills
           const filled = filters.filter((f) => f.op === 'in' && t.fields.descriptor.fields[f.field]!.required === 'always');
           if (filled.length > 0 && read.length === AI_LIMITS.SEARCH_READ_MAX) {
             const met = await readRows(filled);
@@ -672,8 +666,6 @@ function searchCapability<P>(tables: readonly Table<P>[], o: EntityCapabilitiesO
             read = [...met, ...read.filter((row) => !ids.has(row.id))];
           }
         }
-        // 3. the best SEARCH_SCORED_MAX, 4. Jev's scores: they alone decide what fits
-        // the extensions of the rows scored only: one read each, Jev reads them with the row
         const best = rowsToScore(read, t.textOf, input.text, filters, AI_LIMITS.SEARCH_SCORED_MAX);
         const rows = await extendRows(t, best, o, ctx, offered.extensions);
         const request = buildScoreRequest(
@@ -709,7 +701,7 @@ function getCapability<P>(tables: readonly Table<P>[], o: EntityCapabilitiesOpti
   return defineCapability({
     name: 'get',
     framework: true,
-    offeredOn: OUT_OF_CHAT,
+    startedBy: OUT_OF_CHAT,
     tables: gatesOf(tables, 'get'),
     inputSchema: v.object({ table: tableField(tables.map((t) => t.name)), id: IdSchema }),
     outputSchema: v.object({ cards: cardsSchema(tables) }),
@@ -732,7 +724,7 @@ function updateCapability<P>(tables: readonly Table<P>[], o: EntityCapabilitiesO
   return defineCapability({
     name: 'update',
     framework: true,
-    offeredOn: OUT_OF_CHAT,
+    startedBy: OUT_OF_CHAT,
     tables: gatesOf(tables, 'update', o.approval),
     inputSchema: v.object({
       table: tableField(tables.map((t) => t.name)),
@@ -795,7 +787,6 @@ function rowTextOf(
         const extension = row[ext.key];
         if (typeof extension !== 'object' || extension === null) return [];
         return Object.entries(extension).flatMap(([name, value]) => {
-          // a reference is an id: nothing to read in it
           const text = ext.entity.fields[name]?.type === 'reference' ? null : shownValue(value);
           return text === null ? [] : [`${ext.labelOf(name)}: ${text}`];
         });
@@ -890,7 +881,6 @@ export function entityCapabilities<P>(
     if (isEntity(value)) byCollection.set(value.collection, value as unknown as AnyEntity);
 
   const byVerb = new Map<AIEntityVerb, Table<P>[]>(AI_ENTITY_VERBS.map((verb) => [verb, []]));
-  // an extension key never shadows a field of a table its verbs share the cards of
   const tableFields = new Set(
     Object.keys(o.tables).flatMap((name) => Object.keys(byCollection.get(name)?.fields ?? {}))
   );

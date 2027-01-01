@@ -1,16 +1,3 @@
-// packages/functions/src/shared/ai/entities/__tests__/entityCapabilities.test.ts
-// entityCapabilities: at most four verbs (browse, search, get, update), the table a picklist,
-// each table gated on its own (`tables`: when, chat, approval); each call validated against its
-// table (hidden fields never filtered, sorted nor written, updates within the editable fields);
-// search reads the rows the table offers (none: no Jev call), above the cap picks those to score
-// by the criteria Jev reads and their words, scores with Jev, groups by a reference, drops the rows whose `exclude` field holds what the
-// visitor names to avoid; a table's 1:1 extensions (`extend`) read once per
-// extension per call, set as `row[key]` (null when none or refused), read by the scoring and
-// described in the output schema; handlers only call the port, CRUD errors become issues
-// (a refused role a bare 403); texts per verb and table over the framework sentence; a table's own
-// reply line (found / empty) over its verb's; definition
-// problems in one error.
-
 import * as v from 'valibot';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -191,11 +178,11 @@ describe('entityCapabilities: four verbs over the opted-in tables', () => {
       tables: { products: { verbs: ['browse', 'update'], when: admin, chat: [] } },
       approval: { products: approval },
     });
-    expect(cap('browse').spec.tables).toEqual({ products: { when: admin, offeredOn: ['api', 'mcp'] } });
-    expect(cap('update').spec.tables).toEqual({ products: { when: admin, offeredOn: ['api', 'mcp'], approval } });
+    expect(cap('browse').spec.tables).toEqual({ products: { when: admin, startedBy: ['call'] } });
+    expect(cap('update').spec.tables).toEqual({ products: { when: admin, startedBy: ['call'], approval } });
     expect(cap('update').spec.annotations).toMatchObject({ readOnlyHint: false });
-    expect(cap('update').spec.offeredOn).toEqual(['api', 'mcp']);
-    expect(cap('browse').spec.offeredOn).toEqual(['chat', 'button', 'api', 'mcp']);
+    expect(cap('update').spec.startedBy).toEqual(['call']);
+    expect(cap('browse').spec.startedBy).toEqual(['text', 'button', 'call']);
     expect(cap('browse').spec.origin).toBe('framework');
     expect(tableUnitName('update', 'products')).toBe('update.products');
   });
@@ -243,7 +230,6 @@ describe('entityCapabilities: browse', () => {
       return port.search.mock.calls[0][1].orderBy;
     };
     expect(await orderOf({ field: 'price', direction: 'desc' })).toEqual({ field: 'price', direction: 'desc' });
-    // not required: an empty value is a cursor value too
     expect(await orderOf({ field: 'brandId' })).toEqual({ field: 'brandId', direction: 'asc' });
     expect(await orderOf({ field: 'price', direction: 'desc' }, { orderBy: 'name' })).toEqual({ field: 'name', direction: 'asc' });
     expect(await orderOf({ field: 'createdAt', direction: 'desc' })).toEqual({ field: 'id', direction: 'asc' });
@@ -296,7 +282,6 @@ describe('entityCapabilities: search picks the rows to score, then ranks', () =>
     { id: 'b', name: 'Body milk', category: 'body', skin: ['all'], brandId: 'b2' },
     { id: 'c', name: 'Night cream', category: 'face', skin: ['dry'], brandId: 'b1' },
   ];
-  // criteria: category face (0_0), skin dry (1_0)
   const criteria = {
     [criterionId(0, 0)]: noul(0.9),
     [criterionId(0, 1)]: noul(0.1),
@@ -348,7 +333,6 @@ describe('entityCapabilities: search picks the rows to score, then ranks', () =>
     const { cap, port } = build();
     port.search.mockResolvedValueOnce([...others(CAP), { id: 'z', name: 'Night cream', category: 'face', skin: ['dry'] }]);
     const result = await run(cap('search'), { table: 'products', text: 'a face cream for dry skin' }, contextOf(jev));
-    // the criteria request: one noul per option of each choice field, the wildcard never asked
     expect(Object.keys(jev.requests[0]!.questions)).toEqual([
       criterionId(0, 0),
       criterionId(0, 1),
@@ -393,7 +377,6 @@ describe('entityCapabilities: search picks the rows to score, then ranks', () =>
   it('Jev reads the prices the caller may read, on no list nor card field; never a hidden one', async () => {
     const jev = fakeJev({ [fitId(0)]: score(4), [fitId(1)]: score(4) });
     const { cap, port } = build();
-    // the port leaves out of a row what the caller may not read: the second row has no price
     port.search.mockResolvedValueOnce([
       { id: 'a', name: 'Balm', category: 'face', skin: [], rrp: 48 },
       { id: 'b', name: 'Milk', category: 'face', skin: [] },
@@ -462,7 +445,6 @@ describe('entityCapabilities: search picks the rows to score, then ranks', () =>
     const scores = { [fitId(0)]: score(4), [fitId(1)]: score(4), [fitId(2)]: score(3) };
     const jev = fakeJev({ ...scores, [SEARCH_GATE_ID]: noul(0.9), [excludeId(0)]: noul(0.8), [excludeId(2)]: noul(0.1) });
     const { cap, port } = build({ tables: { products: { ...PRODUCTS, exclude: { field: 'inci' } } } });
-    // inci is no list nor card field: one read of it for the scored rows
     port.search
       .mockResolvedValueOnce(rows)
       .mockResolvedValueOnce([{ id: 'a', inci: 'Aqua, Arachis hypogaea oil' }, { id: 'c', inci: 'Aqua, Glycerin' }]);
@@ -495,7 +477,6 @@ describe('entityCapabilities: search picks the rows to score, then ranks', () =>
       [excludeId(0)]: noul(0),
     });
     const { cap, port } = build({ tables: { products: { ...PRODUCTS, exclude: { field: 'name' } } } });
-    // name is a list field: read from the rows, no other read; a blank value is unknown
     port.search.mockResolvedValueOnce([rows[0]!, { ...rows[1]!, name: ' ' }, { ...rows[2]!, name: null }]);
     const result = await run(cap('search'), { table: 'products', text: 'a cream' }, contextOf(jev));
     expect(port.search).toHaveBeenCalledTimes(1);
@@ -574,7 +555,6 @@ describe('entityCapabilities: extensions (extend)', () => {
     expect(port.search).toHaveBeenLastCalledWith(offerEntity, offerRead(['a']), context);
     const { instructions } = jev.requests[0]!.questions[fitId(0)]!;
     expect(instructions).toContain('priceExclVat: 25');
-    // the link is an id: nothing Jev can read
     expect(instructions).not.toContain('productId');
     expect(result).toMatchObject({ structuredContent: { cards: { items: [{ id: 'a', offer: { priceExclVat: 25 } }] } } });
   });

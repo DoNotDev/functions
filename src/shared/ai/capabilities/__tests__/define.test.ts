@@ -1,13 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/__tests__/define.test.ts
-// defineAI refuses at definition what would fail open or fail in front of a visitor: duplicate
-// or reserved names, a when naming an undeclared fact, fills naming undeclared facts or no
-// field, a required field the chatbot cannot ask, a password field, no unconditional welcome,
-// actions naming no capability or an api one, a capability
-// both api and browser, a named format inside a nested field; a capability over tables without a
-// table or its input field, a button naming none of its chat tables, a table's when or approval
-// that does not hold. A file field (aiFile) needs `files`, one storage folder, and `files` needs
-// a file field. An api capability takes any input.
-
 import * as v from 'valibot';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -89,7 +79,6 @@ describe('defineCapability', () => {
       idempotentHint: true,
       openWorldHint: false,
     });
-    // its own hints still win
     expect(
       defineBrowserCapability({ name: 'openMail', annotations: { openWorldHint: true } }).spec.annotations.openWorldHint
     ).toBe(true);
@@ -153,36 +142,34 @@ describe('defineAI', () => {
         box: v.object({ length: v.number(), width: v.number() }),
       }),
       outputSchema: v.object({ ok: v.literal(true) }),
-      offeredOn: ['api', 'mcp'],
+      startedBy: ['call'],
       handler: done,
     });
-    expect(label.spec.offeredOn).toEqual(['api', 'mcp']);
-    // the defaults: everywhere, a browser capability in the chat
-    expect(cap('faq').spec.offeredOn).toEqual(['chat', 'button', 'api', 'mcp']);
-    expect(defineBrowserCapability({ name: 'openCart' }).spec.offeredOn).toEqual(['chat', 'button']);
+    expect(label.spec.startedBy).toEqual(['call']);
+    expect(cap('faq').spec.startedBy).toEqual(['text', 'button', 'call']);
+    expect(defineBrowserCapability({ name: 'openCart' }).spec.startedBy).toEqual(['text', 'button']);
     expect(() => defineAI(ai({ capabilities: [cap('faq'), label] }))).not.toThrow();
-    // the same input offered everywhere: the chat could not ask it
     expect(() => defineAI(ai({ capabilities: [cap('faq'), cap('parcelLabel', label.spec.inputSchema)] }))).toThrow(/required field "lineIds" cannot be asked/);
   });
 
-  it('refuses a browser capability offered on api or mcp, and a button naming a capability not offered as one', () => {
+  it('refuses a browser capability started by a call, and a button naming a capability no button starts', () => {
     const cart = defineBrowserCapability({ name: 'openCart' });
-    const both = { ...cart, spec: { ...cart.spec, offeredOn: ['button', 'api'] as const } };
-    expect(() => defineAI(ai({ capabilities: [cap('faq'), both] }))).toThrow(/a browser capability is never offered on api or mcp/);
+    const both = { ...cart, spec: { ...cart.spec, startedBy: ['button', 'call'] as const } };
+    expect(() => defineAI(ai({ capabilities: [cap('faq'), both] }))).toThrow(/a browser capability is never started by a call/);
     const label = defineCapability({
       name: 'parcelLabel',
       inputSchema: v.object({}),
       outputSchema: v.object({ ok: v.literal(true) }),
-      offeredOn: ['api', 'mcp'],
+      startedBy: ['call'],
       handler: done,
     });
     const capabilities = [cap('faq'), label];
     expect(() => defineAI(ai({ capabilities, scope: [{ name: 'parcelLabel' }] }))).toThrow(
-      /scope: action "parcelLabel" is not offered as a button/
+      /scope: action "parcelLabel" is not started by a button/
     );
     expect(() =>
       defineAI(ai({ capabilities, welcome: [{ id: 'all', text: 'Hi', actions: [{ name: 'parcelLabel' }] }] }))
-    ).toThrow(/welcome\[0\]: action "parcelLabel" is not offered as a button/);
+    ).toThrow(/welcome\[0\]: action "parcelLabel" is not started by a button/);
   });
 
   it('refuses a named format or a password inside a nested field (checked at the top level only)', () => {
@@ -191,7 +178,7 @@ describe('defineAI', () => {
         name: 'parcelLabel',
         inputSchema: v.object({ lines: v.array(v.object({ order: v.pipe(v.string(), v.metadata({ format })) })) }),
         outputSchema: v.object({ ok: v.literal(true) }),
-        offeredOn: ['api', 'mcp'],
+        startedBy: ['call'],
         handler: done,
       });
     const formats = { orderNumber: { pattern: '^KB-\\d{6}$' } };
@@ -199,7 +186,6 @@ describe('defineAI', () => {
       /field "lines\[\]\.order" has format "orderNumber" inside a nested field/
     );
     expect(() => defineAI(ai({ capabilities: [cap('faq'), nested('password')] }))).toThrow(/format "password" inside a nested field/);
-    // a JSON Schema format the converter emits (Valibot checks it) is fine at any depth
     expect(() => defineAI(ai({ capabilities: [cap('faq'), nested('uuid')] }))).not.toThrow();
   });
 
@@ -278,7 +264,6 @@ describe('defineAI', () => {
         facts: { orderCount: { type: 'number', condition: 'fact.orderCount', resolve: async () => 0 } },
         personas: [
           { id: 'guest', label: 'persona.guest', facts: { 'can:signed-in': false, 'can:admin': false, 'can:pro': false, orderCount: 0 } },
-          // a count left out: the conditions naming it depend on the caller
           { id: 'pro', label: 'persona.pro', facts: { 'can:signed-in': true, 'can:admin': false, 'can:pro': true } },
         ],
       })
@@ -343,7 +328,7 @@ describe('a capability over tables', () => {
   });
 
   it('a button names one of its tables offered as a button; per-table whens are checked; approvals are per table', () => {
-    const browse = rows({ orders: { when: { fact: 'can:orders:view', op: 'truthy' } }, notes: { offeredOn: ['api', 'mcp'] } });
+    const browse = rows({ orders: { when: { fact: 'can:orders:view', op: 'truthy' } }, notes: { startedBy: ['call'] } });
     const permissions = ['orders:view'];
     expect(() => defineAI(ai({ capabilities: [cap('faq'), browse], permissions, scope: [{ name: 'browse', arguments: { table: 'orders' } }] }))).not.toThrow();
     expect(() => defineAI(ai({ capabilities: [cap('faq'), browse], permissions, scope: [{ name: 'browse' }] }))).toThrow(
@@ -351,7 +336,7 @@ describe('a capability over tables', () => {
     );
     expect(() =>
       defineAI(ai({ capabilities: [cap('faq'), browse], permissions, scope: [{ name: 'browse', arguments: { table: 'notes' } }] }))
-    ).toThrow(/action "browse.notes" is not offered as a button/);
+    ).toThrow(/action "browse.notes" is not started by a button/);
     expect(() => defineAI(ai({ capabilities: [cap('faq'), browse] }))).toThrow(/table "orders" when/);
     const carded = rows({ orders: { actions: [{ name: 'nope', fields: { purchase: 'id' } }] } });
     expect(() => defineAI(ai({ capabilities: [cap('faq'), carded] }))).toThrow(

@@ -1,19 +1,8 @@
-// packages/functions/src/shared/ai/capabilities/__tests__/route.test.ts
-// ai/route: candidates are the capabilities with a description whose when holds (disabled ones
-// out), a capability over tables once per table the chat offers ("<verb>.<table>", its own when
-// and switch, routed with `arguments: { table }`), plus the internal criteria; outcomes
-// capability / offtopic (low confidence too) / gibberish / abuse / blocked / unavailable;
-// gibberish and abuse counted, the hit reaching the block answers blocked, a blocked caller gets
-// blocked without Jev; Jev down → fallback classifier → unavailable + contact; offtopic offers the
-// scope and contact, blocked contact; session cap; typing closed and foreign context refused;
-// every routed text logged; complaints are left to the capabilities (`bug`), not off topic. An
-// capability kept out of the chat is never a candidate nor a scope button.
-
 import * as v from 'valibot';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { AI_ROUTE } from '@donotdev/core/server';
 import type { CallerIdentity } from '@donotdev/core/server';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { defineCapability } from '../define';
 import type { AIRegistry } from '../define';
@@ -72,11 +61,8 @@ describe('routeText', () => {
       body: { outcome: 'capability', name: 'problem', confidence: 0.9, _meta: { seq: 1 } },
     });
     const question = requests[0]!.questions.route as { criteria: Record<string, string> };
-    // faq disabled, orders/contact without description, secret's when false, openCart a button
     expect(Object.keys(question.criteria)).toEqual(['problem', '@offtopic', '@gibberish', '@abuse']);
-    // a complaint about the site or the chat is a report (the app's `bug`), never off topic
     expect(question.criteria['@offtopic']).not.toMatch(/complain/i);
-    // jokes are the joke answer's, asked or told (owner 2026-12-08): never claimed by off topic
     expect(question.criteria['@offtopic']).not.toMatch(/joke/i);
     expect(requests[0]!.state).toBe('my parcel is broken');
     expect(stores.log.at(-1)).toMatchObject({ kind: 'route', capability: 'problem', sub: 'u1' });
@@ -119,7 +105,6 @@ describe('routeText', () => {
   };
 
   it('offtopic carries the scope buttons and contact, gibberish the scope, filtered by their targets\' when; unavailable carries contact only; abuse none', async () => {
-    // the scope is [faq, problem, openCart]: the caller may use all three
     expect(await actionNames('hmm', jevAnswer('@abuse', 0.4))).toEqual(['faq', 'problem', 'openCart', 'contact']);
     expect(await actionNames('weather?', jevAnswer('@offtopic'))).toEqual(['faq', 'problem', 'openCart', 'contact']);
     expect(await actionNames('qsdfqsdf', jevAnswer('@gibberish'))).toEqual(['faq', 'problem', 'openCart']);
@@ -138,7 +123,6 @@ describe('routeText', () => {
   it("the editor's published scope replaces the code's; null keeps the code's", async () => {
     stores = freshStores({ disabled: [], approval: {}, texts: {}, retentionDays: null, scope: [{ name: 'contact' }, { name: 'secret' }] });
     contextId = await stores.contexts.open(user, null);
-    // secret needs can:admin: filtered like any button
     expect(await actionNames('weather?', jevAnswer('@offtopic'))).toEqual(['contact']);
     stores = freshStores({ disabled: [], approval: {}, texts: {}, retentionDays: null, scope: null });
     contextId = await stores.contexts.open(user, null);
@@ -160,7 +144,6 @@ describe('routeText', () => {
     expect((await route('insult', jev)).body).toMatchObject({ outcome: 'abuse', text: 'Stay courteous' });
     expect(counters.hits.get(AI_ROUTE.ABUSE_KEY)).toBe(1);
     expect(stores.log.map((t) => t.outcome)).toEqual(['offtopic', 'abuse']);
-    // each logged route answers its turn number in the context
     expect((await route('again', fakeJev(jevAnswer('faq')).jev)).body).toMatchObject({ _meta: { seq: 3 } });
   });
 
@@ -191,7 +174,7 @@ describe('routeText', () => {
       tables: {
         products: {},
         orders: { when: { fact: 'can:orders:view', op: 'truthy' } },
-        notes: { offeredOn: ['api', 'mcp'] },
+        notes: { startedBy: ['call'] },
         stock: { when: { fact: 'can:admin', op: 'truthy' } },
       },
       handler: async () => ({ resultType: 'complete', structuredContent: {} }),
@@ -212,7 +195,6 @@ describe('routeText', () => {
     const { jev, requests } = fakeJev(jevAnswer('browse.products'));
     const res = await route('show me your products', jev, { ai });
     const question = requests[0]!.questions.route as { criteria: Record<string, string> };
-    // orders switched off, notes kept out of the chat, stock's when false
     expect(Object.keys(question.criteria)).toEqual(['faq', 'browse.products', '@offtopic', '@gibberish', '@abuse']);
     expect(question.criteria['browse.products']).toBe('Listing products');
     expect(res.body).toEqual({

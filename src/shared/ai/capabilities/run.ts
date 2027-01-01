@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/run.ts
-
 /**
  * @fileoverview Running one capability call: the server's single door
  * @description Every channel (the chatbot's `ai/<name>` path, the MCP wrapper, OpenAPI clients)
@@ -10,8 +8,8 @@
  *      context and logs no turn; a guest only reads (it is known by its context alone, 403);
  *   3. a writing capability (`readOnlyHint: false`) needs an idempotency key (`Idempotency-Key`
  *      header, else the body's `idempotencyKey`; 400 `AI_ERROR.KEY_MISSING` / `KEY_INVALID`);
- *   4. disabled by the editor, not offered to this caller (`offeredOn`: an agent, `byAgent`, calls
- *      what is on `mcp`; a person what is on `chat`, `button` or `api`, one HTTP path) or `when`
+ *   4. disabled by the editor, not started by this caller (`startedBy`: an agent, `byAgent`, only
+ *      by `call`; a person by any of them, one HTTP path) or `when`
  *      false: 403 `permission-denied`, never naming the fact (a capability over tables: the
  *      call's table too, checked the same way);
  *   5. validate the input (fact fills set by the server first): `isError` + issues, NOT saved;
@@ -43,10 +41,10 @@
 
 import * as v from 'valibot';
 
-import { AI_ERROR, AI_LIMITS, AI_PLACES, AICardActionSchema, ERROR_CODES } from '@donotdev/core/server';
+import { AI_ERROR, AI_LIMITS, AI_STARTS, AICardActionSchema, ERROR_CODES } from '@donotdev/core/server';
 import type {
   Action,
-  AIPlace,
+  AIStart,
   AITestDebug,
   CallerIdentity,
   CapabilityResult,
@@ -60,7 +58,7 @@ import { idempotent } from '../../idempotency/index.js';
 import { logger } from '../../logger.js';
 import { byAgent, createFactResolver } from './caller.js';
 import type { FactResolver } from './caller.js';
-import { capabilityUnits, CHAT_PLACES, isOffered, tableOf, unitOf } from './define.js';
+import { capabilityUnits, CHAT_STARTS, startsBy, tableOf, unitOf } from './define.js';
 import type {
   AIAdminContext,
   AIChannel,
@@ -70,7 +68,7 @@ import type {
   CapabilityContext,
   CapabilityUnit,
 } from './define.js';
-import { requestUploads, takeUploads } from './files.js';
+import { requestUploads, storedInput, takeUploads } from './files.js';
 import type { FileCall } from './files.js';
 import { aiLimits } from './limits.js';
 import type { AILimits } from './limits.js';
@@ -94,6 +92,8 @@ export interface CapabilityRequest {
   identity: CallerIdentity;
   /** The entry the call came through (`dispatchAI`: `http`; `handleMcp`: `mcp`). */
   channel: AIChannel;
+  /** Whose keys a guest's call uses when each call opens its own context (MCP). Absent: the context's. */
+  guest?: string;
 }
 
 /**
@@ -109,6 +109,12 @@ export type CapabilityResponse = AIResponse<CapabilityResult>;
 export interface RunDeps<P> {
   stores: AIStores;
   platform: P;
+  /**
+   * The adapter's context of another caller than the request's: an approved task runs with its
+   * requester's (rights, `can`, facts), never the approver's. Absent: `platform` holds nothing of
+   * the caller.
+   */
+  platformOf?: (identity: CallerIdentity) => Promise<P>;
   /** The framework's `capability.*` texts of a language, flat (the first text layer). */
   frameworkTexts: (language: string) => Messages | undefined;
   /** The Jev client (built-ins that match or check text: faq, answer; the entity verb search). */
@@ -206,35 +212,35 @@ async function holds(when: When | undefined, facts: FactResolver): Promise<boole
 }
 
 /**
- * Whether one unit (a capability, or a capability on one table) may be used now, where it is
- * asked: the capability and the unit not switched off, offered on one of `places` (`offeredOn`),
- * the capability's `when` and the unit's hold (fail-closed). The one gate: where and who.
+ * Whether one unit (a capability, or a capability on one table) may be started now:
+ * the capability and the unit not switched off, started by one of `starts` (`startedBy`),
+ * the capability's `when` and the unit's hold (fail-closed). The one gate: how and who.
  *
  * @param unit - The unit ({@link capabilityUnits})
- * @param places - The places asked (one is enough)
+ * @param starts - The starts asked (one is enough)
  * @param settings - The served settings
  * @param facts - The call's fact resolver
  * @returns True when allowed
  */
 export async function unitAllowed(
   unit: CapabilityUnit<unknown>,
-  places: readonly AIPlace[],
+  starts: readonly AIStart[],
   settings: BotSettings,
   facts: FactResolver
 ): Promise<boolean> {
   const { cap } = unit;
   if (settings.disabled.includes(cap.name) || settings.disabled.includes(unit.name)) return false;
-  if (!isOffered(unit, places)) return false;
+  if (!startsBy(unit, starts)) return false;
   return (await holds(cap.spec.when, facts)) && (await holds(unit.when, facts));
 }
 
 /**
- * Whether a capability may be called now by this caller on one of `places` ({@link unitAllowed});
+ * Whether a capability may be called now by this caller by one of `starts` ({@link unitAllowed});
  * a capability over tables on `table` when given (that table's unit), else on at least one of its
  * tables.
  *
  * @param cap - The capability
- * @param places - The places asked (one is enough)
+ * @param starts - The starts asked (one is enough)
  * @param settings - The bot's published settings
  * @param facts - The call's fact resolver
  * @param table - The call's table (a capability over tables), when it names one of them
@@ -242,20 +248,20 @@ export async function unitAllowed(
  */
 export async function capabilityAllowed(
   cap: Capability<unknown>,
-  places: readonly AIPlace[],
+  starts: readonly AIStart[],
   settings: BotSettings,
   facts: FactResolver,
   table?: string
 ): Promise<boolean> {
   for (const unit of capabilityUnits(cap))
-    if ((table === undefined || unit.table === table) && (await unitAllowed(unit, places, settings, facts))) return true;
+    if ((table === undefined || unit.table === table) && (await unitAllowed(unit, starts, settings, facts))) return true;
   return false;
 }
 
 /**
  * Each unit's gate for one request's facts and settings (the test mode's debug line): its
  * `when` as a formula (a table's: the table's), whether the settings turn it off, and
- * {@link unitAllowed}'s answer wherever it is offered.
+ * {@link unitAllowed}'s answer whatever starts it.
  *
  * @param ai - The AI registry
  * @param settings - The served settings
@@ -275,7 +281,7 @@ export async function capabilityGates<P>(
         name: unit.name,
         when: when ? describeWhen(when) : null,
         disabled: settings.disabled.includes(cap.name) || settings.disabled.includes(unit.name),
-        allowed: await unitAllowed(unit, AI_PLACES, settings, facts),
+        allowed: await unitAllowed(unit, AI_STARTS, settings, facts),
       });
     }
   return gates;
@@ -352,7 +358,6 @@ export async function runCapability<P>(
   const { stores, platform } = deps;
   const { identity, channel } = req;
 
-  // 1. envelope
   const cap = ai.get(req.name);
   if (!cap?.spec.handler) return fail(ERROR_CODES.NOT_FOUND, 'Unknown capability');
   const { spec } = cap;
@@ -363,35 +368,27 @@ export async function runCapability<P>(
   }
   const call = parsed.output;
 
-  // the test mode: granted or refused before anything else (test.ts)
   const opened = await openTest(ai, call.test, identity, channel, platform);
   if (testRefused(opened)) return opened;
   const test = opened;
 
-  // 2. context: a chat turn's is the caller's; outside a chat, a guest only reads (it is known by
-  // its context alone: its tasks and idempotency keys hang on it)
   const writing = !spec.annotations.readOnlyHint;
   const chat = call.contextId !== undefined;
   if (chat ? !(await stores.contexts.check(call.contextId!, identity)) : identity.sub === null && writing)
     return fail(ERROR_CODES.PERMISSION_DENIED, 'Conversation context is invalid or expired');
 
-  // 3. key
   const key = writing ? req.idempotencyKey : null;
   if (writing && !key)
     return fail(ERROR_CODES.INVALID_ARGUMENT, 'Idempotency-Key required', AI_ERROR.KEY_MISSING);
 
-  // 4. disabled / offeredOn / when (in test: the persona's facts, the served settings)
   const settings = await settingsFor(stores, ai.definition.bot, test?.draft ?? false);
   const facts = requestFacts(ai, identity, platform, test);
-  // a person's window and their own client share one HTTP path: nothing tells them apart
-  const places: readonly AIPlace[] = byAgent(channel, identity) ? ['mcp'] : [...CHAT_PLACES, 'api'];
-  // a capability over tables: the call's table (an unknown one fails the input validation below)
-  if (!(await capabilityAllowed(cap, places, settings, facts, tableOf(cap, call.arguments))))
+  const starts: readonly AIStart[] = byAgent(channel, identity) ? ['call'] : AI_STARTS;
+  if (!(await capabilityAllowed(cap, starts, settings, facts, tableOf(cap, call.arguments))))
     return fail(ERROR_CODES.PERMISSION_DENIED, 'Not allowed');
   const texts = async () =>
     testTexts(await textsFor(ai, call.language, settings, deps.frameworkTexts), test);
 
-  // 5. input: fact fills are the server's, whatever the client sent
   const factFills = Object.entries(spec.fill).flatMap(([field, fill]) =>
     typeof fill === 'object' ? [[field, fill.fact] as const] : []
   );
@@ -410,8 +407,6 @@ export async function runCapability<P>(
   if (!input.success || issues.length > 0)
     return { status: 200, body: { resultType: 'complete', isError: true, issues } };
 
-  // 6. files (`files.ts`): uploaded first, then the handler gets them as stored; nothing in a
-  // test write (no handler runs)
   let value: unknown = input.output;
   if (spec.files && !(test && writing)) {
     const files: FileCall = {
@@ -434,14 +429,11 @@ export async function runCapability<P>(
     }
     if (taken !== null) value = taken.input;
   }
-  // the input validated: a capability over tables names one of its tables
   const unit = unitOf(cap, value as Record<string, unknown>)!;
-  // outside a chat: a context of its own (tasks and reports name one), never a conversation
   const contextId = call.contextId ?? (await stores.contexts.open(identity, null));
   /** What the call returned (test debug): the checked result; null when nothing ran. */
   let output: CapabilityResult | null = null;
   const handle = async (): Promise<CapabilityResult> => {
-    // a write never runs in test: no handler, task, mail or key; it says what it would have done
     if (test && writing) {
       const t = await texts();
       return {
@@ -481,6 +473,19 @@ export async function runCapability<P>(
     return output;
   };
 
+  /**
+   * Logs the turn; null when the log failed: the call has run, so its answer is still sent (without
+   * a turn number) and its key kept. A failure here would make the retry write twice.
+   */
+  const logTurn = async (turn: Parameters<typeof stores.turns.append>[0]): Promise<number | null> => {
+    try {
+      return await stores.turns.append(turn);
+    } catch (error) {
+      await logger.error(`[ai] capability "${cap.name}": the turn was not logged`, { error });
+      return null;
+    }
+  };
+
   /** The handler or task, then the turn log (steps 7 and 8). */
   const respond = async (): Promise<CapabilityResponse> => {
     let response: CapabilityResponse;
@@ -494,15 +499,12 @@ export async function runCapability<P>(
       }
     }
     if (!chat) return response;
-    // the visitor's words: the field taking the message or the label when it holds them, else the
-    // pressed label (a button to a capability that also takes typed text: faq's `question` is empty)
     const said = Object.entries(spec.fill).find(([, fill]) => fill === 'message' || fill === 'label');
     const text = (said ? (value as Record<string, unknown>)[said[0]] : undefined) ?? call.label;
     const reply = response.status === 200 && response.body.resultType === 'complete' && !('isError' in response.body)
       ? (response.body.structuredContent as { text?: unknown } | undefined)?.text
       : undefined;
-    // the turn's seq goes in the result's _meta, so a replay carries it too
-    const seq = await stores.turns.append({
+    const seq = await logTurn({
       contextId,
       at: now().toISOString(),
       kind: 'call',
@@ -518,7 +520,7 @@ export async function runCapability<P>(
       message: spec.widget ? null : response.body,
       ...(test ? { test: true as const } : {}),
     });
-    if (response.status !== 200) return response;
+    if (response.status !== 200 || seq === null) return response;
     if (!test) return { status: 200, body: { ...response.body, _meta: { seq } } };
     const debug = testDebug(test, await capabilityGates(ai, settings, facts), {
       call: { name: cap.name, input: value, output, blocked: writing },
@@ -527,12 +529,9 @@ export async function runCapability<P>(
   };
 
   try {
-    // in test nothing is kept: a write never ran, so no key is taken nor saved
     if (test) return await respond();
-    // 6-9. idempotency around the handler or task, the turn log, the saved response
     const retentionMs = Math.max(AI_LIMITS.IDEMPOTENCY_TTL_MS, unit.approval?.ttlMs ?? 0);
-    // a guest has no account: its context (a high-entropy server handle) is its identity
-    const sub = identity.sub ?? `guest:${contextId}`;
+    const sub = identity.sub ?? `guest:${req.guest ?? contextId}`;
     const caller = identity.act ? `${sub}#${identity.act.sub}` : sub;
     return await idempotent<CapabilityResponse>(
       deps.stores.idempotency,
@@ -623,27 +622,30 @@ async function handlerContext<P>(
 /**
  * Runs an approved task: the requester's `when` and the editor's switch are checked again (a
  * permission withdrawn since the request denies), the stored input is parsed again, the handler
- * runs as the requester in the task's context and language, the task id as idempotency key, on
+ * runs as the requester (`RunDeps.platformOf`) in the task's context and language, the task id as idempotency key, on
  * the approver's channel.
  */
 async function runTask<P>(
   ai: AIRegistry<P>,
-  deps: RunDeps<P>,
+  approver: RunDeps<P>,
   settings: BotSettings,
   channel: AIChannel,
   task: AITask
 ): Promise<CapabilityResult> {
   const cap = ai.get(task.capability);
   if (!cap?.spec.handler) throw new Error(`task ${task.taskId}: capability "${task.capability}" is not defined`);
+  const deps = approver.platformOf
+    ? { ...approver, platform: await approver.platformOf(task.requester) }
+    : approver;
   const facts = createFactResolver(ai, task.requester, deps.platform);
-  // the place was checked when it was asked: an approved task runs wherever it came from
-  if (!(await capabilityAllowed(cap, AI_PLACES, settings, facts, tableOf(cap, task.input as Record<string, unknown>))))
+  if (!(await capabilityAllowed(cap, AI_STARTS, settings, facts, tableOf(cap, task.input as Record<string, unknown>))))
     return { resultType: 'complete', isError: true, issues: [{ message: 'Not allowed' }] };
-  const input = v.safeParse(cap.spec.inputSchema, task.input);
+  const stored = storedInput(cap.spec.files?.fields ?? {}, task.input as Record<string, unknown>);
+  const input = v.safeParse(cap.spec.inputSchema, stored.input);
   if (!input.success) throw new Error(`task ${task.taskId}: the stored input no longer fits "${cap.name}"`);
   const texts = await textsFor(ai, task.language, settings, deps.frameworkTexts);
   const result = await cap.spec.handler(
-    input.output,
+    stored.restore(input.output as Record<string, unknown>),
     await handlerContext(ai, deps, settings, texts, task.requester, channel, facts, {
       contextId: task.contextId,
       key: task.taskId,
@@ -694,7 +696,6 @@ async function checkResult<P>(
   const { outputSchema } = cap.spec;
   if (outputSchema && !v.safeParse(outputSchema, result.structuredContent).success)
     throw new Error(`capability "${cap.name}" returned content outside its outputSchema`);
-  // a chat answer's cards' buttons (`cards.actions`) are offered actions like the result's own
   const carded = v.safeParse(CardsWithActions, result.structuredContent);
   const actions = result.actions ? await allowedActions(ai, result.actions, settings, facts, texts) : undefined;
   return {

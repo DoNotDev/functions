@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/entities/port.ts
-
 /**
  * @fileoverview The entity port: what a provider gives the entity verbs
  * @description The entity verbs (`entityCapabilities`) only describe and validate; every

@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/builtins/faqSync.ts
-
 /**
  * @fileoverview The site's FAQ crawl, and the faq entry schema the app's entries share
  * @description The site crawl (`sitemap`: every `FAQPage` JSON-LD question of the sitemap's
@@ -19,7 +17,7 @@
 
 import * as v from 'valibot';
 
-import { AI_FAQ } from '@donotdev/core/server';
+import { AI_FAQ, getErrorMessage } from '@donotdev/core/server';
 import type { Action } from '@donotdev/core/server';
 
 import { sha256Hex } from '../../idempotency/fingerprint.js';
@@ -99,12 +97,18 @@ export async function toRows(
   return rows;
 }
 
-// =============================================================================
-// Crawler parsing
-// =============================================================================
 
-/** The `<loc>` URLs of a sitemap, and whether it is a sitemap index (its URLs are sitemaps). */
-export function parseSitemap(xml: string): { index: boolean; urls: string[] } {
+/**
+ * The `<loc>` URLs of a sitemap, and whether it is a sitemap index (its URLs are sitemaps).
+ *
+ * @param xml - The document
+ * @param url - Its URL (errors)
+ * @returns Its URLs
+ * @throws {Error} Neither a `<urlset>` nor a `<sitemapindex>` (e.g. the site's HTML page answering
+ *   200): read as an empty sitemap, it would delete every crawled entry
+ */
+export function parseSitemap(xml: string, url: string): { index: boolean; urls: string[] } {
+  if (!/<(?:urlset|sitemapindex)[\s>\/]/i.test(xml)) throw new Error(`faqSync: ${url} is not a sitemap`);
   const urls = [...xml.matchAll(/<loc>\s*([^<]+?)\s*<\/loc>/gi)].map((match) =>
     decodeEntities(match[1]!)
   );
@@ -179,7 +183,7 @@ export function parseFaqPage(
       parsed = JSON.parse(block[1]!);
     } catch (error) {
       throw new Error(
-        `${url}: a JSON-LD block is not JSON (${error instanceof Error ? error.message : String(error)})`
+        `${url}: a JSON-LD block is not JSON (${getErrorMessage(error)})`
       );
     }
     for (const page of jsonLdNodes(parsed).filter((node) => isType(node, 'FAQPage'))) {
@@ -202,7 +206,7 @@ export function parseFaqPage(
  * @param get - HTTP client
  * @param sitemapUrl - The sitemap (or sitemap index)
  * @returns The questions as entries for everyone, `source` their page
- * @throws {Error} A failed fetch, a page with questions and no `<html lang>`
+ * @throws {Error} A failed fetch, a sitemap URL that answers something else, a page with questions and no `<html lang>`
  */
 export async function crawlFaq(
   get: typeof fetch,
@@ -215,11 +219,11 @@ export async function crawlFaq(
     return response.text();
   };
   const sameOrigin = (url: string) => new URL(url, origin).origin === origin;
-  const root = parseSitemap(await read(sitemapUrl));
+  const root = parseSitemap(await read(sitemapUrl), sitemapUrl);
   const pages = root.index
     ? (
         await Promise.all(
-          root.urls.filter(sameOrigin).map(async (url) => parseSitemap(await read(url)).urls)
+          root.urls.filter(sameOrigin).map(async (url) => parseSitemap(await read(url), url).urls)
         )
       ).flat()
     : root.urls;

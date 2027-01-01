@@ -1,5 +1,3 @@
-// packages/functions/src/shared/utils/internal/rateLimiter.ts
-
 /**
  * @fileoverview Server-side rate limiting utilities
  * @description Rate limiting implementation for Firebase Functions and Vercel
@@ -13,6 +11,7 @@ import type {
   ServerRateLimitConfig as RateLimitConfig,
   ServerRateLimitResult as RateLimitResult,
 } from '@donotdev/core';
+import { getErrorMessage } from '@donotdev/core/server';
 
 import { logger } from '../../logger.js';
 
@@ -34,14 +33,66 @@ async function getFirestore() {
   return getFirebaseAdminFirestore();
 }
 
-// In-memory storage for rate limiting (in production, use Redis or Firestore)
+/**
+ * One attempt against a limit.
+ *
+ * @param entry - The stored count, undefined for a first attempt
+ * @param config - The limit
+ * @param now - The time of the attempt
+ * @returns The answer, and the count to store (null while a block runs: nothing changes)
+ */
+function attempt(
+  entry: RateLimitEntry | undefined,
+  config: RateLimitConfig,
+  now: number
+): { result: RateLimitResult; next: RateLimitEntry | null } {
+  if (entry?.blockUntil && now < entry.blockUntil) {
+    return { result: blockedUntil(entry.blockUntil, now), next: null };
+  }
+
+  const current: RateLimitEntry =
+    entry && now < entry.windowStart + config.windowMs
+      ? entry
+      : { attempts: 0, windowStart: now, blockUntil: null };
+
+  if (current.attempts >= config.maxAttempts) {
+    const blockUntil = now + config.blockDurationMs;
+    return { result: blockedUntil(blockUntil, now), next: { ...current, blockUntil } };
+  }
+
+  const attempts = current.attempts + 1;
+  return {
+    result: {
+      allowed: true,
+      remaining: config.maxAttempts - attempts,
+      resetAt: new Date(current.windowStart + config.windowMs),
+      blockRemainingSeconds: null,
+    },
+    next: { ...current, attempts },
+  };
+}
+
+function blockedUntil(blockUntil: number, now: number): RateLimitResult {
+  return {
+    allowed: false,
+    remaining: 0,
+    resetAt: new Date(blockUntil),
+    blockRemainingSeconds: Math.ceil((blockUntil - now) / 1000),
+  };
+}
+
+function logNewBlock(key: string, next: RateLimitEntry | null, result: RateLimitResult): void {
+  if (!next || result.allowed) return;
+  logger.warn('Rate limit exceeded', { key, attempts: next.attempts, blockUntil: result.resetAt });
+}
+
 const rateLimitStore = new Map<string, RateLimitEntry>();
 
 /**
- * Check rate limit for a given key using in-memory storage
- * For production, this should be replaced with Redis or Firestore
+ * Check rate limit for a given key using in-memory storage: one process only, lost on restart.
+ * A deployed function counts with {@link checkRateLimitWithFirestore}.
  *
- * @version 0.1.0
+ * @version 0.2.0
  * @since 0.0.1
  * @author AMBROISE PARK Consulting
  */
@@ -49,80 +100,21 @@ export async function checkRateLimit(
   key: string,
   config: RateLimitConfig
 ): Promise<RateLimitResult> {
-  const now = Date.now();
-  const entry = rateLimitStore.get(key);
-
-  // Check if currently blocked
-  if (entry?.blockUntil && now < entry.blockUntil) {
-    return {
-      allowed: false,
-      remaining: 0,
-      resetAt: new Date(entry.blockUntil),
-      blockRemainingSeconds: Math.ceil((entry.blockUntil - now) / 1000),
-    };
-  }
-
-  // Clean up expired entries
-  if (entry && now >= entry.windowStart + config.windowMs) {
-    rateLimitStore.delete(key);
-  }
-
-  const currentEntry = rateLimitStore.get(key) || {
-    attempts: 0,
-    windowStart: now,
-    blockUntil: null,
-  };
-
-  // Check if limit exceeded
-  if (currentEntry.attempts >= config.maxAttempts) {
-    // Apply block
-    currentEntry.blockUntil = now + config.blockDurationMs;
-    rateLimitStore.set(key, currentEntry);
-
-    logger.warn('Rate limit exceeded', {
-      key,
-      attempts: currentEntry.attempts,
-      blockUntil: new Date(currentEntry.blockUntil),
-    });
-
-    return {
-      allowed: false,
-      remaining: 0,
-      resetAt: new Date(currentEntry.blockUntil),
-      blockRemainingSeconds: Math.ceil(config.blockDurationMs / 1000),
-    };
-  }
-
-  // Record attempt
-  currentEntry.attempts += 1;
-  rateLimitStore.set(key, currentEntry);
-
-  return {
-    allowed: true,
-    remaining: config.maxAttempts - currentEntry.attempts,
-    resetAt: new Date(currentEntry.windowStart + config.windowMs),
-    blockRemainingSeconds: null,
-  };
+  const { result, next } = attempt(rateLimitStore.get(key), config, Date.now());
+  if (next) rateLimitStore.set(key, next);
+  logNewBlock(key, next, result);
+  return result;
 }
 
 /**
- * Check rate limit using Firestore for persistent storage.
- * This is the recommended approach for production.
+ * Check rate limit using Firestore: the count every instance of the function shares.
+ * The read and the write are one transaction, so two concurrent calls cannot both take
+ * the last attempt.
  *
- * **Architecture decision — Firestore transaction for rate limiting:**
- * The read-modify-write cycle is wrapped in a Firestore transaction to
- * eliminate TOCTOU races. While transactions add some latency, rate limiting
- * is a best-effort abuse-prevention mechanism, not a hard security boundary.
- * The window-based approach (maxAttempts per windowMs) tolerates minor
- * timing variations. If transaction contention becomes an issue under extreme
- * load, the catch block fails open (allows the request) to avoid blocking
- * legitimate traffic — this is an intentional trade-off favoring availability
- * over strict enforcement.
+ * **Fail behaviour:** fails closed. A count that cannot be read or written refuses the call
+ * (`resetAt` null) and logs the error.
  *
- * For stricter rate limiting (e.g. payment endpoints), consumers can use
- * Redis-backed rate limiters or API gateway-level throttling.
- *
- * @version 0.1.0
+ * @version 0.2.0
  * @since 0.0.1
  * @author AMBROISE PARK Consulting
  */
@@ -135,109 +127,19 @@ export async function checkRateLimitWithFirestore(
 
   try {
     const now = Date.now();
-
-    // W2: Wrap the entire read-modify-write in a Firestore transaction to
-    // eliminate the TOCTOU race where two concurrent requests both read the
-    // same counter and both increment it independently.
-    let result: RateLimitResult = {
-      allowed: true,
-      remaining: config.maxAttempts - 1,
-      resetAt: new Date(now + config.windowMs),
-      blockRemainingSeconds: null,
-    };
-
-    await db.runTransaction(async (tx) => {
+    const { result, next } = await db.runTransaction(async (tx) => {
       const doc = await tx.get(rateLimitRef);
-
-      if (!doc.exists) {
-        tx.set(rateLimitRef, {
-          attempts: 1,
-          windowStart: now,
-          blockUntil: null,
-          lastUpdated: now,
-        });
-        result = {
-          allowed: true,
-          remaining: config.maxAttempts - 1,
-          resetAt: new Date(now + config.windowMs),
-          blockRemainingSeconds: null,
-        };
-        return;
-      }
-
-      const data = doc.data() as RateLimitEntry & { lastUpdated: number };
-
-      // Check if currently blocked
-      if (data.blockUntil && now < data.blockUntil) {
-        result = {
-          allowed: false,
-          remaining: 0,
-          resetAt: new Date(data.blockUntil),
-          blockRemainingSeconds: Math.ceil((data.blockUntil - now) / 1000),
-        };
-        return;
-      }
-
-      // Check if window expired — reset
-      if (now >= data.windowStart + config.windowMs) {
-        tx.set(rateLimitRef, {
-          attempts: 1,
-          windowStart: now,
-          blockUntil: null,
-          lastUpdated: now,
-        });
-        result = {
-          allowed: true,
-          remaining: config.maxAttempts - 1,
-          resetAt: new Date(now + config.windowMs),
-          blockRemainingSeconds: null,
-        };
-        return;
-      }
-
-      // Check if limit exceeded
-      if (data.attempts >= config.maxAttempts) {
-        const blockUntil = now + config.blockDurationMs;
-        tx.update(rateLimitRef, { blockUntil, lastUpdated: now });
-
-        logger.warn('Rate limit exceeded (Firestore)', {
-          key,
-          attempts: data.attempts,
-          blockUntil: new Date(blockUntil),
-        });
-
-        result = {
-          allowed: false,
-          remaining: 0,
-          resetAt: new Date(blockUntil),
-          blockRemainingSeconds: Math.ceil(config.blockDurationMs / 1000),
-        };
-        return;
-      }
-
-      // Increment attempts
-      tx.update(rateLimitRef, {
-        attempts: data.attempts + 1,
-        lastUpdated: now,
-      });
-      result = {
-        allowed: true,
-        remaining: config.maxAttempts - (data.attempts + 1),
-        resetAt: new Date(data.windowStart + config.windowMs),
-        blockRemainingSeconds: null,
-      };
+      const outcome = attempt(doc.data() as RateLimitEntry | undefined, config, now);
+      if (outcome.next) tx.set(rateLimitRef, { ...outcome.next, lastUpdated: now });
+      return outcome;
     });
-
+    logNewBlock(key, next, result);
     return result;
   } catch (error) {
     logger.error('Rate limit check failed', {
       key,
-      error: error instanceof Error ? error.message : String(error),
+      error: getErrorMessage(error),
     });
-    // Fail closed — deny the request if rate limiting infrastructure fails.
-    // Aligns with the Supabase implementation's fail-closed policy.
-    // Availability trade-off: legitimate requests may be blocked during
-    // Firestore outages, but this prevents abuse when enforcement is down.
     return {
       allowed: false,
       remaining: 0,
@@ -276,7 +178,7 @@ export async function resetRateLimitInFirestore(key: string): Promise<void> {
   } catch (error) {
     logger.error('Failed to reset rate limit', {
       key,
-      error: error instanceof Error ? error.message : String(error),
+      error: getErrorMessage(error),
     });
   }
 }
@@ -304,7 +206,6 @@ export function getRateLimitStatus(
     };
   }
 
-  // Check if currently blocked
   if (entry.blockUntil && now < entry.blockUntil) {
     return {
       allowed: false,
@@ -314,7 +215,6 @@ export function getRateLimitStatus(
     };
   }
 
-  // Check if window expired
   if (now >= entry.windowStart + config.windowMs) {
     return {
       allowed: true,
@@ -338,22 +238,22 @@ export function getRateLimitStatus(
 export const DEFAULT_RATE_LIMITS = {
   checkout: {
     maxAttempts: 5,
-    windowMs: 60 * 1000, // 1 minute
-    blockDurationMs: 5 * 60 * 1000, // 5 minutes
+    windowMs: 60 * 1000,
+    blockDurationMs: 5 * 60 * 1000,
   },
   webhook: {
     maxAttempts: 100,
-    windowMs: 60 * 1000, // 1 minute
-    blockDurationMs: 60 * 1000, // 1 minute
+    windowMs: 60 * 1000,
+    blockDurationMs: 60 * 1000,
   },
   auth: {
     maxAttempts: 10,
-    windowMs: 60 * 1000, // 1 minute
-    blockDurationMs: 5 * 60 * 1000, // 5 minutes
+    windowMs: 60 * 1000,
+    blockDurationMs: 5 * 60 * 1000,
   },
   api: {
     maxAttempts: 100,
-    windowMs: 60 * 1000, // 1 minute
-    blockDurationMs: 60 * 1000, // 1 minute
+    windowMs: 60 * 1000,
+    blockDurationMs: 60 * 1000,
   },
 } as const;

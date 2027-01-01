@@ -1,10 +1,3 @@
-// packages/functions/src/shared/ai/builtins/__tests__/turns.test.ts
-// rate: a write with idempotentHint, only on a turn of the caller's own context or own past
-// conversation (another caller's context is refused before the handler; a seq outside the context
-// or another account's turn is refused); the same key replays, a repeat changes nothing more, no
-// value clears. history: read-only, the caller's own conversations only, none for a guest, each
-// whole (what the visitor said, what the bot answered, the turn's number and rating).
-
 import { describe, expect, it } from 'vitest';
 
 import { history } from '../history';
@@ -28,10 +21,8 @@ describe('rate built-in', () => {
 
     expect((await h.run(user, mine, 'rate', { seq: 1, value: 'up' })).body).toMatchObject({ structuredContent: { rated: true } });
     expect(h.stores.ratings.get(`${mine}#1`)).toBe('up');
-    // another caller's context: refused before any handler, nothing rated
     expect((await h.run(user, theirs, 'rate', { seq: 1, value: 'down' })).status).toBe(403);
     expect(h.stores.ratings.get(`${theirs}#1`)).toBeUndefined();
-    // a seq that is not a turn of this context
     expect((await h.run(user, mine, 'rate', { seq: 99, value: 'up' })).body).toMatchObject({
       isError: true,
       issues: [{ path: 'seq', message: t('capability.rate.unknown') }],
@@ -49,13 +40,11 @@ describe('rate built-in', () => {
 
     await h.run(user, now, 'rate', { seq: 1, value: 'up', contextId: past });
     expect(h.stores.ratings.get(`${past}#1`)).toBe('up');
-    // another account's conversation: its turn is not the caller's
     expect((await h.run(user, now, 'rate', { seq: 1, value: 'down', contextId: theirs })).body).toMatchObject({
       isError: true,
       issues: [{ path: 'seq' }],
     });
     expect(h.stores.ratings.get(`${theirs}#1`)).toBeUndefined();
-    // a guest has no past conversation
     expect((await h.run(guest, g, 'rate', { seq: 1, value: 'up', contextId: past })).body).toMatchObject({
       isError: true,
       issues: [{ path: 'contextId' }],

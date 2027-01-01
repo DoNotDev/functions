@@ -15,8 +15,8 @@ vi.mock('@supabase/supabase-js', () => ({
   createClient: vi.fn(() => ({ auth: { getUser: vi.fn() }, rpc })),
 }));
 
-import { createSupabaseHandler, MAX_BODY_BYTES } from '../baseFunction.js';
 import { DoNotDevError } from '../../shared/errorHandling.js';
+import { createSupabaseHandler, MAX_BODY_BYTES } from '../baseFunction.js';
 
 const ENV = {
   SUPABASE_URL: 'https://example.supabase.co',
@@ -103,6 +103,15 @@ describe('createSupabaseHandler headers and errors', () => {
     expect(body.error).not.toContain('password');
   });
 
+  it('hides the message of an error a library raised, whatever its words', async () => {
+    class DatabaseError extends Error {}
+    const res = await handler(() => {
+      throw new DatabaseError('permission denied for table secret_plans');
+    })(request());
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: 'Internal server error' });
+  });
+
   it('refuses a body over MAX_BODY_BYTES with 413', async () => {
     const run = vi.fn(() => ({}));
     const res = await handler(run)(
@@ -121,6 +130,7 @@ describe('createSupabaseHandler headers and errors', () => {
       throw new Error('Order not found');
     })(request());
     expect(notFound.status).toBe(404);
+    expect(await notFound.json()).toEqual({ error: 'Order not found' });
     const internal = await handler(() => {
       throw new Error('boom');
     })(request());

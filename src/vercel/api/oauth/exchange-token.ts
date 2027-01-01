@@ -1,5 +1,3 @@
-// packages/functions/src/vercel/api/oauth/exchange-token.ts
-
 /**
  * @fileoverview OAuth token exchange API route
  * @description Vercel API route for exchanging OAuth codes for tokens
@@ -19,32 +17,27 @@ import {
   type TokenResponse,
 } from '@donotdev/core/server';
 
+import { parseTokenResponse } from '../../../shared/oauth/tokenResponse.js';
 import {
   createSuccessResponse,
-  createErrorResponse,
 } from '../../../shared/utils.js';
 import { createVercelBaseFunction } from '../../baseFunction.js';
 
-/** Validate Mastodon instance URL to prevent SSRF */
-function validateInstanceUrl(url: string): void {
-  const parsed = new URL(url);
-  if (parsed.protocol !== 'https:') {
-    throw new Error('Instance URL must use HTTPS');
+/**
+ * The token endpoint of the app's Mastodon instance (`MASTODON_INSTANCE_URL`). The client secret
+ * goes there, so the server names it; a request naming another instance is refused.
+ */
+function mastodonTokenUrl(requested: string | undefined): string {
+  const configured = process.env.MASTODON_INSTANCE_URL;
+  if (!configured) {
+    throw new Error('mastodon OAuth is not properly configured: set MASTODON_INSTANCE_URL');
   }
-  const hostname = parsed.hostname;
-  if (
-    hostname === 'localhost' ||
-    hostname === '127.0.0.1' ||
-    hostname === '::1' ||
-    hostname.startsWith('10.') ||
-    hostname.startsWith('192.168.') ||
-    hostname.startsWith('172.') ||
-    hostname === '169.254.169.254' ||
-    hostname.endsWith('.internal') ||
-    hostname.endsWith('.local')
-  ) {
-    throw new Error('Instance URL must not point to internal addresses');
+  const { origin, protocol } = new URL(configured);
+  if (protocol !== 'https:') throw new Error('MASTODON_INSTANCE_URL must use HTTPS');
+  if (requested && (!URL.canParse(requested) || new URL(requested).origin !== origin)) {
+    throw new Error('Invalid Mastodon instance');
   }
+  return `${origin}/oauth/token`;
 }
 
 /**
@@ -55,25 +48,19 @@ async function exchangeTokenLogic(
   req: NextApiRequest,
   res: NextApiResponse,
   data: ExchangeTokenRequest,
-  context: { uid: string }
+  _context: { uid: string }
 ) {
-  const { provider, purpose, code, redirectUri, codeVerifier, instance } = data;
+  const { provider, code, redirectUri, codeVerifier, instance } = data;
 
-  // Get provider endpoints
-  let tokenUrl: string | undefined =
-    OAUTH_PARTNERS[provider]?.endpoints?.tokenUrl;
-
-  // Special handling for Mastodon instances
-  if (provider === 'mastodon' && instance) {
-    validateInstanceUrl(instance);
-    tokenUrl = `${instance.replace(/\/$/, '')}/oauth/token`;
-  }
+  const tokenUrl =
+    provider === 'mastodon'
+      ? mastodonTokenUrl(instance)
+      : OAUTH_PARTNERS[provider]?.endpoints?.tokenUrl;
 
   if (!tokenUrl) {
     throw new Error(`Provider ${provider} is not supported`);
   }
 
-  // Get environment variables for client credentials
   const clientIdVar = `${provider.toUpperCase()}_CLIENT_ID`;
   const clientSecretVar = `${provider.toUpperCase()}_CLIENT_SECRET`;
 
@@ -84,16 +71,13 @@ async function exchangeTokenLogic(
     throw new Error(`${provider} OAuth is not properly configured`);
   }
 
-  // Prepare token exchange request
   let bodyData: URLSearchParams | string;
   let headers: Record<string, string> = {
     'Content-Type': 'application/x-www-form-urlencoded',
     Accept: 'application/json',
   };
 
-  // Prepare parameters based on provider
   if (provider === 'github') {
-    // GitHub prefers JSON
     headers['Content-Type'] = 'application/json';
     headers['User-Agent'] = 'DoNotDev-OAuth-Client';
 
@@ -104,14 +88,12 @@ async function exchangeTokenLogic(
       redirect_uri: redirectUri,
     };
 
-    // Add PKCE code verifier if provided (GitHub supports PKCE)
     if (codeVerifier) {
       githubBody.code_verifier = codeVerifier;
     }
 
     bodyData = JSON.stringify(githubBody);
   } else {
-    // Standard OAuth 2.0 flow
     const params = new URLSearchParams({
       grant_type: 'authorization_code',
       client_id: clientId,
@@ -120,7 +102,6 @@ async function exchangeTokenLogic(
       redirect_uri: redirectUri,
     });
 
-    // Add PKCE code verifier if provided
     if (codeVerifier) {
       params.append('code_verifier', codeVerifier);
     }
@@ -128,14 +109,12 @@ async function exchangeTokenLogic(
     bodyData = params;
   }
 
-  // Exchange code for token
   const response = await fetch(tokenUrl, {
     method: 'POST',
     headers,
     body: bodyData,
   });
 
-  // Handle HTTP errors
   if (!response.ok) {
     const errorText = await response.text();
     console.error(`Token exchange HTTP error`, {
@@ -150,20 +129,8 @@ async function exchangeTokenLogic(
     );
   }
 
-  // Parse response
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: untrusted OAuth token response; needs a valibot schema (strict vs loose expires_in is an open owner decision)
-  const tokenData = (await response.json()) as any;
+  const tokenData = parseTokenResponse(await response.json());
 
-  // Validate required fields
-  if (!tokenData.access_token) {
-    console.error(`Invalid token response`, {
-      provider,
-      hasAccessToken: !!tokenData?.access_token,
-    });
-    throw new Error('Provider returned invalid token format');
-  }
-
-  // Return standardized response
   const result: TokenResponse = {
     access_token: tokenData.access_token,
     token_type: tokenData.token_type || 'Bearer',
@@ -182,8 +149,7 @@ async function exchangeTokenLogic(
  * Base function handles all common concerns automatically
  */
 const exchangeToken = (
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  customSchema?: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>
+  customSchema?: v.BaseSchema<unknown, ExchangeTokenRequest, v.BaseIssue<unknown>>
 ) => {
   const schema = customSchema || exchangeTokenSchema;
   return createVercelBaseFunction(

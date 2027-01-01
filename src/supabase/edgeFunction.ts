@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/edgeFunction.ts
-
 /**
  * @fileoverview Lightweight edge function wrapper
  * @description Handles CORS, auth, and response formatting for custom Supabase
@@ -18,12 +16,9 @@ import { decodeJwt } from 'jose';
 
 import { getBearerToken } from '@donotdev/core/server';
 
-import { getDenoEnv } from '../shared/denoEnv.js';
 import { asCaller, verifyAccessToken } from './caller.js';
+import { readEnv } from '../shared/env.js';
 
-// =============================================================================
-// Types
-// =============================================================================
 
 /**
  * Context passed to edge function handlers.
@@ -56,9 +51,6 @@ export interface EdgeFunctionOptions {
   extraHeaders?: string[];
 }
 
-// =============================================================================
-// Factory
-// =============================================================================
 
 /**
  * Create a Supabase Edge Function handler with CORS, optional auth, and response helpers.
@@ -95,16 +87,14 @@ export function createEdgeFunction(
     : baseHeaders;
 
   return async (req: Request): Promise<Response> => {
-    const allowedOrigin = getEnv('ALLOWED_ORIGIN') || '*';
+    const allowedOrigin = readEnv('ALLOWED_ORIGIN') || '*';
 
-    // Response helpers (closed over allowedOrigin)
     const respond = (data: unknown, status: number) =>
       jsonResponse(data, status, allowedOrigin);
     const json = (data: unknown, status = 200) => respond(data, status);
     const error = (message: string, status = 400) =>
       respond({ error: message }, status);
 
-    // CORS preflight
     if (req.method === 'OPTIONS') {
       return new Response(null, {
         status: 204,
@@ -116,12 +106,10 @@ export function createEdgeFunction(
       });
     }
 
-    // Method check
     if (req.method !== 'POST') {
       return error('Method not allowed', 405);
     }
 
-    // Auth: the token checked locally against the project's keys (no call to Auth)
     let user: { id: string; email?: string } | null = null;
     let userClient: SupabaseClient | null = null;
     const jwt = getBearerToken(req.headers);
@@ -129,12 +117,11 @@ export function createEdgeFunction(
       try {
         const session = await verifyAccessToken(jwt);
         if (session.caller.uid) {
-          const email = decodeJwt(jwt).email; // verified above
+          const email = decodeJwt(jwt).email;
           user = { id: session.caller.uid, ...(typeof email === 'string' ? { email } : {}) };
           userClient = asCaller(session);
         }
       } catch {
-        // an invalid or expired token is no user
       }
     }
 
@@ -159,9 +146,6 @@ export function createEdgeFunction(
   };
 }
 
-// =============================================================================
-// Helpers
-// =============================================================================
 
 function jsonResponse(
   data: unknown,
@@ -175,11 +159,4 @@ function jsonResponse(
       'Access-Control-Allow-Origin': allowedOrigin,
     },
   });
-}
-
-function getEnv(key: string): string {
-  if (typeof globalThis !== 'undefined' && 'Deno' in globalThis) {
-    return getDenoEnv()?.get(key) ?? '';
-  }
-  return typeof process !== 'undefined' ? (process.env[key] ?? '') : '';
 }

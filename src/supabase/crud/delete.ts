@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/crud/delete.ts
-
 /**
  * @fileoverview Supabase function deleting an entity row as its caller
  * @description `deleteRow`: MFA, then the delete as the caller (soft for an entity with owners

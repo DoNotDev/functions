@@ -1,13 +1,11 @@
-// packages/functions/src/shared/ai/capabilities/describe.ts
-
 /**
  * @fileoverview The description of the capabilities: MCP tools and the OpenAPI mapping
  * @description One definition is an MCP tool and an OpenAPI operation without an adapter layer:
  * name = `Tool.name` = `operationId`, title (i18n `capability.<name>.title`) = `title` =
  * `summary`, inputSchema = the call's `arguments`, outputSchema = the result's
  * `structuredContent`. Texts are the request language's. Browser capabilities are never
- * described (they are buttons, not endpoints); a server capability is where it is offered
- * (`offeredOn`: `api` for `describe` and OpenAPI, `mcp` for the MCP tools), lists and nested
+ * described (they are buttons, not endpoints); a server capability is when `call` starts it
+ * (`startedBy`; the same list for `describe`, OpenAPI and MCP), lists and nested
  * objects included. Fields the server fills from facts are removed:
  * a client value for them would be overwritten anyway. Steppable enums become `oneOf` with
  * titles (MCP elicitation's titled single-select, `anyOf` items for multi-select).
@@ -18,16 +16,14 @@
  */
 
 import { AI_ERROR, AI_LIMITS, IDEMPOTENCY_KEY_FIELD, IDEMPOTENCY_KEY_HEADER } from '@donotdev/core/server';
-
 import type {
-  AIPlace,
   CapabilityCaller,
   CapabilityAnnotations,
   FactValue,
   JsonSchema,
 } from '@donotdev/core/server';
 
-import { capabilityUnits, isOffered } from './define.js';
+import { capabilityUnits, startsBy } from './define.js';
 import type { AIRegistry, CapabilitySpec } from './define.js';
 import { PAGING_FIELDS } from './paging.js';
 import type { Texts } from './translate.js';
@@ -104,11 +100,8 @@ function localizeProperty(raw: Record<string, unknown>, at: string, texts: Texts
     else if (isRecord(property.items.properties))
       property.items = { ...property.items, properties: localizeProperties(property.items, `${at}.fields`, texts, new Set()) };
   }
-  // records (`v.record`): the value carries the field's texts (an enum value titled like a
-  // field's, an object's or an array's items' fields under `.fields`); the title stays on the field
   if (isRecord(property.additionalProperties))
     property.additionalProperties = stripTitle(localizeProperty(property.additionalProperties, at, texts));
-  // nullable / optional fields (`anyOf: [{ … }, { type: 'null' }]`): the texts apply to the value
   if (Array.isArray(property.anyOf))
     property.anyOf = property.anyOf.map((member) =>
       isRecord(member) && member.type !== 'null' ? stripTitle(localizeProperty(member, at, texts)) : member
@@ -160,16 +153,15 @@ export function localizeOutputSchema<P>(spec: CapabilitySpec<P>, texts: Texts): 
 }
 
 /**
- * The tools a caller may call now on one place: server capabilities offered there (`offeredOn`),
+ * The tools a caller may call now: server capabilities started by `call` (`startedBy`),
  * not disabled, whose `when` holds for the caller's resolved facts (a fact the adapter did not
- * resolve denies; a capability over tables: on at least one table offered there, not switched
- * off, whose `when` holds). With no caller, the place's full catalogue (`describe`, OpenAPI),
+ * resolve denies; a capability over tables: on at least one table `call` starts, not switched
+ * off, whose `when` holds). With no caller, the full catalogue (`describe`, OpenAPI),
  * tables switched off left out.
  *
  * @param ai - The AI registry
  * @param caller - The caller with the facts the whens need, or null for the catalogue
  * @param texts - The request's texts
- * @param place - Where they are listed: `api` (`describe`, OpenAPI) or `mcp`
  * @param disabled - Capabilities the editor turned off
  * @returns The tools
  */
@@ -177,7 +169,6 @@ export function describeTools<P>(
   ai: AIRegistry<P>,
   caller: CapabilityCaller | null,
   texts: Texts,
-  place: Extract<AIPlace, 'api' | 'mcp'>,
   disabled: readonly string[] = []
 ): McpTool[] {
   const facts = new Map<string, FactValue>(Object.entries(caller?.facts ?? {}));
@@ -190,7 +181,7 @@ export function describeTools<P>(
         !disabled.includes(cap.name) &&
         holds(cap.spec.when) &&
         capabilityUnits(cap).some(
-          (unit) => isOffered(unit, [place]) && !disabled.includes(unit.name) && holds(unit.when)
+          (unit) => startsBy(unit, ['call']) && !disabled.includes(unit.name) && holds(unit.when)
         )
     )
     .map(({ spec }) => {
@@ -223,7 +214,7 @@ const ISSUES = {
 } as const;
 
 /**
- * The OpenAPI 3.1 document of the capabilities offered on `api`: one `POST /<basePath>/<name>` per
+ * The OpenAPI 3.1 document of the capabilities started by `call`: one `POST /<basePath>/<name>` per
  * capability (`serverUrl` is the base the `ai` function is served under, `basePath` its path there:
  * `ai`, or a tenant's `ai/<tenantId>`; empty when `serverUrl` is the API's own public address).
  * The request body is the call envelope (`CapabilityCall`) whose `arguments` is the input
@@ -232,15 +223,16 @@ const ISSUES = {
  * body field `idempotencyKey`; the description gives how long a completed response is replayed.
  *
  * @param ai - The AI registry
- * @param opts - Server URL (the functions base), the function's path there, the request's texts
+ * @param opts - Server URL (the functions base), the function's path there, the request's texts,
+ *   the capabilities and tables the editor turned off (left out, as in `describe`)
  * @returns OpenAPI document
  */
 export function toOpenApi<P>(
   ai: AIRegistry<P>,
-  opts: { serverUrl: string; basePath: string; texts: Texts }
+  opts: { serverUrl: string; basePath: string; texts: Texts; disabled?: readonly string[] }
 ): Readonly<Record<string, unknown>> {
   const paths: Record<string, unknown> = {};
-  for (const tool of describeTools(ai, null, opts.texts, 'api')) {
+  for (const tool of describeTools(ai, null, opts.texts, opts.disabled)) {
     const writing = !tool.annotations.readOnlyHint;
     const cap = ai.get(tool.name);
     const approvalMs = Math.max(0, ...(cap ? capabilityUnits(cap) : []).map((unit) => unit.approval?.ttlMs ?? 0));

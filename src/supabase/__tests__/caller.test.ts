@@ -14,6 +14,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 const createClient = vi.hoisted(() => vi.fn((url: string, key: string, options: unknown) => ({ url, key, options })));
 vi.mock('@supabase/supabase-js', () => ({ createClient }));
 
+import { effectiveTier } from '../../shared/utils.js';
 import {
   asCaller,
   AUTH_ISSUER_ENV,
@@ -24,7 +25,6 @@ import {
   sessionOfClaims,
   verifyAccessToken,
 } from '../caller.js';
-import { effectiveTier } from '../../shared/utils.js';
 import { visitorSession } from '../visitor.js';
 
 const URL_ = 'https://example.supabase.co';
@@ -89,6 +89,8 @@ describe('effectiveTier', () => {
     ['active, ends later', subscription('pro', 'active', LATER), 'pro'],
     ['active, no end', subscription('pro', 'active', null), 'pro'],
     ['active, ended', subscription('pro', 'active', EARLIER), 'free'],
+    ['in trial, ends later', subscription('pro', 'trialing', LATER), 'pro'],
+    ['in trial, ended', subscription('pro', 'trialing', EARLIER), 'free'],
     ['canceled', subscription('pro', 'canceled', LATER), 'free'],
     ['none', undefined, 'free'],
     ['malformed (fail closed)', { tier: 'pro' }, 'free'],
@@ -164,6 +166,8 @@ describe('mintCallerToken', () => {
     const payload = await verified(await mintCallerToken(GUEST_SESSION));
     expect(payload.role).toBe('anon');
     expect(payload.sub).toBeUndefined();
+    const addressed = await verified(await mintCallerToken({ ...GUEST_SESSION, clientIp: '203.0.113.7' }));
+    expect(addressed.client_ip).toBe('203.0.113.7');
   });
 
   it('fails without the signing key', async () => {

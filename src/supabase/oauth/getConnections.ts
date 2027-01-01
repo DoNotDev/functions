@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/oauth/getConnections.ts
-
 /**
  * @fileoverview Get OAuth connections Supabase Edge Function
  * @description Supabase Edge Function for retrieving user OAuth connections
@@ -13,9 +11,11 @@ import * as v from 'valibot';
 
 import type { OAuthPurpose } from '@donotdev/core/server';
 
+
+import { DoNotDevError } from '../../shared/errorHandling.js';
 import { createSupabaseHandler } from '../baseFunction.js';
-import { createAdminClient } from '../serviceClient.js';
 import type { SupabaseHandlerContext } from '../baseFunction.js';
+import { createAdminClient } from '../serviceClient.js';
 
 const getConnectionsSchema = v.object({
   purpose: v.optional(
@@ -56,7 +56,7 @@ export function createGetConnections() {
       const { data: rows, error } = await query;
 
       if (error) {
-        throw new Error(`Failed to get connections: ${error.message}`);
+        throw new DoNotDevError(`Failed to get connections: ${error.message}`, 'internal');
       }
 
       const connections = (rows || []).map((row) => {

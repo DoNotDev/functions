@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/serviceClient.ts
-
 /**
  * @fileoverview The service-role Supabase client, for named system modules only
  * @description Every request a user, a guest, a visitor or an AI task makes runs as its caller
@@ -16,7 +14,7 @@
 import { createClient } from '@supabase/supabase-js';
 import type { SupabaseClient } from '@supabase/supabase-js';
 
-import { getDenoEnv } from '../shared/denoEnv.js';
+import { readEnv } from '../shared/env.js';
 
 /**
  * The framework modules allowed to create the service-role client (paths from
@@ -42,6 +40,7 @@ export const SERVICE_CLIENT_MODULES: Readonly<Record<string, string>> = {
   'supabase/billing/changePlan.ts': 'billing: subscription claims',
   'supabase/billing/createCustomerPortal.ts': 'billing: subscription claims',
   'supabase/billing/refreshSubscriptionStatus.ts': 'billing: subscription claims',
+  'supabase/email/emailRecipient.ts': "the caller's verified email address",
   'supabase/oauth/exchangeToken.ts': 'OAuth token store',
   'supabase/oauth/refreshToken.ts': 'OAuth token store',
   'supabase/oauth/getConnections.ts': 'OAuth token store',
@@ -59,7 +58,7 @@ export const SERVICE_CLIENT_MODULES: Readonly<Record<string, string>> = {
  * @returns Its value
  */
 function env(key: string): string {
-  return ('Deno' in globalThis ? getDenoEnv()?.get(key) : process.env[key]) || '';
+  return readEnv(key) || '';
 }
 
 /** The project's secret key (`SUPABASE_SECRET_KEY`, legacy `SUPABASE_SERVICE_ROLE_KEY`), '' when unset. */

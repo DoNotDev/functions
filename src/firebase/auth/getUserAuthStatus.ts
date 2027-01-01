@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/auth/getUserAuthStatus.ts
-
 /**
  * @fileoverview Get user auth status Firebase function
  * @description Firebase callable function for retrieving user authentication status
@@ -29,8 +27,7 @@ export type GetUserAuthStatusResponse = {
   uid: string;
   email?: string;
   emailVerified: boolean;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-  customClaims: Record<string, any>;
+  customClaims: Record<string, unknown>;
   disabled: boolean;
 };
 
@@ -69,8 +66,7 @@ async function getUserAuthStatusLogic(
  * @author AMBROISE PARK Consulting
  */
 export const getUserAuthStatus = (
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  customSchema?: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>
+  customSchema?: v.BaseSchema<unknown, GetUserAuthStatusRequest, v.BaseIssue<unknown>>
 ): CallableFunction<
   GetUserAuthStatusRequest,
   Promise<GetUserAuthStatusResponse>

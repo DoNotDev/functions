@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/schema.ts
-
 /**
  * @fileoverview Capability schemas as JSON Schema 2020-12, and the elicitation subset
  * @description A capability's Valibot input and output schemas are emitted as JSON Schema 2020-12

@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/auth/deleteAccount.ts
-
 /**
  * @fileoverview Delete Account Supabase Edge Function
  * @description Deletes the authenticated user's account via Supabase Admin, after an
@@ -13,18 +11,12 @@
 import * as v from 'valibot';
 
 import { createSupabaseHandler } from '../baseFunction.js';
-import { createAdminClient } from '../serviceClient.js';
 import type { SupabaseHandlerContext } from '../baseFunction.js';
+import { createAdminClient } from '../serviceClient.js';
 
-// =============================================================================
-// Schema
-// =============================================================================
 
 const deleteAccountSchema = v.object({});
 
-// =============================================================================
-// Types
-// =============================================================================
 
 /**
  * Options for {@link createDeleteAccount}.
@@ -47,9 +39,6 @@ export interface DeleteAccountOptions {
 /** HTTP status of a refusal raised by `beforeDelete`. */
 const REFUSAL_STATUS = 409;
 
-// =============================================================================
-// Handler
-// =============================================================================
 
 /** The 409 response carrying a `beforeDelete` refusal to the client. */
 function refusalResponse(error: unknown): Response {

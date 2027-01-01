@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/admin/index.ts
-
 /**
  * @fileoverview The admin function of the bot, provider free
  * @description The bot's management that is not a plain row edit of the `ai_*` entities:

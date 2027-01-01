@@ -1,9 +1,7 @@
-// packages/functions/src/shared/billing/__tests__/createCheckout.compat.test.ts
-
 /**
  * @fileoverview 0.1.x regression tests for createCheckoutAlgorithm
- * @description Reproduces 0.1.x usage: back-config items without priceId
- * (client priceId, dynamic pricing), beforeCheckout guards on 0.1.x options,
+ * @description Reproduces 0.1.x usage: a request naming its priceId and
+ * mode, beforeCheckout guards on 0.1.x options,
  * and the 0.1.x call shape / StripeCheckoutProvider.
  *
  * @version 0.2.0
@@ -20,10 +18,9 @@ import type {
   CheckoutOptions,
   StripeBackConfig,
 } from '@donotdev/core/server';
-
-import { createCheckoutAlgorithm } from '../createCheckout.js';
 import type { StripeCheckoutProvider } from '@donotdev/core/server';
 
+import { createCheckoutAlgorithm } from '../createCheckout.js';
 import type { AuthCheckoutProvider, StripeSessionProvider } from '../createCheckout.js';
 
 const USER_ID = 'user_001';
@@ -32,7 +29,7 @@ const URLS = {
   cancelUrl: 'https://app.example.com/billing/cancel',
 };
 
-/** 0.1.x back config: no priceId, client-supplied price. */
+/** Back config of two single-price items. */
 function makeLegacyConfig(
   beforeCheckout?: BeforeCheckoutHook
 ): StripeBackConfig {
@@ -42,6 +39,7 @@ function makeLegacyConfig(
       name: 'Credits',
       price: 0,
       currency: 'eur',
+      priceId: 'price_credits',
       tier: 'credits',
       duration: 'lifetime',
       beforeCheckout,
@@ -51,6 +49,7 @@ function makeLegacyConfig(
       name: 'Pro Monthly',
       price: 1999,
       currency: 'eur',
+      priceId: 'price_pro',
       tier: 'pro',
       duration: '1month',
       beforeCheckout,
@@ -88,44 +87,63 @@ const auth: AuthCheckoutProvider = {
   getUser: vi.fn(async () => ({ customClaims: {} })),
 };
 
-// ---------------------------------------------------------------------------
-// (a) back-config item without priceId
-// ---------------------------------------------------------------------------
 
-describe('0.1.x (a): back-config item without priceId', () => {
-  it('uses the client priceId', async () => {
+describe('0.1.x (a): the price of a request', () => {
+  it('a request naming the config price and its mode is charged the config price', async () => {
     const stripe = makeSessionProvider();
     const request = legacyRequest({
-      priceId: 'price_client',
+      priceId: 'price_pro',
       mode: 'subscription',
       metadata: { billingConfigKey: 'pro_monthly' },
     });
     await createCheckoutAlgorithm(request, USER_ID, stripe, auth, makeLegacyConfig());
     expect(stripe.createStripeSession.mock.calls[0]?.[0]).toMatchObject({
       mode: 'subscription',
-      line_items: [{ price: 'price_client', quantity: 1 }],
+      line_items: [{ price: 'price_pro', quantity: 1 }],
       subscription_data: { metadata: { userId: USER_ID, billingConfigKey: 'pro_monthly' } },
     });
   });
 
+  it('REGRESSION: an item without priceId in the config refuses the price of the request', async () => {
+    const stripe = makeSessionProvider();
+    const config = makeLegacyConfig();
+    delete (config.pro_monthly as { priceId?: string }).priceId;
+    const request = legacyRequest({
+      priceId: 'price_one_cent',
+      metadata: { billingConfigKey: 'pro_monthly' },
+    });
+    await expect(
+      createCheckoutAlgorithm(request, USER_ID, stripe, auth, config)
+    ).rejects.toThrow(/no priceId in the back config/);
+    expect(stripe.createStripeSession).not.toHaveBeenCalled();
+  });
+
+  it('REGRESSION: the mode follows the item, not the request', async () => {
+    const stripe = makeSessionProvider();
+    const request = legacyRequest({
+      mode: 'payment',
+      metadata: { billingConfigKey: 'pro_monthly' },
+    });
+    await createCheckoutAlgorithm(request, USER_ID, stripe, auth, makeLegacyConfig());
+    expect(stripe.createStripeSession.mock.calls[0]?.[0]).toMatchObject({
+      mode: 'subscription',
+    });
+  });
 });
 
-// ---------------------------------------------------------------------------
-// (b) beforeCheckout second argument
-// ---------------------------------------------------------------------------
 
 describe('0.1.x (b): beforeCheckout options', () => {
   it('receives priceId / mode / currency, plus the new fields', async () => {
     const hook = vi.fn<BeforeCheckoutHook>(async () => ({ allowed: true }));
     const request = legacyRequest({
-      priceId: 'price_client',
+      priceId: 'price_credits',
       currency: 'usd',
       mode: 'payment',
       metadata: { billingConfigKey: 'credits' },
     });
     await createCheckoutAlgorithm(request, USER_ID, makeSessionProvider(), auth, makeLegacyConfig(hook));
     expect(hook.mock.calls[0]?.[1]).toMatchObject({
-      priceId: 'price_client',
+      priceId: 'price_credits',
       mode: 'payment',
       currency: 'usd',
       allowPromotionCodes: true,
@@ -137,30 +155,25 @@ describe('0.1.x (b): beforeCheckout options', () => {
   });
 
   it('a 0.1.x guard on options.mode still blocks', async () => {
-    // 0.1.x hook typed with CheckoutOptions keeps compiling
     const guard = async (_userId: string, options: CheckoutOptions) =>
       options.mode === 'subscription'
         ? { allowed: false, reason: 'Subscriptions closed' }
         : { allowed: true };
     const config = makeLegacyConfig(guard);
     const priced = legacyRequest({
-      priceId: 'price_client',
+      priceId: 'price_pro',
       metadata: { billingConfigKey: 'pro_monthly' },
     });
-    // mode omitted: derived from the StripeSubscription item type
     await expect(
       createCheckoutAlgorithm(priced, USER_ID, makeSessionProvider(), auth, config)
     ).rejects.toThrow('Subscriptions closed');
-    // New-shape request on a configured price: mode + priceId still populated
     const hook = vi.fn<BeforeCheckoutHook>(async () => ({ allowed: true }));
-    const withPrice = makeLegacyConfig(hook);
-    (withPrice.pro_monthly as { priceId?: string }).priceId = 'price_pro';
     await createCheckoutAlgorithm(
       { billingConfigKey: 'pro_monthly', ...URLS },
       USER_ID,
       makeSessionProvider(),
       auth,
-      withPrice
+      makeLegacyConfig(hook)
     );
     expect(hook.mock.calls[0]?.[1]).toMatchObject({
       mode: 'subscription',
@@ -169,22 +182,19 @@ describe('0.1.x (b): beforeCheckout options', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// (c) 0.1.x call shape and StripeCheckoutProvider
-// ---------------------------------------------------------------------------
 
-describe('0.1.x (c): createCheckoutAlgorithm(request, provider, auth, config)', () => {
-  it('sends the exact 0.1.x params to a 0.1.x provider, userId from the request', async () => {
+describe('0.1.x (c): StripeCheckoutProvider', () => {
+  it('sends the exact 0.1.x params to a 0.1.x provider', async () => {
     const stripe = makeLegacyProvider();
     const result = await createCheckoutAlgorithm(
       {
-        priceId: 'price_client',
-        userId: USER_ID,
+        priceId: 'price_pro',
         mode: 'subscription',
         customerEmail: 'a@b.co',
         metadata: { billingConfigKey: 'pro_monthly', ref: 'x' },
         ...URLS,
       },
+      USER_ID,
       stripe,
       auth,
       makeLegacyConfig()
@@ -194,7 +204,7 @@ describe('0.1.x (c): createCheckoutAlgorithm(request, provider, auth, config)', 
       sessionUrl: 'https://checkout.stripe.com/c/cs_legacy',
     });
     expect(stripe.createCheckoutSession).toHaveBeenCalledWith({
-      priceId: 'price_client',
+      priceId: 'price_pro',
       currency: 'eur',
       customerEmail: 'a@b.co',
       metadata: { billingConfigKey: 'pro_monthly', ref: 'x', userId: USER_ID },
@@ -203,17 +213,6 @@ describe('0.1.x (c): createCheckoutAlgorithm(request, provider, auth, config)', 
       cancelUrl: URLS.cancelUrl,
       mode: 'subscription',
     });
-  });
-
-  it('0.1.x call shape requires request.userId', async () => {
-    await expect(
-      createCheckoutAlgorithm(
-        { priceId: 'price_client', metadata: { billingConfigKey: 'credits' }, ...URLS },
-        makeLegacyProvider(),
-        auth,
-        makeLegacyConfig()
-      )
-    ).rejects.toThrow('Missing userId in request');
   });
 
   it('StripeOrder needs a StripeSessionProvider', async () => {
@@ -233,7 +232,8 @@ describe('0.1.x (c): createCheckoutAlgorithm(request, provider, auth, config)', 
     };
     await expect(
       createCheckoutAlgorithm(
-        { billingConfigKey: 'shop', userId: USER_ID, ...URLS },
+        { billingConfigKey: 'shop', ...URLS },
+        USER_ID,
         makeLegacyProvider(),
         auth,
         config

@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/crud/bulkSql.ts
-
 /**
  * @fileoverview Bulk CRUD SQL (Supabase)
  * @description The `crud_bulk` function of `createSupabaseBulk` (`bulk.ts`), alone in a module that imports nothing, so Node tooling loads it (`@donotdev/functions/supabase/sql`).

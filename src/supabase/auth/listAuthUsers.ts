@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/auth/listAuthUsers.ts
-
 /**
  * @fileoverview List Auth Users Supabase Edge Function
  * @description Admin-only: lists every auth account (email, confirmation, sign-in dates)
@@ -21,18 +19,10 @@ import type {
 import { createSupabaseHandler } from '../baseFunction.js';
 import { createAdminClient } from '../serviceClient.js';
 
-// =============================================================================
-// Schema
-// =============================================================================
-
 const listAuthUsersSchema = v.object({});
 
 /** Page size of `auth.admin.listUsers` (the GoTrue maximum). */
 const PER_PAGE = 1000;
-
-// =============================================================================
-// Mapping
-// =============================================================================
 
 /** A user_metadata value when it is a string. */
 function metaString(meta: Record<string, unknown>, key: string): string | null {
@@ -56,10 +46,6 @@ function toAuthUserSummary(user: User): AuthUserSummary {
   };
 }
 
-// =============================================================================
-// Handler
-// =============================================================================
-
 /**
  * Create the admin-only Supabase Edge Function handler that lists every auth user.
  * Pages through `auth.admin.listUsers` (1000 per page) until the last page.
@@ -82,7 +68,7 @@ export function createListAuthUsers(): (req: Request) => Promise<Response> {
   return createSupabaseHandler(
     'list-auth-users',
     listAuthUsersSchema,
-    async (_data, ctx): Promise<ListAuthUsersResponse> => {
+    async (_data, _ctx): Promise<ListAuthUsersResponse> => {
       const users: AuthUserSummary[] = [];
       for (let page = 1; ; page++) {
         const { data, error } = await createAdminClient().auth.admin.listUsers({

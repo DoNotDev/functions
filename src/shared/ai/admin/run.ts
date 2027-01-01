@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/admin/run.ts
-
 /**
  * @fileoverview Running one operation of the admin function
  * @description The provider-free door of `POST ai-admin/<operation>`, once the adapter has let an
@@ -90,7 +88,6 @@ export async function runAIAdmin<P>(
 ): Promise<CapabilityResponse> {
   const { identity, channel } = req;
 
-  // 1. operation, body
   const op = operations.get(req.name);
   if (!op) return aiError(ERROR_CODES.NOT_FOUND, 'Unknown path');
   const parsed = v.safeParse(AIAdminCallSchema, req.body);
@@ -100,10 +97,8 @@ export async function runAIAdmin<P>(
   }
   const { language } = parsed.output;
 
-  // 2. an account
   if (identity.sub === null) return aiError(ERROR_CODES.PERMISSION_DENIED, 'Not allowed');
 
-  // 3. key
   const key = op.write ? req.idempotencyKey : null;
   if (op.write && !key)
     return aiError(ERROR_CODES.INVALID_ARGUMENT, 'Idempotency-Key required', AI_ERROR.KEY_MISSING);
@@ -111,7 +106,6 @@ export async function runAIAdmin<P>(
   const settings = await settingsFor(deps.stores, ai.definition.bot, false);
   const texts = await textsFor(ai, language, settings, deps.frameworkTexts);
 
-  // 4. a person only
   if (op.personOnly && byAgent(channel, identity))
     return {
       status: 200,
@@ -122,7 +116,6 @@ export async function runAIAdmin<P>(
       },
     };
 
-  // 5. input
   const input = v.safeParse(op.inputSchema, parsed.output.arguments);
   if (!input.success)
     return {
@@ -134,7 +127,6 @@ export async function runAIAdmin<P>(
       },
     };
 
-  // 7. the run, its answer checked against the output schema
   const respond = async (): Promise<CapabilityResponse> => {
     try {
       const facts = createFactResolver(ai, identity, deps.platform);
@@ -154,7 +146,6 @@ export async function runAIAdmin<P>(
     }
   };
 
-  // 6. a write once per key
   if (!op.write) return respond();
   try {
     return await idempotent<CapabilityResponse>(

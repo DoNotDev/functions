@@ -1,5 +1,3 @@
-// packages/functions/src/shared/billing/webhookEventsSql.ts
-
 /**
  * @fileoverview Webhook events SQL (Supabase)
  * @description The SQL of {@link createSupabaseIdempotencyStore} (`supabaseIdempotency.ts`), alone in a module that imports nothing, so Node tooling loads it (`@donotdev/functions/supabase/sql`). `dn deploy` applies it.

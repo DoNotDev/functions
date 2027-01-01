@@ -1,5 +1,3 @@
-// packages/functions/src/vercel/api/auth/set-custom-claims.ts
-
 /**
  * @fileoverview Set custom claims API handler
  * @description Vercel API route for setting custom user claims
@@ -11,25 +9,13 @@
 
 import type { NextApiRequest, NextApiResponse } from 'next';
 
-import { handleError } from '../../../shared/errorHandling.js';
+import { DoNotDevError } from '../../../shared/errorHandling.js';
 import { verifyAuthToken } from '../../../shared/utils/internal/auth.js';
-
-/**
- * Claim keys that must NEVER be self-assignable — privilege escalation vectors.
- */
-const BLOCKED_CLAIM_KEYS = new Set([
-  'admin',
-  'isAdmin',
-  'isSuper',
-  'isSuperAdmin',
-  'role',
-  'roles',
-  'permissions',
-  'superuser',
-  'moderator',
-  'staff',
-  'elevated',
-]);
+import {
+  assertClaimsAllowed,
+  selfAssignableClaims,
+} from '../../../shared/utils/internal/claims.js';
+import { answerError } from '../../errorResponse.js';
 
 export interface SetCustomClaimsHandlerOptions {
   /** Explicit allowlist of claim keys users may set on themselves. Required. */
@@ -43,16 +29,7 @@ export interface SetCustomClaimsHandlerOptions {
 export function createSetCustomClaimsHandler(
   options: SetCustomClaimsHandlerOptions
 ) {
-  const allowedKeys = new Set(options.allowedClaimKeys);
-
-  // Fail fast if consumer accidentally allows a privilege key
-  for (const key of allowedKeys) {
-    if (BLOCKED_CLAIM_KEYS.has(key)) {
-      throw new Error(
-        `Claim key "${key}" is blocked — it is a privilege-escalation vector and cannot be self-assigned.`
-      );
-    }
-  }
+  const allowedKeys = selfAssignableClaims(options.allowedClaimKeys);
 
   return async function handler(req: NextApiRequest, res: NextApiResponse) {
     if (req.method !== 'POST') {
@@ -61,20 +38,20 @@ export function createSetCustomClaimsHandler(
 
     try {
       const uid = await verifyAuthToken(req);
-      const { customClaims } = req.body;
+      const { customClaims } = req.body ?? {};
 
-      if (!customClaims || typeof customClaims !== 'object') {
-        throw handleError(new Error('customClaims must be an object'));
-      }
-
-      const disallowedKeys = Object.keys(customClaims).filter(
-        (k) => !allowedKeys.has(k)
-      );
-      if (disallowedKeys.length > 0) {
-        throw handleError(
-          new Error(`Claim keys not allowed: ${disallowedKeys.join(', ')}`)
+      if (
+        !customClaims ||
+        typeof customClaims !== 'object' ||
+        Array.isArray(customClaims)
+      ) {
+        throw new DoNotDevError(
+          'customClaims must be an object',
+          'invalid-argument'
         );
       }
+
+      assertClaimsAllowed(customClaims, allowedKeys);
 
       const { getFirebaseAdminAuth } =
         await import('@donotdev/firebase/server');
@@ -89,7 +66,7 @@ export function createSetCustomClaimsHandler(
         .status(200)
         .json({ success: true, customClaims: updatedClaims });
     } catch (error) {
-      throw handleError(error);
+      return answerError(res, error);
     }
   };
 }

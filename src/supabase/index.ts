@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/index.ts
-
 /**
  * @fileoverview Supabase Edge Functions barrel exports
  * @description All Supabase Edge Function handlers for auth, billing, and OAuth.
@@ -9,7 +7,6 @@
  * @author AMBROISE PARK Consulting
  */
 
-// Base
 export { createSupabaseHandler } from './baseFunction.js';
 export type {
   SupabaseHandlerContext,
@@ -21,7 +18,6 @@ export type {
   EdgeFunctionOptions,
 } from './edgeFunction.js';
 
-// Callers: every request runs as its caller; service privileges for system modules only
 export { effectiveTier } from '../shared/utils.js';
 export {
   asCaller,
@@ -43,10 +39,8 @@ export { callerById } from './auth/databaseRole.js';
 export { SITE_KEY_HEADER, VISITOR_ID_HEADER, visitorOf, visitorSession } from './visitor.js';
 export type { SiteKeyResolver, VisitorOptions } from './visitor.js';
 
-// Helpers
 export { createSupabaseAuthProvider } from './helpers/authProvider.js';
 
-// Auth
 export { createDeleteAccount } from './auth/deleteAccount.js';
 export type { DeleteAccountOptions } from './auth/deleteAccount.js';
 export { createSetCustomClaims } from './auth/setCustomClaims.js';
@@ -56,7 +50,6 @@ export { createRemoveCustomClaims } from './auth/removeCustomClaims.js';
 export { createGetUserAuthStatus } from './auth/getUserAuthStatus.js';
 export { createListAuthUsers } from './auth/listAuthUsers.js';
 
-// Billing
 export { createCheckoutSession } from './billing/createCheckoutSession.js';
 export { createStripeWebhook } from './billing/stripeWebhook.js';
 export {
@@ -68,7 +61,6 @@ export type {
   IdempotencyStore,
   ReservationResult,
 } from '../shared/billing/idempotencyContract.js';
-// Custom StripeOrder entry points (app request shape, own StripeSessionProvider)
 export { createCheckoutAlgorithm } from '../shared/billing/createCheckout.js';
 export type { StripeSessionProvider } from '../shared/billing/createCheckout.js';
 /** Read-only verification for authenticated app handlers; fulfillment stays in webhooks. */
@@ -84,7 +76,6 @@ export { createChangePlan } from './billing/changePlan.js';
 export { createCustomerPortal } from './billing/createCustomerPortal.js';
 export { createRefreshSubscriptionStatus } from './billing/refreshSubscriptionStatus.js';
 
-// OAuth
 export {
   createExchangeToken,
   createDisconnect,
@@ -92,7 +83,6 @@ export {
   createGetConnections,
 } from './oauth/index.js';
 
-// AI
 export { resolveModelForTier } from '../shared/ai/resolveModelTier.js';
 export {
   classifyAIError,
@@ -102,10 +92,8 @@ export type {
   AIErrorCode,
   ClassifiedAIError,
 } from '../shared/ai/classifyAIError.js';
-// Jev (TypeSafe AI) client for Edge Functions
 export { callJev, JevError } from '../shared/ai/jev.js';
 export type { JevCallOptions, JevCallResult } from '../shared/ai/jev.js';
-// AI capabilities (V2): the provider-free core, the `ai` function (MCP at `ai/mcp`), the stores
 export * from '../shared/ai/capabilities/index.js';
 export { createAIFunction } from './ai/createAIFunction.js';
 export type { AIFunctionOptions } from './ai/createAIFunction.js';
@@ -113,25 +101,19 @@ export { createAIAdminFunction } from './ai/createAIAdminFunction.js';
 export type { AIAdminFunctionOptions } from './ai/createAIAdminFunction.js';
 export { createTenantAIAdminFunction, createTenantAIFunction } from './ai/tenantFunctions.js';
 export { createPostgresAIStores } from './ai/postgresStores.js';
-// The built-in capabilities (opt-in) and the `answer` built-in's model call through Anthropic
 export * from '../shared/ai/builtins/index.js';
-// The admin function's operations (publish, restore, approve / refuse, report reply, stats, capabilities)
 export * from '../shared/ai/admin/index.js';
 export { anthropicChatLLM, ANTHROPIC_API_KEY_ENV, ANTHROPIC_WORKSPACE_ID_ENV } from './ai/anthropic.js';
-// Entities as capabilities (search, get, aggregate, opt-in update) and their Supabase port
 export * from '../shared/ai/entities/index.js';
 export { supabaseEntityPort } from './ai/entityPort.js';
 
-// Email
 export { createEmailFunction } from './email/createEmailFunction.js';
-// Server-side sending from app functions (webhooks, jobs): same templates and provider
 export {
   handleEmailRequest,
   createResendProvider,
 } from '../shared/email/index.js';
 export type { EmailProviderAdapter } from '../shared/email/index.js';
 
-// CRUD
 export {
   createSupabaseGetEntity,
   createSupabaseCreateEntity,
@@ -167,12 +149,11 @@ export type {
   EntityStore,
   EntityStoreCondition,
   EntityStoreOperator,
+  EntityStoreOptions,
   EntityStoreQuery,
   EntityStoreValues,
 } from './crud/index.js';
 
-// Utils
-// Idempotency of writes through server functions: the rules, the Postgres store and its SQL
 export * from '../shared/idempotency/index.js';
 export {
   IDEMPOTENCY_SQL,

@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/ai/createAIFunction.ts
-
 /**
  * @fileoverview The `ai` function - Supabase Edge Function adapter (thin)
  * @description One deployed function `ai` (`AI_ROUTE.FUNCTION`), one path per endpoint
@@ -57,6 +55,7 @@ import {
 } from '@donotdev/core/server';
 import type { CallerIdentity, RequestCaller } from '@donotdev/core/server';
 
+import { createPostgresAIStores } from './postgresStores.js';
 import type { AIRegistry } from '../../shared/ai/capabilities/define.js';
 import {
   aiOperation,
@@ -86,11 +85,11 @@ import {
 } from '../baseFunction.js';
 import type { SupabaseHandlerContext } from '../baseFunction.js';
 import { asCaller, GUEST_SESSION, verifyAccessToken } from '../caller.js';
+import type { CallerSession } from '../caller.js';
 import { createAdminClient } from '../serviceClient.js';
+import { checkRateLimitWithPostgres, isRateLimitBlocked } from '../utils/rateLimiter.js';
 import { visitorSession } from '../visitor.js';
 import type { VisitorOptions } from '../visitor.js';
-import { checkRateLimitWithPostgres, isRateLimitBlocked } from '../utils/rateLimiter.js';
-import { createPostgresAIStores } from './postgresStores.js';
 
 /** Options of {@link createAIFunction}. */
 export interface AIFunctionOptions {
@@ -245,7 +244,6 @@ export function aiRunDeps(
   ctx: SupabaseHandlerContext,
   jev: ChatRouteJev
 ): RunDeps<SupabaseHandlerContext> {
-  // the AI system tables (conversations, tasks, FAQ) and the counters: system module
   const supabaseAdmin = createAdminClient();
   return {
     stores: createPostgresAIStores(supabaseAdmin, ai.definition.bot),
@@ -260,6 +258,43 @@ export function aiRunDeps(
           ctx.guest ? limits.guest : limits.user
         )
       ).allowed,
+  };
+}
+
+/**
+ * The handler context of a caller who has no session in this request: an MCP agent's user, an
+ * approved task's requester. An account is read now (`callerById`); no account: the guest, on a
+ * tenant's bot a visitor of that tenant.
+ *
+ * @param who - The account and the agent calling for it (`clientId`), or null: no account
+ * @param request - The bot's tenant (null: the app's own bot), the request's caller (what a guest
+ *   is counted as) and headers
+ * @returns The context, whose client acts as that caller
+ * @throws {Error} Auth does not know the account
+ */
+export async function platformOfCaller(
+  who: AgentToken | null,
+  request: Pick<SupabaseHandlerContext, 'caller' | 'headers'> & { tenantId: string | null }
+): Promise<SupabaseHandlerContext> {
+  const { tenantId, headers } = request;
+  let session: CallerSession;
+  if (who) {
+    const user = await callerById(who.sub, createAdminClient());
+    session = who.clientId ? { ...user, clientId: who.clientId } : user;
+  } else if (tenantId === null) {
+    const { caller } = request;
+    session = caller.kind === 'guest' ? { ...GUEST_SESSION, clientIp: caller.ip } : GUEST_SESSION;
+  } else session = visitorSession(tenantId, crypto.randomUUID());
+  const db = asCaller(session);
+  return {
+    uid: who ? who.sub : GUEST_UID,
+    userRole: session.caller.role,
+    guest: !who,
+    caller: who ? { kind: 'user', uid: who.sub } : request.caller,
+    principal: session.caller,
+    session,
+    supabaseCaller: () => db,
+    headers,
   };
 }
 
@@ -315,7 +350,6 @@ export function serveAI(options: AIFunctionOptions, tenantId: string | null): (r
   const visitors =
     options.visitors && tenantId !== null ? visitorsOfTenant(options.visitors, tenantId) : options.visitors;
   const jev = aiJev(ai, options.call);
-  // one handler per POST path: each its own rate-limit counter and limits
   const handlers = new Map<string, (req: Request) => Promise<Response>>();
 
   /**
@@ -362,39 +396,9 @@ export function serveAI(options: AIFunctionOptions, tenantId: string | null): (r
             const key = rateLimitKey(operation, agent ? { kind: 'user', uid: agent.sub } : clientOf(req));
             return (await checkRateLimitWithPostgres(supabaseAdmin, key, limit)).allowed;
           },
-          // the agent has exactly its user's rights: the user read once per call (role, effective
-          // tier), and its database client acts as that user (`asCaller`: the database decides);
-          // the minted token keeps the agent's OAuth client (`client_id`: audit, attribution)
-          platform: async (agent): Promise<SupabaseHandlerContext> => {
-            if (!agent) {
-              // no account: the tenant's public rows on a tenant's server, else the guest's
-              const session = tenantId === null ? GUEST_SESSION : visitorSession(tenantId, crypto.randomUUID());
-              const db = asCaller(session);
-              return {
-                uid: GUEST_UID,
-                userRole: session.caller.role,
-                guest: true,
-                caller: clientOf(req),
-                principal: session.caller,
-                session,
-                supabaseCaller: () => db,
-                headers: req.headers,
-              };
-            }
-            const user = await callerById(agent.sub, supabaseAdmin);
-            const session = agent.clientId ? { ...user, clientId: agent.clientId } : user;
-            const db = asCaller(session);
-            return {
-              uid: agent.sub,
-              userRole: session.caller.role,
-              guest: false,
-              caller: { kind: 'user', uid: agent.sub },
-              principal: session.caller,
-              session,
-              supabaseCaller: () => db,
-              headers: req.headers,
-            };
-          },
+          guest: rateLimitKey('ai-mcp', clientOf(req)),
+          platform: (agent) =>
+            platformOfCaller(agent, { tenantId, caller: clientOf(req), headers: req.headers }),
         }
       )
     );

@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/crud/__tests__/deleteFiles.test.ts
-
 /**
  * @fileoverview Firebase parity of the hard delete's file removal (rowFiles.ts): files are keyed
  * by the entity (`<collection>/[<tenant>/][<owner>/]…`), not the row, so the delete and the
@@ -35,9 +33,7 @@ const mockDb = {
   collection: () => ({
     doc: (id: string) => docRef(id),
     where: (field: string, op: string, values: unknown[]) => ({
-      // findReferences (incoming references): none
       limit: () => ({ get: async () => ({ empty: true, size: 0 }) }),
-      // the reference guard: documents still holding one of the deleted values
       get: async () => {
         holderQueries.push(`${field} ${op}`);
         const holds = (value: unknown) =>

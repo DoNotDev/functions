@@ -95,7 +95,6 @@ describe('callJev', () => {
       type: 'noul',
       noul: 0.93,
     });
-    // 2_000_000 input tokens * $0.042 / 1M = $0.084, output free
     expect(result.cost).toEqual({
       provider: 'typesafe',
       model: 'jev-1.14.0',

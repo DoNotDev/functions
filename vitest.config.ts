@@ -1,5 +1,3 @@
-// packages/functions/vitest.config.ts
-
 import { resolve } from 'path';
 import { fileURLToPath } from 'url';
 
@@ -13,7 +11,6 @@ const root = resolve(__dirname, '../..');
 export default defineConfig({
   resolve: {
     alias: {
-      // Server subpath aliases (must be before base aliases to match first)
       '@donotdev/utils/server': resolve(
         root,
         'packages/core/utils/src/server/index.ts'

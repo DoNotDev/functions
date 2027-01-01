@@ -1,5 +1,3 @@
-// packages/functions/src/shared/__tests__/rowFiles.test.ts
-
 /**
  * @fileoverview The files of hard-deleted rows (shared/crud/rowFiles.ts): a row's upload values
  * (image URLs, Pictures, public file URLs, private paths) located in their field's bucket, kept

@@ -1,5 +1,3 @@
-// packages/functions/src/shared/oauth/index.ts
-
 /**
  * @fileoverview OAuth utilities barrel exports
  * @description Centralized exports for OAuth-related functions
@@ -11,3 +9,5 @@
 
 export * from './exchangeToken.js';
 export * from './grantAccess.js';
+export * from './tokenResponse.js';
+export * from './revokeToken.js';

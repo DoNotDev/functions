@@ -1,5 +1,3 @@
-// packages/functions/src/shared/billing/helpers/updateUserSubscription.ts
-
 /**
  * @fileoverview User subscription update utilities
  * @description Functions for updating user subscription data
@@ -41,7 +39,6 @@ export async function updateUserSubscription(
     subscriptionId: subscriptionData.subscriptionId ?? null,
     customerId: subscriptionData.customerId ?? null,
     status: subscriptionData.status,
-    // Keep as ISO string - no conversion needed
     subscriptionEnd: subscriptionData.subscriptionEnd,
     cancelAtPeriodEnd: subscriptionData.cancelAtPeriodEnd ?? false,
     updatedAt: new Date().toISOString(),

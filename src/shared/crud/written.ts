@@ -1,5 +1,3 @@
-// packages/functions/src/shared/crud/written.ts
-
 /**
  * @fileoverview What a server write stores
  * @description The server side of a CRUD rule result (`prepareCreate` / `prepareUpdate` /
@@ -15,6 +13,22 @@
 
 import { DoNotDevError, storedRequiredIssues } from '@donotdev/core/server';
 import type { EntityDescriptor, PreparedWrite } from '@donotdev/core/server';
+
+/** The server wire error of a refused write: one message per issue, the issues in the details. */
+function refusal(
+  issues: ReturnType<typeof storedRequiredIssues>,
+  collection: string,
+  locator: string
+): DoNotDevError {
+  const messages = issues
+    .map((issue) => `${issue.path?.map((p) => String(p.key)).join('.') || 'root'}: ${issue.message}`)
+    .join('; ');
+  return new DoNotDevError(
+    `Validation failed on ${collection} ${locator}: ${messages}`,
+    'invalid-argument',
+    { details: { validationErrors: issues } }
+  );
+}
 
 /**
  * The values a server write stores.
@@ -46,14 +60,7 @@ export function writtenOf(
     );
   }
   if (result.ok) return result.written;
-  const messages = result.issues
-    .map((issue) => `${issue.path?.map((p) => String(p.key)).join('.') || 'root'}: ${issue.message}`)
-    .join('; ');
-  throw new DoNotDevError(
-    `Validation failed on ${collection} ${locator}: ${messages}`,
-    'invalid-argument',
-    { details: { validationErrors: result.issues } }
-  );
+  throw refusal(result.issues, collection, locator);
 }
 
 /**
@@ -87,10 +94,5 @@ export function assertStoredRow(
 ): void {
   const issues = storedRequiredIssues(descriptor, row);
   if (issues.length === 0) return;
-  const messages = issues.map((issue) => `${String(issue.path?.[0]?.key)}: ${issue.message}`).join('; ');
-  throw new DoNotDevError(
-    `Validation failed on ${collection} ${locator}: ${messages}`,
-    'invalid-argument',
-    { details: { validationErrors: issues } }
-  );
+  throw refusal(issues, collection, locator);
 }

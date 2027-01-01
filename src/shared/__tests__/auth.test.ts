@@ -1,10 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
-
-// Mock the external dependencies used by auth.ts
-vi.mock('@donotdev/core/server', () => ({
-  hasProvider: vi.fn(() => false),
-  getProvider: vi.fn(),
-}));
+import { describe, it, expect } from 'vitest';
 
 import { assertAuthenticated } from '../utils/internal/auth';
 

@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/crud/__tests__/readAccess.test.ts
-
 /**
  * @fileoverview Firebase CRUD read functions run the shared read rule (core/schemas
  * crud/read): hidden statuses below admin, the `access.read` role, owners reading their
@@ -21,7 +19,7 @@ let docs: Map<string, Doc>;
 /** The `where` clauses of the last query, to assert what reached Firestore. */
 let lastWhere: Array<[string, string, unknown]>;
 
-/** Query stub: `where` filters (== and not-in), `limit` caps; ordering and cursors are not needed here. */
+/** Query stub: `where` filters (==, not-in, and >= / <= between values of one type, as Firestore compares), `limit` caps; ordering and cursors are not needed here. */
 function queryOf(
   where: Array<[string, string, unknown]> = [],
   cap = Infinity
@@ -37,6 +35,8 @@ function queryOf(
         where.every(([field, op, value]) => {
           if (op === '==') return data[field] === value;
           if (op === 'not-in') return field in data && !(value as unknown[]).includes(data[field]);
+          if (op === '>=') return typeof data[field] === typeof value && (data[field] as string) >= (value as string);
+          if (op === '<=') return typeof data[field] === typeof value && (data[field] as string) <= (value as string);
           throw new Error(`fake Firestore: operator ${op} not supported`);
         })
       );
@@ -115,6 +115,10 @@ const ledgerEntity = defineEntity({
     pin: { name: 'pin', label: 'pin', type: 'number', visibility: 'hidden' },
     createdById: { name: 'createdById', label: 'createdById', type: 'text', visibility: 'user' },
     status: { name: 'status', label: 'status', type: 'select', visibility: 'user' },
+    secretNote: { name: 'secretNote', label: 'secretNote', type: 'text', visibility: 'owner' },
+    colors: { name: 'colors', label: 'colors', type: 'multiselect', visibility: 'user' },
+    photos: { name: 'photos', label: 'photos', type: 'images', visibility: 'user' },
+    paidOn: { name: 'paidOn', label: 'paidOn', type: 'date', visibility: 'user' },
   },
 });
 
@@ -231,6 +235,40 @@ describe('list', () => {
   });
 });
 
+describe('list: fields the caller does not see', () => {
+  const listLedger = listEntitiesLogicFactory(
+    ledgerEntity.collection,
+    createSchemas(ledgerEntity).get as never,
+    undefined,
+    ledgerEntity.ownership,
+    false,
+    ledgerEntity
+  );
+
+  it('refuses a where, orderBy or search on a field above the caller, a hidden or an unknown one', async () => {
+    const refused = { code: 'permission-denied' };
+    await expect(listLedger({ where: [['cost', '>', 5]] } as never, owner)).rejects.toMatchObject({
+      ...refused,
+      details: { collection: ledgerEntity.collection, field: 'cost' },
+    });
+    await expect(listLedger({ where: [['pin.value', '==', 1]] } as never, owner)).rejects.toMatchObject(refused);
+    await expect(listLedger({ orderBy: [['cost', 'asc']] } as never, owner)).rejects.toMatchObject(refused);
+    await expect(listLedger({ search: { field: 'nope', query: 'a' } } as never, owner)).rejects.toMatchObject(refused);
+  });
+
+  it('allows the base fields, and an owner field in the own list', async () => {
+    docs.set('a1', { ...docs.get('a1'), secretNote: 'mine' });
+    await expect(listLedger({ orderBy: [['createdAt', 'desc']] } as never, owner)).resolves.toMatchObject({ count: 1 });
+    await expect(listLedger({ where: [['secretNote', '==', 'mine']] } as never, owner)).resolves.toMatchObject({ count: 1 });
+  });
+
+  it('sends the first picture of an images field, a multiselect whole', async () => {
+    docs.set('a1', { ...docs.get('a1'), colors: ['red', 'blue'], photos: ['one.jpg', 'two.jpg'] });
+    const { items } = await listLedger({}, owner);
+    expect(items[0]).toMatchObject({ colors: ['red', 'blue'], photos: 'one.jpg' });
+  });
+});
+
 describe('aggregate', () => {
   const aggregate = aggregateEntitiesLogicFactory(
     noteEntity.collection,
@@ -296,11 +334,59 @@ describe('aggregate: fields and ownership of the caller', () => {
   });
 
   it('below admin counts only the caller own rows; an admin counts every readable row', async () => {
-    // a1 (10) and d1 (draft, hidden status) are owner-1's; a2 (20) and x1 are another's
     expect((await total({}, owner)).metrics).toEqual({ sum: 10 });
     expect(lastWhere).toContainEqual(['createdById', '==', 'owner-1']);
     expect((await total({}, admin)).metrics).toEqual({ sum: 1130 });
     expect(lastWhere).not.toContainEqual(['createdById', '==', 'admin-1']);
+  });
+
+  it('a dateRange matches dates as they are stored (text), both ends included', async () => {
+    docs.set('a1', { ...docs.get('a1'), paidOn: '2026-01-10' });
+    docs.set('d1', { ...docs.get('d1'), paidOn: '2026-01-31T09:00:00.000Z' });
+    docs.set('a2', { ...docs.get('a2'), paidOn: '2026-02-10' });
+    const january = { field: 'paidOn', start: '2026-01-10T00:00:00.000Z', end: '2026-01-31' };
+    expect((await total({ dateRange: january }, admin)).metrics).toEqual({ sum: 110 });
+    await expect(total({ dateRange: { field: 'paidOn', start: 'soon' } }, admin)).rejects.toMatchObject({ code: 'invalid-argument' });
+  });
+
+  it('an average leaves the rows without a value out', async () => {
+    docs = new Map<string, Doc>([
+      ['a1', { amount: 10, status: 'available' }],
+      ['a2', { amount: 20, status: 'available' }],
+      ['a3', { amount: null, status: 'available' }],
+    ]);
+    const average = aggregateEntitiesLogicFactory(
+      ledgerEntity.collection,
+      ledgerSchema,
+      { metrics: [{ field: 'amount', operation: 'avg', as: 'avg' }] },
+      ledgerEntity
+    );
+    const result = await average({}, admin);
+    expect(result.metrics).toEqual({ avg: 15 });
+    expect(result.meta).toMatchObject({ totalDocs: 3, truncated: false });
+  });
+
+  it('a minimum or maximum of dates is the date as stored, null without any', async () => {
+    docs = new Map<string, Doc>([
+      ['a1', { amount: 9, paidOn: '2026-02-10', status: 'available' }],
+      ['a2', { amount: 10, paidOn: '2026-01-31', status: 'available' }],
+      ['a3', { amount: null, paidOn: null, status: 'available' }],
+    ]);
+    const bounds = aggregateEntitiesLogicFactory(
+      ledgerEntity.collection,
+      ledgerSchema,
+      {
+        metrics: [
+          { field: 'paidOn', operation: 'min', as: 'first' },
+          { field: 'paidOn', operation: 'max', as: 'last' },
+          { field: 'amount', operation: 'max', as: 'highest' },
+        ],
+      },
+      ledgerEntity
+    );
+    expect((await bounds({}, admin)).metrics).toEqual({ first: '2026-01-31', last: '2026-02-10', highest: 10 });
+    docs = new Map<string, Doc>();
+    expect((await bounds({}, admin)).metrics).toEqual({ first: null, last: null, highest: null });
   });
 
   it('an entity without owners is unscoped', async () => {

@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as v from 'valibot';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { VerifyOrderCheckoutRequestSchema } from '@donotdev/core/server';
 import type { StripeOrderBackItem } from '@donotdev/core/server';
@@ -10,7 +10,6 @@ import { verifyOrderCheckoutAlgorithm } from '../verifyOrderCheckout.js';
 import type { VerifyOrderCheckoutDependencies } from '../verifyOrderCheckout.js';
 
 vi.mock('@supabase/supabase-js', () => ({ createClient: () => ({}) }));
-// The token is checked locally (`verifyAccessToken`): 'valid' is the owner's session, anything else is refused
 vi.mock('../../../supabase/caller.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../supabase/caller.js')>();
   return {

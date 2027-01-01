@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/builtins/reportReply.ts
-
 /**
  * @fileoverview Reports: filing one (contact form, problem, bug), and the mail helpers of replying
  * @description A report is stored first (the inbox keeps it whatever happens next), then mailed
@@ -59,7 +57,6 @@ function mailValue<P>(ctx: CapabilityContext<P>, report: AIReport, field: (typeo
   if (field === 'reason')
     return report.reason === null ? null : ctx.t(`capability.problem.input.reason.options.${report.reason}`);
   if (field === 'purchase') return report.purchaseTitle ?? report.purchase;
-  // the files stay private: the mail names them, the console shows them
   if (field === 'photos') return report.photos.length === 0 ? null : report.photos.map((p) => p.filename).join('\n');
   return report[field];
 }

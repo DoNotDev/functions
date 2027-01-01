@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/crud/write.ts
-
 /**
  * @fileoverview The write pipeline of the Supabase CRUD service (E3-B)
  * @description Every create, update and delete, from the CRUD functions, the bulk and the AI
@@ -45,11 +43,12 @@ import {
 } from '@donotdev/core/server';
 import type { Caller, UniqueKeyDefinition } from '@donotdev/core/server';
 
-import { removeFilesOfDeletedRows, uploadFieldsOf } from '../../shared/crud/rowFiles.js';
-import { writtenOf } from '../../shared/crud/written.js';
-import { databaseError, privateTableOf, rowOf, selectOf } from './rows.js';
-import { storagePathOfUrl } from './upload.js';
+import { databaseError, rowOf, selectOf } from './rows.js';
 import type { CrudTarget } from './rows.js';
+import { storagePathOfUrl } from './upload.js';
+import { removeFilesOfDeletedRows, uploadFieldsOf } from '../../shared/crud/rowFiles.js';
+import { lowercaseUniqueKeys } from '../../shared/crud/uniqueKeys.js';
+import { writtenOf } from '../../shared/crud/written.js';
 
 /** Who writes: the caller and its client (`asCaller`). */
 export interface WriteActor {
@@ -80,14 +79,6 @@ export function assertMfa(target: CrudTarget, caller: Caller): void {
 /** Unique keys of the entity (`uniqueKeys`), string values compared lower-case. */
 function uniqueKeysOf(target: CrudTarget): readonly UniqueKeyDefinition[] {
   return target.entity.uniqueKeys ?? [];
-}
-
-/** The values with each unique key's string fields lower-cased (stored as compared). */
-function normalizeUniqueKeys(target: CrudTarget, values: Record<string, unknown>): Record<string, unknown> {
-  const out = { ...values };
-  for (const key of uniqueKeysOf(target))
-    for (const field of key.fields) if (typeof out[field] === 'string') out[field] = (out[field] as string).toLowerCase();
-  return out;
 }
 
 /**
@@ -128,6 +119,22 @@ function columnsOf(target: CrudTarget, values: Record<string, unknown>): Record<
   const sealed =
     target.security && target.piiFields.length > 0 ? target.security.encryptPii(values, [...target.piiFields]) : values;
   return target.mapper.toBackendKeys(sealed);
+}
+
+/**
+ * The columns a soft delete writes (CRUD rule 3, `prepareRemove`), for an entity with owners or a
+ * tenant scope; null for any other, whose rows are deleted.
+ *
+ * @param target - The entity's target
+ * @param id - The row id
+ * @returns The columns, or null for a hard delete
+ *
+ * @version 0.1.0
+ * @since 0.5.3
+ */
+export function removalColumnsOf(target: CrudTarget, id: string): Record<string, unknown> | null {
+  if (!target.entity.ownership && !target.entity.scope) return null;
+  return columnsOf(target, writtenOf(prepareRemove(target.schemas, id), target.collection, 'remove'));
 }
 
 /** The audit log of a write, unless the entity turns it off. */
@@ -172,7 +179,6 @@ async function writeAs(
   id: string,
   columns: Record<string, unknown>
 ): Promise<void> {
-  // A delete goes through the main table: the private row follows (ON DELETE CASCADE)
   if (target.privateFields.length > 0 && op !== 'delete') {
     const { error } = await actor.db.rpc(`${target.collection}__write`, {
       op: op === 'insert' ? 'create' : 'update',
@@ -212,7 +218,7 @@ export async function createRow(
 ): Promise<Record<string, unknown>> {
   assertNotView(target.entity, 'create');
   assertMfa(target, actor.caller);
-  const values = normalizeUniqueKeys(target, payload);
+  const values = lowercaseUniqueKeys(payload, uniqueKeysOf(target));
   const schemas = writeSchemasFor(target.schemas, describeEntity(target.entity), { op: 'create', caller: actor.caller, values });
   const prepared = prepareCreate(schemas, values);
   const found = await existingByUniqueKey(target, actor, values, prepared.schemaKey === 'draft', null);
@@ -224,7 +230,6 @@ export async function createRow(
   const id = typeof payload.id === 'string' && payload.id ? payload.id : crypto.randomUUID();
   await writeAs(target, actor, 'insert', id, columnsOf(target, written));
   await audit(target, actor.caller, 'crud.create', id);
-  // a caller may create what it may not read (a guest's contact form): the written values then
   return (await readRow(target, actor, id)) ?? { ...written, id };
 }
 
@@ -252,7 +257,7 @@ export async function updateRow(
   assertMfa(target, actor.caller);
   const stored = await readRow(target, actor, id);
   if (!stored) throw new DoNotDevError('Entity not found', ERROR_CODES.NOT_FOUND);
-  const values = normalizeUniqueKeys(target, patch);
+  const values = lowercaseUniqueKeys(patch, uniqueKeysOf(target));
   const schemas = writeSchemasFor(target.schemas, describeEntity(target.entity), { op: 'update', caller: actor.caller, values, stored });
   const prepared = prepareUpdate(schemas, { id, patch: values, stored });
   const merged = { ...stored, ...values };
@@ -283,11 +288,10 @@ export async function updateRow(
 export async function deleteRow(target: CrudTarget, actor: WriteActor, id: string): Promise<void> {
   assertNotView(target.entity, 'delete');
   assertMfa(target, actor.caller);
-  if (target.entity.ownership || target.entity.scope) {
-    const written = writtenOf(prepareRemove(target.schemas, id), target.collection, 'remove');
-    await writeAs(target, actor, 'update', id, columnsOf(target, written));
+  const removal = removalColumnsOf(target, id);
+  if (removal) {
+    await writeAs(target, actor, 'update', id, removal);
   } else {
-    // The row's files are not keyed by the row: read them before it goes (rowFiles.ts)
     const stored = uploadFieldsOf(target.entity).length > 0 ? await readRow(target, actor, id) : null;
     await writeAs(target, actor, 'delete', id, {});
     if (stored) await removeDeletedRowFiles(target, actor, [stored]);

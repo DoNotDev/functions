@@ -1,5 +1,3 @@
-// packages/functions/src/shared/idempotency/sql.ts
-
 /**
  * @fileoverview Idempotency keys SQL (Supabase)
  * @description The SQL of {@link postgresIdempotencyKeys} (`postgres.ts`), alone in a module that imports nothing, so Node tooling loads it (`@donotdev/functions/supabase/sql`). `dn deploy` applies it.

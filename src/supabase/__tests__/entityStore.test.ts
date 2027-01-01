@@ -3,11 +3,11 @@
  * no row filter in code (the client's database rules decide), unknown fields (queries rejected, writes logged), single-row `find`, writes.
  */
 
+import { conditionalAddressEntity, piiSecretEntity, readProductEntity, weightedProductEntity as entity } from '@dndev/test-entities';
 import { describe, it, expect, vi } from 'vitest';
 
 
 import { createEntityStore } from '../crud/entityStore.js';
-import { conditionalAddressEntity, readProductEntity, weightedProductEntity as entity } from '@dndev/test-entities';
 
 type Call = [string, ...unknown[]];
 
@@ -95,7 +95,6 @@ describe('createEntityStore', () => {
     const store = createEntityStore(client, entity);
     expect(await store.insert([{ weightGrams: 10, name: 'A', brandId: undefined }])).toEqual([{ id: 'p1', weightGrams: 10 }]);
     await store.update([['id', '==', 'p1']], { weightGrams: 10 });
-    // A row without status gets DEFAULT_STATUS_VALUE
     expect(calls).toContainEqual(['insert', [{ weight_grams: 10, name: 'A', status: 'available' }]]);
     expect(calls).toContainEqual(['update', { weight_grams: 10 }]);
     expect(calls).toContainEqual(['eq', 'id', 'p1']);
@@ -105,21 +104,16 @@ describe('createEntityStore', () => {
   it('validates writes with the schema of their status and writes the parse output', async () => {
     const { client, calls } = fakeClient({ data: [], error: null }, [{ id: 'p1', name: 'A', status: 'available' }]);
     const store = createEntityStore(client, entity);
-    // create: required field missing, wrong value type
     await expect(store.insert([{ weightGrams: 1 } as never])).rejects.toMatchObject({ code: 'invalid-argument' });
     await expect(store.insert([{ name: 'A', weightGrams: 'x' } as never])).rejects.toMatchObject({ code: 'invalid-argument' });
-    // draft: required may be empty, filled values keep their format
     await store.insert([{ status: 'draft', weightGrams: 2 }]);
     expect(calls).toContainEqual(['insert', [{ status: 'draft', weight_grams: 2 }]]);
     await expect(store.insert([{ status: 'draft', weightGrams: 'x' } as never])).rejects.toMatchObject({ code: 'invalid-argument' });
-    // program class (editable: false) is written by trusted code
     await store.update([['id', '==', 'p1']], { paidAt: '2026-11-17T10:00:00.000Z' });
     expect(calls).toContainEqual(['update', { paid_at: '2026-11-17T10:00:00.000Z' }]);
-    // update: a required field sent must be filled in; a draft patch uses the draft schema
     await expect(store.update([['id', '==', 'p1']], { name: '' })).rejects.toMatchObject({ code: 'invalid-argument' });
     await store.update([['id', '==', 'p1']], { status: 'draft', name: null });
     expect(calls).toContainEqual(['update', { status: 'draft', name: null }]);
-    // never class (generated) is not written
     await expect(store.insert([{ name: 'A', createdAt: '2026-01-01' } as never])).resolves.toEqual([]);
     expect(calls).toContainEqual(['insert', [{ name: 'A', status: 'available' }]]);
   });
@@ -131,24 +125,18 @@ describe('createEntityStore', () => {
   });
 
   it('update: the stored status decides the schema; publishing a draft checks the whole row', async () => {
-    // Stored draft edited without a status: a draft write (empty required field accepted)
     const draft = fakeClient({ data: [], error: null }, [{ id: 'p1', name: 'A', status: 'draft' }]);
     await createEntityStore(draft.client, entity).update([['id', '==', 'p1']], { name: null });
     expect(draft.calls).toContainEqual(['update', { name: null }]);
-    // Only the validated rows are written: `where` plus their ids
     expect(draft.calls).toContainEqual(['in', 'id', ['p1']]);
-    // Publishing a draft whose required field is empty: rejected, nothing written
     const empty = fakeClient({ data: [], error: null }, [{ id: 'p1', name: null, status: 'draft' }]);
     await expect(createEntityStore(empty.client, entity).update([['id', '==', 'p1']], { status: 'available' })).rejects.toMatchObject({ code: 'invalid-argument' });
     expect(empty.calls.some(([m]) => m === 'update')).toBe(false);
-    // Soft-deleting it stays relaxed
     await createEntityStore(empty.client, entity).update([['id', '==', 'p1']], { status: 'deleted' });
     expect(empty.calls).toContainEqual(['update', { status: 'deleted' }]);
-    // Filled in: published, only the patch keys written
     const filled = fakeClient({ data: [], error: null }, [{ id: 'p1', name: 'A', status: 'draft' }]);
     await createEntityStore(filled.client, entity).update([['id', '==', 'p1']], { status: 'available' });
     expect(filled.calls).toContainEqual(['update', { status: 'available' }]);
-    // No matching row: nothing written
     const none = fakeClient({ data: [], error: null }, []);
     expect(await createEntityStore(none.client, entity).update([['id', '==', 'p9']], { name: 'B' })).toEqual([]);
     expect(none.calls.some(([m]) => m === 'update')).toBe(false);
@@ -171,10 +159,55 @@ describe('createEntityStore', () => {
 
     const filled = fakeClient({ data: [], error: null }, [{ id: 'a1', same_address: false, review: 'ok', city: 'Lyon', status: 'available' }]);
     await expect(createEntityStore(filled.client, conditionalAddressEntity).update([['id', '==', 'a1']], { city: null })).rejects.toMatchObject(refused);
-    // A row already missing it takes any other change
     const missing = fakeClient({ data: [], error: null }, [{ id: 'a1', same_address: false, review: 'ok', city: null, status: 'available' }]);
     await createEntityStore(missing.client, conditionalAddressEntity).update([['id', '==', 'a1']], { note: 'n' });
     expect(missing.calls).toContainEqual(['update', { note: 'n' }]);
+  });
+
+  it('encrypts PII fields on write, decrypts them on read, refuses to run without the security context', async () => {
+    const security = {
+      encryptPii: (row: Record<string, unknown>) => ({ ...row, secret: `enc(${String(row.secret)})` }),
+      decryptPii: (row: Record<string, unknown>) => ({ ...row, secret: String(row.secret).slice(4, -1) }),
+      audit: vi.fn(),
+    } as never;
+    const { client, calls } = fakeClient({ data: [{ id: 's1', secret: 'enc(x)' }], error: null });
+    const store = createEntityStore(client, piiSecretEntity, { security });
+    const row = await store.insert([{ secret: 'x' }]);
+    expect(JSON.stringify(calls.find(([m]) => m === 'insert'))).toContain('"secret":"enc(x)"');
+    expect(row[0]).toMatchObject({ secret: 'x' });
+    expect(() => createEntityStore(client, piiSecretEntity)).toThrow(/piiFields/);
+  });
+
+  it('an update reaches every matching row: read by pages of 1000, written 200 ids at a time', async () => {
+    const rows = Array.from({ length: 1201 }, (_, i) => ({ id: `p${String(i).padStart(5, '0')}`, name: 'A', status: 'available' }));
+    const pages = [rows.slice(0, 1000), rows.slice(1000)];
+    const writtenIds: string[] = [];
+    const reads: unknown[] = [];
+    const client = {
+      from: () => {
+        let ids: string[] | null = null;
+        let writes = false;
+        const query: Record<string, unknown> = {};
+        for (const m of ['select', 'eq', 'order', 'limit', 'update', 'gt', 'in']) {
+          query[m] = (...args: unknown[]) => {
+            if (m === 'update') writes = true;
+            if (m === 'in') ids = args[1] as string[];
+            if (m === 'gt') reads.push(args);
+            return query;
+          };
+        }
+        query.then = (resolve: (r: unknown) => unknown) => {
+          if (writes) writtenIds.push(...(ids ?? []));
+          if (writes) expect(ids?.length).toBeLessThanOrEqual(200);
+          return Promise.resolve({ data: writes ? (ids ?? []).map((id) => ({ id })) : pages.shift(), error: null }).then(resolve);
+        };
+        return query;
+      },
+    } as never;
+    const updated = await createEntityStore(client, entity).update([['name', '==', 'A']], { name: 'B' });
+    expect(updated).toHaveLength(1201);
+    expect(writtenIds).toEqual(rows.map((row) => row.id));
+    expect(reads).toEqual([['id', 'p00999']]);
   });
 
   it('surfaces database errors', async () => {

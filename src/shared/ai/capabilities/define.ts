@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/define.ts
-
 /**
  * @fileoverview Defining capabilities and the app's AI (`defineCapability`, `defineAI`)
  * @description A capability is an endpoint with a description and one `when`: MCP Tool field
@@ -9,16 +7,16 @@
  * otherwise fail open or fail in front of a visitor: a `when` naming an undeclared fact or
  * comparing it with the wrong type, a fill naming an undeclared fact or an unknown field, a
  * required field the chatbot cannot ask (outside the MCP elicitation subset) in a capability the
- * chat offers (`offeredOn` `chat` or `button`), a password in chat, a named format the
+ * chat offers (`startedBy` `text` or `button`), a password in chat, a named format the
  * app did not declare or one inside a nested field (its server check would be skipped), a
- * browser capability offered on `api` or `mcp`, duplicate or reserved names, an action naming no
- * capability or one not offered on `button`, no unconditional welcome, a
+ * browser capability started by `call`, duplicate or reserved names, an action naming no
+ * capability or one `button` does not start, no unconditional welcome, a
  * welcome variant without a unique `id` (the editor's button overrides are keyed by it), a
  * persona with a duplicate id, an undeclared or mistyped fact, or a permission left unset, an
  * approval default other than `auto` / `manual`, a table's `when` or approval that would fail the
- * same way, a button naming a table its capability does not have or does not offer on `button`.
- * Two things decide whether a capability can be used: `offeredOn` (where: {@link AI_PLACES}) and
- * `when` (who), read together by every entry ({@link isOffered}, `unitAllowed`).
+ * same way, a button naming a table its capability does not have or `button` does not start.
+ * Two things decide whether a capability can be used: `startedBy` (how: {@link AI_STARTS}) and
+ * `when` (who), read together by every entry ({@link startsBy}, `unitAllowed`).
  * A welcome line over `AI_LIMITS.WELCOME_TEXT_MAX` (W9) is only warned: a cosmetic limit never
  * stops the bot.
  * A capability over tables (`tables`: the entity verbs of `entityCapabilities`) is one endpoint
@@ -35,14 +33,14 @@ import * as v from 'valibot';
 import {
   AI_DEFAULT_PERMISSIONS,
   AI_LIMITS,
-  AI_PLACES,
+  AI_STARTS,
   MCP_DEFAULT_ANNOTATIONS,
   UPLOAD_PATH_SEGMENT,
 } from '@donotdev/core/server';
 import type {
   Action,
   AIFileField,
-  AIPlace,
+  AIStart,
   CapabilityCaller,
   CallerIdentity,
   CapabilityAnnotations,
@@ -163,7 +161,7 @@ export type ServerFill = ClientFill | { fact: string };
 
 /**
  * One table of a capability over tables (an entity verb): who may use the capability on it, its
- * write's approval, where it is offered. Gated like a capability of its own under the name
+ * write's approval, what starts it. Gated like a capability of its own under the name
  * `"<capability>.<table>"` (the editor's switch, `BotSettings.disabled` and `approval`).
  */
 export interface CapabilityTable {
@@ -171,21 +169,21 @@ export interface CapabilityTable {
   when?: When;
   /** Manual approval of a write on this table (as {@link CapabilityDefinition.approval}). */
   approval?: { ttlMs: number; default?: ApprovalMode };
-  /** Where the capability is offered on this table; absent: where the capability is. */
-  offeredOn?: readonly AIPlace[];
+  /** What starts the capability on this table; absent: what starts the capability. */
+  startedBy?: readonly AIStart[];
   /** The buttons of this table's cards (`cards.actions`), checked by `defineAI` as any configured button. */
   actions?: readonly CardAction[];
 }
 
-/** A capability (or one of its tables) as one gated unit: its name, places, condition and approval. */
+/** A capability (or one of its tables) as one gated unit: its name, starts, condition and approval. */
 export interface CapabilityUnit<P> {
   cap: Capability<P>;
   /** The table of a capability over tables; null for any other. */
   table: string | null;
   /** `cap.name`, or `"<cap.name>.<table>"`: the name its switch, approval and use go by. */
   name: string;
-  /** Where it is offered: the table's own places, else the capability's. */
-  offeredOn: readonly AIPlace[];
+  /** What starts it: the table's own, else the capability's. */
+  startedBy: readonly AIStart[];
   /** The table's condition (the capability's own `when` is checked too); undefined: none. */
   when?: When;
   approval?: { ttlMs: number; default?: ApprovalMode };
@@ -222,24 +220,23 @@ export interface CapabilityDefinition<
   /** Who may call it now, over the caller's facts; absent = everyone. Server only. */
   when?: When;
   /**
-   * Where it is offered ({@link AI_PLACES}); absent: everywhere. `when` says who, `offeredOn` where:
-   *   - without `chat`: never a router candidate;
+   * What starts it ({@link AI_STARTS}); absent: all of them. `when` says who, `startedBy` how:
+   *   - without `text`: never a router candidate;
    *   - without `button`: never a button (`allowedActions` drops it; `defineAI` and
    *     `botSettingsPublish` refuse one naming it);
    *   - with neither: no `list` card (the chat and the generated capability screens), and its
-   *     input may be any Valibot schema: `['api', 'mcp']` is for an operation whose input the chat
+   *     input may be any Valibot schema: `['call']` is for an operation whose input the chat
    *     cannot ask, lists and nested objects (a parcel label's line ids and box). `defineAI`
    *     refuses such a required field in a capability the chat offers;
-   *   - without `api`: not in `describe` nor OpenAPI (nothing published; a person's own call to
-   *     `POST ai/<name>`, the path the chat window uses too, still answers);
-   *   - without `mcp`: not in MCP `tools/list` nor the llms.txt summary, and refused to an agent
-   *     (`byAgent`), whatever the entry.
+   *   - without `call`: not in `describe`, OpenAPI, MCP `tools/list` nor the llms.txt summary, and
+   *     refused to an agent (`byAgent`), whatever the entry. A person's own call to
+   *     `POST ai/<name>`, the path the chat window uses too, still answers.
    * The editor's switch and approval apply everywhere alike. A missing or wrong field is a
    * validation error (`isError` + issues), never an `input_required` (MCP elicitation asks flat
    * fields only). The published JSON Schema may be looser than the Valibot schema
    * (`toCapabilitySchema` leaves out what it cannot express): the server validates with Valibot.
    */
-  offeredOn?: readonly AIPlace[];
+  startedBy?: readonly AIStart[];
   inputSchema: I;
   outputSchema: O;
   /** MCP hints, defaults `MCP_DEFAULT_ANNOTATIONS`. `readOnlyHint: false` = summary, [Envoyer], key. */
@@ -269,7 +266,7 @@ export interface CapabilityDefinition<
   /**
    * The widget's own call (a rating, reading History): no message of the conversation and no
    * act, so its chat turn stores no `message` (the conversation a signed-in visitor continues).
-   * It says how the call is logged, not where it is offered (`offeredOn`).
+   * It says how the call is logged, not what starts it (`startedBy`).
    */
   widget?: true;
   /**
@@ -308,8 +305,8 @@ export interface CapabilityDefinition<
 export interface CapabilitySpec<P> {
   readonly name: string;
   readonly browser: boolean;
-  /** Where it is offered (see `CapabilityDefinition.offeredOn`); a table may narrow its own. */
-  readonly offeredOn: readonly AIPlace[];
+  /** What starts it (see `CapabilityDefinition.startedBy`); a table may narrow its own. */
+  readonly startedBy: readonly AIStart[];
   readonly description?: string;
   readonly when?: When;
   readonly inputSchema: CapabilityInputSchema;
@@ -332,7 +329,6 @@ export interface CapabilitySpec<P> {
   asks?(caller: CapabilityCaller, platform: P, language: string): Promise<CapabilityAsks>;
   /** The chat asks it as one form (`CapabilityDefinition.form`). */
   readonly form?: true;
-  // method syntax: a capability of any platform fits an AI of a given one
   handler?(input: unknown, ctx: CapabilityContext<P>): Promise<CapabilityResult>;
 }
 
@@ -511,30 +507,30 @@ export function tableUnitName(capability: string, table: string): string {
  * @returns Its units, in table order
  */
 export function capabilityUnits<P>(cap: Capability<P>): CapabilityUnit<P>[] {
-  const { tables, approval, offeredOn } = cap.spec;
-  if (!tables) return [{ cap, table: null, name: cap.name, offeredOn, ...(approval ? { approval } : {}) }];
+  const { tables, approval, startedBy } = cap.spec;
+  if (!tables) return [{ cap, table: null, name: cap.name, startedBy, ...(approval ? { approval } : {}) }];
   return Object.entries(tables).map(([table, t]) => ({
     cap,
     table,
     name: tableUnitName(cap.name, table),
-    offeredOn: t.offeredOn ?? offeredOn,
+    startedBy: t.startedBy ?? startedBy,
     ...(t.when ? { when: t.when } : {}),
     ...(t.approval ? { approval: t.approval } : {}),
   }));
 }
 
-/** The places of the chat window: typed text and its buttons. */
-export const CHAT_PLACES = ['chat', 'button'] as const satisfies readonly AIPlace[];
+/** What starts a capability in the chat window: typed text and its buttons. */
+export const CHAT_STARTS = ['text', 'button'] as const satisfies readonly AIStart[];
 
 /**
- * Whether a unit is offered on one of these places: the one reading of `offeredOn`.
+ * Whether one of these starts a unit: the one reading of `startedBy`.
  *
  * @param unit - The unit ({@link capabilityUnits})
- * @param places - The places asked
- * @returns True when it is offered on at least one
+ * @param starts - The starts asked
+ * @returns True when at least one starts it
  */
-export function isOffered(unit: Pick<CapabilityUnit<unknown>, 'offeredOn'>, places: readonly AIPlace[]): boolean {
-  return places.some((place) => unit.offeredOn.includes(place));
+export function startsBy(unit: Pick<CapabilityUnit<unknown>, 'startedBy'>, starts: readonly AIStart[]): boolean {
+  return starts.some((start) => unit.startedBy.includes(start));
 }
 
 /**
@@ -620,7 +616,7 @@ export function defineCapability<
   const spec: CapabilitySpec<P> = {
     name: def.name,
     browser: false,
-    offeredOn: def.offeredOn ?? AI_PLACES,
+    startedBy: def.startedBy ?? AI_STARTS,
     description: def.description,
     when: def.when,
     inputSchema: def.inputSchema,
@@ -659,7 +655,7 @@ const BROWSER_ANNOTATIONS = {
 
 /**
  * Defines a browser action (open the cart, open sign-up): offered in the chat window only
- * ({@link CHAT_PLACES}), run by the host's browser handler on the visitor's press (typed text
+ * ({@link CHAT_STARTS}), run by the host's browser handler on the visitor's press (typed text
  * offers the button, it never runs it). Never called on the server, never in the MCP / OpenAPI
  * description. Hints default to `BROWSER_ANNOTATIONS` (read-only).
  *
@@ -682,7 +678,7 @@ export function defineBrowserCapability(def: {
     spec: {
       name: def.name,
       browser: true,
-      offeredOn: CHAT_PLACES,
+      startedBy: CHAT_STARTS,
       when: def.when,
       inputSchema,
       outputSchema: null,
@@ -776,27 +772,24 @@ export function defineAI<P>(def: AIDefinition<P>): AIRegistry<P> {
       }
       const unit = unitOf(target, action.arguments);
       if (!unit) problems.push(`${path}: action "${action.name}" names no table of it (arguments.${TABLE_FIELD})`);
-      else if (!isOffered(unit, ['button']))
-        problems.push(`${path}: action "${unit.name}" is not offered as a button (offeredOn)`);
+      else if (!startsBy(unit, ['button']))
+        problems.push(`${path}: action "${unit.name}" is not started by a button (startedBy)`);
     }
   };
 
   for (const cap of byName.values()) {
     const { spec } = cap;
     const at = `capability "${cap.name}"`;
-    if (cap.browser && isOffered(spec, ['api', 'mcp']))
-      problems.push(`${at}: a browser capability is never offered on api or mcp (nothing runs on the server)`);
+    if (cap.browser && startsBy(spec, ['call']))
+      problems.push(`${at}: a browser capability is never started by a call (nothing runs on the server)`);
     checkWhen(spec.when, `${at} when`);
     const { properties, required } = objectFields(spec.inputJson);
     for (const [field, property] of Object.entries(properties)) {
       const format = (property as { format?: unknown }).format;
       if (format === 'password')
         problems.push(`${at}: field "${field}" is a password (never in chat: return a link action)`);
-      // an undeclared named format would go unchecked on the server: refused (fail-closed)
       else if (typeof format === 'string' && !JSON_SCHEMA_FORMATS.has(format) && !formats.has(format))
         problems.push(`${at}: field "${field}" has format "${format}", not declared in formats`);
-      // the server checks named formats (and refuses passwords) at the top level only: any
-      // format Valibot does not check itself is refused deeper
       for (const [path, nested] of nestedFormats(property, field))
         if (!JSON_SCHEMA_FORMATS.has(nested))
           problems.push(`${at}: field "${path}" has format "${nested}" inside a nested field (checked at the top level only)`);
@@ -804,11 +797,10 @@ export function defineAI<P>(def: AIDefinition<P>): AIRegistry<P> {
     for (const [field, fill] of Object.entries(spec.fill))
       if (typeof fill === 'object' && !facts.has(fill.fact))
         problems.push(`${at}: fill "${field}" names undeclared fact "${fill.fact}"`);
-    // the chat asks a required field as a step; a browser button, the API and MCP never do
-    if (!cap.browser && capabilityUnits(cap).some((unit) => isOffered(unit, CHAT_PLACES)))
+    if (!cap.browser && capabilityUnits(cap).some((unit) => startsBy(unit, CHAT_STARTS)))
       for (const field of required)
         if (!(field in spec.fill) && !isElicitationField(properties[field], formatNames) && !spec.files?.fields[field])
-          problems.push(`${at}: required field "${field}" cannot be asked in chat (outside the elicitation subset) and has no fill: fill it, or keep the capability out of the chat (offeredOn: ['api', 'mcp'])`);
+          problems.push(`${at}: required field "${field}" cannot be asked in chat (outside the elicitation subset) and has no fill: fill it, or keep the capability out of the chat (startedBy: ['call'])`);
     if (spec.tables && spec.approval)
       problems.push(`${at}: a capability over tables sets its approval per table`);
     for (const unit of capabilityUnits(cap)) {
@@ -839,9 +831,6 @@ export function defineAI<P>(def: AIDefinition<P>): AIRegistry<P> {
     checkId(w.id, welcomeIds, `welcome[${i}]`);
     checkWhen(w.when, `welcome[${i}] when`);
     checkActions(w.actions, `welcome[${i}]`);
-    // W9: one short line, then the buttons. A recommendation, never a refusal (owner 2026-12-15:
-    // a long text must not stop the bot): a longer line is warned once, as the app writes it in
-    // each language (`list` renders that layer; `{{placeholders}}` count as written)
     for (const [language, texts] of Object.entries(def.messages ?? {}))
       for (const line of texts[w.text]?.split('\n') ?? [])
         if (line.length > AI_LIMITS.WELCOME_TEXT_MAX)
@@ -857,7 +846,6 @@ export function defineAI<P>(def: AIDefinition<P>): AIRegistry<P> {
       problems.push(`${at}: label must be a text key`);
     if (persona.access !== undefined && (typeof persona.access !== 'string' || persona.access.length === 0))
       problems.push(`${at}: access must be a text key`);
-    // a preset fact is checked like a condition comparing it (declared, of its type)
     for (const [fact, value] of Object.entries(persona.facts ?? {}))
       problems.push(...validateWhen({ fact, op: 'eq', value }, facts, `${at}.facts`));
     for (const permission of permissions)

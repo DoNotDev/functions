@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/crud/__tests__/writeAccess.test.ts
-
 /**
  * @fileoverview Firebase CRUD functions run the shared write check (core/schemas
  * crud/access): role per operation, row owner below admin, each written field's `editable`
@@ -58,6 +56,7 @@ vi.mock('@donotdev/firebase/server', () => ({
 }));
 
 import { createSchemas } from '@donotdev/core/server';
+
 import { contractNoteEntity } from '@dndev/test-entities';
 
 import { bulkEntityLogicFactory } from '../bulk';

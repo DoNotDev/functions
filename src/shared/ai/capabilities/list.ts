@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/list.ts
-
 /**
  * @fileoverview `ai/list`: what this caller may use now, decided on the server
  * @description The browser never evaluates a `when`. The chatbot store calls `list` on open, after
@@ -9,9 +7,9 @@
  * the visitor acted in), the conversation a signed-in caller continues when the store holds no
  * copy (`resume`: the requested context when they acted in it, else their latest one they acted
  * in, else the one issued, with its last turns as sent), the capabilities the caller may
- * use now in the chat window (`capabilityAllowed` on `chat` or `button`: disabled by the editor,
- * offered on neither, or `when` false: absent; a capability over tables when one of its tables
- * is allowed; an agent, a call with `act`, gets only those offered on `mcp` too, the ones it can
+ * use now in the chat window (`capabilityAllowed` by `text` or `button`: disabled by the editor,
+ * started by neither, or `when` false: absent; a capability over tables when one of its tables
+ * is allowed; an agent, a call with `act`, gets only those `call` starts too, the ones it can
  * call). `list` is the chat's and the generated screens' entry: the rest is reached through MCP,
  * `describe` and OpenAPI. Then the
  * first welcome variant whose `when`
@@ -40,7 +38,7 @@ import type {
 
 import { byAgent } from './caller.js';
 import type { FactResolver } from './caller.js';
-import { CHAT_PLACES, isOffered } from './define.js';
+import { CHAT_STARTS, startsBy } from './define.js';
 import type { AIRegistry, CapabilityAsks, CapabilitySpec } from './define.js';
 import { localizeInputSchema, localizeOutputSchema } from './describe.js';
 import {
@@ -55,7 +53,7 @@ import {
 import type { AIResponse, RunDeps } from './run.js';
 import { scriptOf } from './script.js';
 import { settingsFor } from './stores.js';
-import type { AIStores, BotSettings } from './stores.js';
+import type { AIStores } from './stores.js';
 import { AITestSchema, openTest, requestFacts, testDebug, testRefused, testTexts } from './test.js';
 import type { Texts } from './translate.js';
 import { evaluateWhen, whenFacts } from './when.js';
@@ -174,14 +172,12 @@ export async function listFor<P>(
   if (!parsed.success) return aiError(ERROR_CODES.INVALID_ARGUMENT, 'Malformed list request');
   const { stores, platform } = deps;
   const { restart, resume } = parsed.output;
-  // only the bot's own HTTP entry lists (MCP has tools/list)
   const opened = await openTest(ai, parsed.output.test, identity, 'http', platform);
   if (testRefused(opened)) return opened;
   const test = opened;
   let contextId = await stores.contexts.open(identity, restart ? null : parsed.output.contextId);
   const now = deps.now ?? (() => new Date());
   if (restart && !test) await stores.contexts.act(contextId, now().toISOString());
-  // a guest's conversation is the browser's copy: never read back; a test one never continues
   const sub = resume && !test ? identity.sub : null;
   if (sub !== null) contextId = await stores.contexts.continued(sub, contextId);
   const settings = await settingsFor(stores, ai.definition.bot, test?.draft ?? false);
@@ -194,14 +190,13 @@ export async function listFor<P>(
   const agent = byAgent('http', identity);
   const capabilities: CapabilityCard[] = [];
   for (const cap of ai.capabilities)
-    if ((!agent || isOffered(cap.spec, ['mcp'])) && (await capabilityAllowed(cap, CHAT_PLACES, settings, facts))) {
+    if ((!agent || startsBy(cap.spec, ['call'])) && (await capabilityAllowed(cap, CHAT_STARTS, settings, facts))) {
       const card = capabilityCard(cap.spec, texts, parsed.output.outputSchemas === true);
       capabilities.push(
         cap.spec.asks ? withAsks(card, await cap.spec.asks(facts.caller(), platform, parsed.output.language)) : card
       );
     }
 
-  // defineAI guarantees the last variant has no when: some variant always holds
   const variants = scriptOf(ai, settings).welcome;
   let welcome = variants[variants.length - 1]!;
   for (const variant of variants) {

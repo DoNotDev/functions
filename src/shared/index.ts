@@ -1,5 +1,3 @@
-// packages/functions/src/shared/index.ts
-
 /**
  * @fileoverview Shared utilities barrel exports
  * @description Centralized exports for shared function utilities
@@ -26,5 +24,3 @@ export {
   transformFirestoreData,
   prepareForFirestore,
 } from './firebase.js';
-// Note: toISOString is exported from ./utils/external/date.js (handles DateValue).
-// The Firebase-specific toISOString (FirestoreTimestamp only) is available via direct import from ./firebase.js.

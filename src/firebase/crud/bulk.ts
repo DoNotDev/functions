@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/crud/bulk.ts
-
 /**
  * @fileoverview Firebase bulk CRUD handler.
  * @description Thin Firestore adapter on top of the shared `executeBulk`
@@ -32,6 +30,8 @@ import type {
 } from '@donotdev/core/server';
 import { getFirebaseAdminFirestore } from '@donotdev/firebase/server';
 
+import { entityOf, writeDescriptorOf } from '../../shared/crud/access.js';
+import { lowercaseUniqueKeys } from '../../shared/crud/uniqueKeys.js';
 import {
   createMetadata,
   executeBulk,
@@ -39,10 +39,11 @@ import {
   transformFirestoreData,
   updateMetadata,
 } from '../../shared/index.js';
-import { entityOf, writeDescriptorOf } from '../../shared/crud/access.js';
+import { DoNotDevError } from '../../shared/utils.js';
 import { createBaseFunction } from '../baseFunction.js';
-import { CRUD_CONFIG } from '../config/constants.js';
 import { removeDeletedRowFiles, storesFiles } from './rowFiles.js';
+import { assertBulkUniqueKeys, uniqueKeysOf } from './uniqueKeys.js';
+import { CRUD_CONFIG } from '../config/constants.js';
 
 /**
  * Request type for the bulk endpoint. Identical to the wire schema; kept as a
@@ -56,6 +57,9 @@ export type BulkEntityRequest = BulkRequest;
  * that fails (e.g. only the delete bucket).
  */
 type BulkAccess = Pick<EntityAccessConfig, 'create' | 'update' | 'delete'>;
+
+/** gRPC `FAILED_PRECONDITION`: a document changed since it was read (`lastUpdateTime`). */
+const FAILED_PRECONDITION = 9;
 
 /**
  * Build the business-logic function consumed by {@link createBaseFunction}.
@@ -74,7 +78,8 @@ type BulkAccess = Pick<EntityAccessConfig, 'create' | 'update' | 'delete'>;
  * admin). The bulk is atomic and its response carries ids only, so the first refused row
  * rejects the whole request, nothing written: `permission-denied`,
  * `details { collection, op, reason, field?, rule? }`, message prefixed by the row
- * (`inserts[i]`, `updates[i]`, `deletes[i]`). After the transaction, the deleted rows' files
+ * (`inserts[i]`, `updates[i]`, `deletes[i]`). The entity's unique keys hold (`assertBulkUniqueKeys`),
+ * and a row changed since it was read refuses the whole bulk (`unavailable`). After the transaction, the deleted rows' files
  * the caller may remove are removed (`removeDeletedRowFiles`, rowFiles.ts; a failure is logged).
  *
  * @internal
@@ -92,17 +97,15 @@ type BulkAccess = Pick<EntityAccessConfig, 'create' | 'update' | 'delete'>;
  */
 export function bulkEntityLogicFactory(
   collection: string,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  createSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  draftCreateSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  updateSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
+  createSchema: v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>>,
+  draftCreateSchema: v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>>,
+  updateSchema: v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>>,
   access: BulkAccess,
   entity?: Entity
 ) {
   const target = entityOf(collection, entity);
   const descriptor = writeDescriptorOf(collection, target);
+  const uniqueKeys = uniqueKeysOf(createSchema);
   return async function bulkEntityLogic(
     data: BulkEntityRequest,
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: request data is validated by the bulk schema before use; the callable payload type is erased here
@@ -110,9 +113,6 @@ export function bulkEntityLogicFactory(
   ): Promise<BulkResponse> {
     const { uid, caller } = context;
 
-    // `getFirebaseAdminFirestore()` / `.collection()` are lazy — resolved only
-    // when a populated bucket forces `executeBulk` past its empty
-    // short-circuit. Keeps the no-op bulk contract free of DB touches.
     let cachedCollectionRef: ReturnType<
       ReturnType<typeof getFirebaseAdminFirestore>['collection']
     > | null = null;
@@ -124,6 +124,9 @@ export function bulkEntityLogicFactory(
       return cachedCollectionRef;
     };
 
+    const storedRows = new Map<string, Record<string, unknown>>();
+    const readAt = new Map<string, FirebaseFirestore.Timestamp>();
+
     return executeBulk({
       collection,
       ops: data,
@@ -133,37 +136,33 @@ export function bulkEntityLogicFactory(
       access,
       descriptor,
       caller,
-      // Mint ids via Firestore's `doc()` — gives us stable ids across retry
-      // of the transaction callback (Firestore may run it more than once).
-      // Stored rows of the updated ids: their status decides each patch's schema.
       readStored: async (ids) => {
         const snapshots = await getFirebaseAdminFirestore().getAll(
           ...ids.map((id) => col().doc(id))
         );
-        const rows = new Map<string, Record<string, unknown>>();
         for (const snapshot of snapshots) {
           if (snapshot.exists) {
-            rows.set(
+            if (snapshot.updateTime) readAt.set(snapshot.id, snapshot.updateTime);
+            storedRows.set(
               snapshot.id,
               transformFirestoreData(snapshot.data() as Record<string, unknown>)
             );
           }
         }
-        return rows;
+        return storedRows;
       },
       mintInsertId: () => col().doc().id,
-      // The row carries its status: the CRUD create rules set it (prepareCreate).
       stampInsertMetadata: (row, creatorUid) => ({
-        ...prepareForFirestore(row),
+        ...prepareForFirestore(lowercaseUniqueKeys(row, uniqueKeys)),
         ...createMetadata(creatorUid),
       }),
       stampUpdateMetadata: (patch, editorUid) => ({
-        ...prepareForFirestore(patch),
+        ...prepareForFirestore(lowercaseUniqueKeys(patch, uniqueKeys)),
         ...updateMetadata(editorUid),
       }),
       transact: async ({ inserts, updates, deletes }) => {
         const collectionRef = col();
-        // The deleted rows' files are not keyed by the row: read them before they go (rowFiles.ts)
+        await assertBulkUniqueKeys(collection, uniqueKeys, { inserts, updates, deletes }, storedRows);
         const deleting: Record<string, unknown>[] = [];
         if (deletes.length > 0 && storesFiles(target)) {
           const snapshots = await getFirebaseAdminFirestore().getAll(...deletes.map((id) => collectionRef.doc(id)));
@@ -174,26 +173,33 @@ export function bulkEntityLogicFactory(
           }
         }
         const result = await getFirebaseAdminFirestore().runTransaction(async (tx) => {
+          const guarded = new Set<string>();
           const insertedIds: string[] = [];
           const updatedIds: string[] = [];
           const deletedIds: string[] = [];
 
-          // Writes are issued synchronously on the transaction object — no
-          // Promise.all — so Firestore sees a deterministic op sequence.
           for (const { id, row } of inserts) {
             tx.set(collectionRef.doc(id), row);
             insertedIds.push(id);
           }
           for (const { id, patch } of updates) {
-            tx.update(collectionRef.doc(id), patch);
+            const lastUpdateTime = guarded.has(id) ? undefined : readAt.get(id);
+            guarded.add(id);
+            if (lastUpdateTime) tx.update(collectionRef.doc(id), patch, { lastUpdateTime });
+            else tx.update(collectionRef.doc(id), patch);
             updatedIds.push(id);
           }
           for (const id of deletes) {
-            tx.delete(collectionRef.doc(id));
+            const lastUpdateTime = readAt.get(id);
+            if (lastUpdateTime) tx.delete(collectionRef.doc(id), { lastUpdateTime });
+            else tx.delete(collectionRef.doc(id));
             deletedIds.push(id);
           }
 
           return { insertedIds, updatedIds, deletedIds };
+        }).catch((error: unknown) => {
+          if ((error as { code?: unknown } | null)?.code !== FAILED_PRECONDITION) throw error;
+          throw new DoNotDevError('Bulk rejected, nothing written: a row changed since it was read. Reload and retry.', 'unavailable');
         });
         await removeDeletedRowFiles(target, deleting, caller);
         return result;
@@ -270,17 +276,12 @@ export function bulkEntityLogicFactory(
  */
 export const bulkEntity = (
   collection: string,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  createSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  draftCreateSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  updateSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
+  createSchema: v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>>,
+  draftCreateSchema: v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>>,
+  updateSchema: v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>>,
   access: BulkAccess,
   entity?: Entity
 ): CallableFunction<BulkEntityRequest, Promise<BulkResponse>> => {
-  // Every caller reaches the handler: the per-bucket audiences (`executeBulk`) refuse, op by
-  // op, with a precise permission-denied
   return createBaseFunction(
     CRUD_CONFIG,
     BulkRequestSchema,

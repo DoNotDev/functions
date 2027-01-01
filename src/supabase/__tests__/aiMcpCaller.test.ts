@@ -39,10 +39,9 @@ vi.mock('../ai/postgresStores.js', async () => {
   return { createPostgresAIStores: vi.fn(() => freshStores()) };
 });
 
-// Import after the mocks so the adapter picks them up.
 import { defineAI, defineCapability } from '../../shared/ai/capabilities/define.js';
-import type { SupabaseHandlerContext } from '../baseFunction.js';
 import { createAIFunction } from '../ai/createAIFunction.js';
+import type { SupabaseHandlerContext } from '../baseFunction.js';
 
 const ENV = {
   SUPABASE_URL: 'https://x.supabase.co',
@@ -110,7 +109,6 @@ describe('ai/mcp: the caller database client', () => {
     expect(body.result?.isError).toBeFalsy();
     const principal = { uid: 'u1', role: 'admin', tier: 'free', memberships: [] };
     expect(seen).toEqual({
-      // the minted token keeps the agent's OAuth client (client_id)
       client: { actingAs: { caller: principal, appMetadata: { role: 'admin' }, clientId: 'agent-1' } },
       principal,
     });

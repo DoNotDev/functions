@@ -1,5 +1,3 @@
-// packages/functions/src/shared/utils/external/subscription.ts
-
 /**
  * @fileoverview Subscription utility functions
  * @description Functions for managing user subscriptions and billing
@@ -24,15 +22,11 @@ import {
  */
 export function getTierFromPriceId(priceId: string): string {
   const tierMapping: Record<string, string> = {
-    // Monthly subscriptions
     price_pro_monthly: 'pro',
     price_ai_monthly: 'ai',
 
-    // Yearly subscriptions
     price_pro_yearly: 'pro',
     price_ai_yearly: 'ai',
-
-    // Add your actual Stripe price IDs here
   };
 
   return tierMapping[priceId] || 'free';
@@ -47,8 +41,7 @@ export function getTierFromPriceId(priceId: string): string {
  */
 export async function cancelUserSubscription(
   firebaseUid: string,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-  subscription: any
+  subscription: { id: string; customer: SubscriptionClaims['customerId'] }
 ): Promise<void> {
   if (!firebaseUid) {
     throw new Error('Firebase UID is required to cancel subscription');
@@ -68,17 +61,14 @@ export async function cancelUserSubscription(
     const auth = getFirebaseAdminAuth();
     const db = getFirebaseAdminFirestore();
 
-    // Read existing claims and merge to avoid overwriting other claims
     const user = await auth.getUser(firebaseUid);
     const currentClaims = user.customClaims || {};
 
-    // Update Firebase Auth custom claims
     await auth.setCustomUserClaims(firebaseUid, {
       ...currentClaims,
       subscription: subscriptionClaims,
     });
 
-    // Update Firestore
     await db
       .collection('subscriptions')
       .doc(firebaseUid)

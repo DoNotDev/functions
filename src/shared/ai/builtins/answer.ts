@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/builtins/answer.ts
-
 /**
  * @fileoverview The `answer` built-in: RAG over the app's passages, checked by Jev
  * @description The app's `retrieve` gives the passages a question may be answered from, for this
@@ -19,12 +17,12 @@
 import * as v from 'valibot';
 
 import { AI_LIMITS, AI_ROUTE } from '@donotdev/core/server';
-import type { AIPlace, CapabilityCaller, JevRequest, When } from '@donotdev/core/server';
+import type { AIStart, CapabilityCaller, JevRequest, When } from '@donotdev/core/server';
 
+import { offerContact, READ_ONLY } from './common.js';
 import { defineCapability } from '../capabilities/define.js';
 import type { Capability } from '../capabilities/define.js';
 import { ROUTE_LIMITS } from '../capabilities/limits.js';
-import { offerContact, READ_ONLY } from './common.js';
 
 /** One passage the app retrieved: the text the model may use, and its link when it has one. */
 export interface Passage {
@@ -33,12 +31,21 @@ export interface Passage {
   url?: string;
 }
 
+/** A picture or a PDF the model reads beside the text. */
+export interface AnswerFile {
+  type: 'image/jpeg' | 'image/png' | 'image/webp' | 'image/gif' | 'application/pdf';
+  /** Its bytes in base64, without a `data:` prefix. */
+  data: string;
+}
+
 /** One model call of `answer`. */
 export interface AnswerLLMRequest {
   model: string;
   system: string;
   /** The visitor's question. */
   text: string;
+  /** What the model reads with it. `answer` sends none: it is for an app's own capability. */
+  files?: readonly AnswerFile[];
   /** Most tokens the model may write, its own thinking included. */
   maxTokens: number;
   signal: AbortSignal;
@@ -60,10 +67,10 @@ export interface AnswerOptions<P> {
   timeoutMs?: number;
   when?: When;
   /**
-   * Where it is offered (as `CapabilityDefinition.offeredOn`); absent: everywhere. Each call is a
-   * paid model call: an app whose API or MCP is public keeps it to the chat (`['chat', 'button']`).
+   * What starts it (as `CapabilityDefinition.startedBy`); absent: all. Each call is a
+   * paid model call: an app whose API or MCP is public keeps it to the chat (`['text', 'button']`).
    */
-  offeredOn?: readonly AIPlace[];
+  startedBy?: readonly AIStart[];
 }
 
 /**
@@ -131,13 +138,12 @@ export function answer<P = unknown>(o: AnswerOptions<P>): Capability<P> {
     framework: true,
     name: 'answer',
     when: o.when,
-    offeredOn: o.offeredOn,
+    startedBy: o.startedBy,
     inputSchema: v.object({
       question: v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(AI_LIMITS.TEXT_MAX)),
     }),
     outputSchema: v.object({
       text: v.string(),
-      // absent when nothing was answered (the contact offer)
       links: v.optional(v.array(v.object({ title: v.string(), url: v.string() }))),
     }),
     annotations: { ...READ_ONLY, openWorldHint: true },

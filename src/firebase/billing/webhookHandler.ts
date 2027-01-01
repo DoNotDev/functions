@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/billing/webhookHandler.ts
-
 /**
  * @fileoverview Stripe webhook handler Firebase function
  * @description Firebase HTTP function for handling Stripe webhook events
@@ -13,20 +11,17 @@ import { logger } from 'firebase-functions/v2';
 import { onRequest, type Request } from 'firebase-functions/v2/https';
 import type { HttpsFunction } from 'firebase-functions/v2/https';
 
+import { getErrorMessage } from '@donotdev/core/server';
 import type { StripeBackConfig } from '@donotdev/core/server';
-import { getFirebaseAdminAuth } from '@donotdev/firebase/server';
 
-import { updateUserSubscription } from '../../shared/billing/helpers/updateUserSubscription.js';
 import { createFirestoreIdempotencyStore } from '../../shared/billing/firestoreIdempotency.js';
+import { updateUserSubscription } from '../../shared/billing/helpers/updateUserSubscription.js';
+import { initStripe, stripe } from '../../shared/billing/stripeClient.js';
 import { processWebhook } from '../../shared/billing/webhookHandler.js';
 import { handleError } from '../../shared/errorHandling.js';
-import {
-  stripe,
-  validateStripeEnvironment,
-  initStripe,
-} from '../../shared/billing/stripeClient.js';
 import { STRIPE_CONFIG } from '../config/constants.js';
-import { stripeSecretKey, stripeWebhookSecret } from '../config/secrets.js'; // ✅ IMPORT SECRETS
+import { stripeSecretKey, stripeWebhookSecret } from '../config/secrets.js';
+import { firebaseAuthProvider } from '../helpers/authProvider.js';
 
 /** Stripe options plus the secrets the webhook reads (bound at deploy). */
 const WEBHOOK_CONFIG = {
@@ -38,12 +33,10 @@ const WEBHOOK_CONFIG = {
  * Read raw body from request stream
  */
 async function getRawBody(req: Request): Promise<Buffer> {
-  // If rawBody is already available, use it
   if (req.rawBody && Buffer.isBuffer(req.rawBody)) {
     return req.rawBody;
   }
 
-  // Otherwise, read from stream
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
     chunks.push(
@@ -77,12 +70,9 @@ export function createStripeWebhook(
   billingConfig: StripeBackConfig
 ): HttpsFunction {
   return onRequest(WEBHOOK_CONFIG, async (req, res) => {
-    // ✅ LATEST BEST PRACTICE: Init with secret value
     initStripe(stripeSecretKey.value());
 
     try {
-      // validateStripeEnvironment(); // initStripe handles this now
-
       const sig = req.headers['stripe-signature'];
       if (!sig || Array.isArray(sig)) {
         const error = new Error('No Stripe signature found');
@@ -93,7 +83,6 @@ export function createStripeWebhook(
         throw handleError(error);
       }
 
-      // ✅ LATEST BEST PRACTICE: Use defineSecret value
       const webhookSecret = stripeWebhookSecret.value();
 
       if (!webhookSecret) {
@@ -105,8 +94,6 @@ export function createStripeWebhook(
         throw handleError(error);
       }
 
-      // Get raw body - read from request stream
-      // Firebase Functions v2 doesn't automatically provide req.rawBody
       const rawBody = await getRawBody(req);
 
       if (!rawBody || rawBody.length === 0) {
@@ -118,21 +105,6 @@ export function createStripeWebhook(
         throw handleError(error);
       }
 
-      // C11: Build a proper authProvider so subscription webhook events can
-      // update custom claims (same pattern as the Vercel webhook handler).
-      const authProvider = {
-        async getUser(userId: string) {
-          return getFirebaseAdminAuth().getUser(userId);
-        },
-        async setCustomUserClaims(
-          userId: string,
-          claims: Record<string, unknown>
-        ) {
-          await getFirebaseAdminAuth().setCustomUserClaims(userId, claims);
-        },
-      };
-
-      // Call shared algorithm
       const result = await processWebhook(
         rawBody,
         sig,
@@ -140,7 +112,7 @@ export function createStripeWebhook(
         stripe,
         billingConfig,
         updateUserSubscription,
-        authProvider,
+        firebaseAuthProvider,
         createFirestoreIdempotencyStore()
       );
 
@@ -148,7 +120,7 @@ export function createStripeWebhook(
       res.status(200).json({ received: true });
     } catch (error) {
       logger.error('[Firebase Webhook] Error', {
-        error: error instanceof Error ? error.message : String(error),
+        error: getErrorMessage(error),
       });
       throw handleError(error);
     }

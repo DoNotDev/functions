@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/ai/entityPort.ts
-
 /**
  * @fileoverview The Supabase entity port of the AI entity verbs (`supabaseEntityPort`)
  * @description The `EntityPort` (`shared/ai/entities/port.ts`) on the Supabase CRUD service's

@@ -1,5 +1,3 @@
-// packages/functions/src/shared/__tests__/bulkCore.test.ts
-
 /**
  * @fileoverview Unit tests for {@link executeBulk}.
  * @description Exercises the shared orchestration contract directly with a
@@ -9,6 +7,7 @@
  *   firing once with counts.
  */
 
+import { contactEntity } from '@dndev/test-entities';
 import * as v from 'valibot';
 import { describe, it, expect, vi } from 'vitest';
 
@@ -16,15 +15,10 @@ import { BulkCollisionError } from '@donotdev/core/server';
 import { DoNotDevError } from '@donotdev/core/server';
 import { DEFAULT_STATUS_VALUE } from '@donotdev/core/server';
 import { createSchemas, defineEntity, describeEntity } from '@donotdev/core/server';
-
 import type { Caller } from '@donotdev/core/server';
 
 import { executeBulk } from '../crud/bulkCore.js';
-import { contactEntity } from '@dndev/test-entities';
 
-// ---------------------------------------------------------------------------
-// Fixtures
-// ---------------------------------------------------------------------------
 
 const createSchema = v.object({ name: v.pipe(v.string(), v.minLength(1)) });
 const updateSchema = v.object({ name: v.optional(v.string()) });
@@ -57,9 +51,6 @@ function okResponse(prepared: {
   };
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 describe('executeBulk (shared CRUD core)', () => {
   it('empty bulk short-circuits: no transact, no audit', async () => {
@@ -212,7 +203,7 @@ describe('executeBulk (shared CRUD core)', () => {
         ops: { inserts: [{ name: 'A' }] },
         createSchema,
         updateSchema,
-        access: { read: 'user' }, // no create audience configured
+        access: { read: 'user' },
         readStored,
         caller: user('u1'),
         transact,
@@ -226,8 +217,6 @@ describe('executeBulk (shared CRUD core)', () => {
   });
 
   it('empty-bucket ACL: unpopulated buckets do not block execution', async () => {
-    // Only the update bucket carries work; a deletes-without-role config does
-    // NOT fail because the deletes bucket is empty.
     const transact = vi.fn(okResponse);
 
     const result = await executeBulk({
@@ -235,7 +224,7 @@ describe('executeBulk (shared CRUD core)', () => {
       ops: { updates: [{ id: 'u1', patch: { name: 'x' } }] },
       createSchema,
       updateSchema,
-      access: { update: 'user' }, // no create/delete roles configured — fine
+      access: { update: 'user' },
       readStored,
       caller: user('u1'),
       transact,
@@ -252,7 +241,7 @@ describe('executeBulk (shared CRUD core)', () => {
       executeBulk({
         collection: 'events',
         ops: {
-          inserts: [{ name: 'Alice' }, { name: '' }], // index 1 invalid
+          inserts: [{ name: 'Alice' }, { name: '' }],
         },
         createSchema,
         updateSchema,
@@ -386,18 +375,14 @@ describe('executeBulk (shared CRUD core)', () => {
         caller: user('u1'),
         transact,
       });
-    // Client form edit of a stored draft by a viewer who cannot edit status
     storedRows = { c1: { id: 'c1', name: 'Ana', status: 'draft' } };
     await expect(run({ name: null })).resolves.toMatchObject({ updatedIds: ['c1'] });
-    // Publishing through a status-only patch: the whole stored row is checked
     storedRows = { c1: { id: 'c1', name: null, status: 'draft' } };
     await expect(run({ status: 'available' })).rejects.toMatchObject({ code: 'invalid-argument', message: expect.stringContaining('updates[0]') });
     storedRows = { c1: { id: 'c1', status: 'draft' } };
     await expect(run({ status: 'available' })).rejects.toMatchObject({ code: 'invalid-argument' });
-    // Soft-deleting a draft stays relaxed
     storedRows = { c1: { id: 'c1', name: null, status: 'draft' } };
     await expect(run({ status: 'deleted' })).resolves.toMatchObject({ updatedIds: ['c1'] });
-    // Filled in: published, only the sent keys written
     transact.mockClear();
     storedRows = { c1: { id: 'c1', name: 'Ana', status: 'draft' } };
     await run({ status: 'available' });
@@ -458,7 +443,6 @@ describe('executeBulk (shared CRUD core)', () => {
     await expect(
       executeBulk({
         collection: 'events',
-        // Malformed: updates[0] missing `id`.
         ops: { updates: [{ patch: { name: 'x' } } as any] },
         createSchema,
         updateSchema,
@@ -533,7 +517,6 @@ describe('executeBulk (shared CRUD core)', () => {
     ]);
     expect(prepared.deletes).toEqual(['d1']);
 
-    // Response echoes input order.
     expect(result.insertedIds).toEqual(['mint-1', 'mint-2']);
     expect(result.updatedIds).toEqual(['u1']);
     expect(result.deletedIds).toEqual(['d1']);
@@ -541,7 +524,6 @@ describe('executeBulk (shared CRUD core)', () => {
 
   it('transact runs without mintInsertId: id is empty string, target mints its own', async () => {
     const transact = vi.fn(() =>
-      // Target mints server-side and returns the ids.
       Promise.resolve({
         insertedIds: ['srv-1'],
         updatedIds: [],
@@ -570,7 +552,6 @@ describe('executeBulk (shared CRUD core)', () => {
   it('response-schema validation rejects a malformed transact return', async () => {
     const transact = vi.fn(() =>
       Promise.resolve({
-        // Missing updatedIds + deletedIds — not a BulkResponse.
         insertedIds: ['a'],
       } as any)
     );
@@ -678,10 +659,6 @@ describe('executeBulk (shared CRUD core)', () => {
   });
 });
 
-// CRUD rule 9: a required field is demanded only from a caller who supplies it. `fieldRules`
-// (the store checks the rows: Supabase, GraphQL / REST-CRUD consumers) relaxes the schemas
-// only; `descriptor` (no database check: Firebase / Vercel) also refuses a stored row that
-// lacks a required field (`assertStoredRow`).
 describe('executeBulk: required fields the caller does not supply (CRUD rule 9)', () => {
   const text = (name: string) => ({ name, label: name, type: 'text', visibility: 'user' }) as const;
   const required = { validation: { required: true } } as const;
@@ -690,7 +667,6 @@ describe('executeBulk: required fields the caller does not supply (CRUD rule 9)'
     name: 'RuleNineBulkTicket',
     collection: 'rule_nine_bulk_tickets',
     access: { create: 'user', read: 'user', update: 'user', delete: 'admin' },
-    // Users update the rows they created
     ownership: { ownerFields: ['createdById'] },
     fields: {
       subject: { ...text('subject'), ...required },

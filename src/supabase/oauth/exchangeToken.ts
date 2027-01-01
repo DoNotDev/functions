@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/oauth/exchangeToken.ts
-
 /**
  * @fileoverview OAuth token exchange Supabase Edge Function
  * @description Supabase Edge Function for exchanging OAuth codes for tokens
@@ -9,19 +7,19 @@
  * @author AMBROISE PARK Consulting
  */
 
-import * as v from 'valibot';
 
 import {
   OAUTH_PARTNERS,
   exchangeTokenSchema,
   sanitizeHref,
   type ExchangeTokenRequest,
-  type OAuthPartnerId,
 } from '@donotdev/core/server';
 
+import { readEnv } from '../../shared/env.js';
+import { parseTokenResponse } from '../../shared/oauth/tokenResponse.js';
 import { createSupabaseHandler } from '../baseFunction.js';
-import { createAdminClient } from '../serviceClient.js';
 import type { SupabaseHandlerContext } from '../baseFunction.js';
+import { createAdminClient } from '../serviceClient.js';
 
 /**
  * Sanitize profile data from external OAuth providers.
@@ -47,15 +45,6 @@ function sanitizeProfileData(
   return result;
 }
 
-/** Cross-runtime env var access (Deno Edge Functions + Node tests) */
-function getEnv(key: string): string | undefined {
-  return typeof Deno !== 'undefined' ? Deno.env.get(key) : process.env[key];
-}
-
-declare const Deno:
-  | { env: { get(key: string): string | undefined } }
-  | undefined;
-
 /**
  * Create an OAuth token exchange Edge Function handler
  *
@@ -75,27 +64,23 @@ export function createExchangeToken() {
     async (data: ExchangeTokenRequest, ctx: SupabaseHandlerContext) => {
       const { provider, purpose, code, redirectUri, codeVerifier } = data;
 
-      // Validate redirectUri scheme (defense-in-depth over Valibot v.url())
       if (!sanitizeHref(redirectUri)) {
         throw new Error('Invalid redirect URI scheme');
       }
 
-      // Get provider endpoints
       const endpoints = OAUTH_PARTNERS[provider];
       if (!endpoints?.endpoints?.tokenUrl) {
         throw new Error(`Provider ${provider} is not supported`);
       }
 
-      // Get client credentials from env: {PROVIDER}_CLIENT_ID, {PROVIDER}_CLIENT_SECRET
       const upper = provider.toUpperCase();
-      const clientId = getEnv(`${upper}_CLIENT_ID`);
-      const clientSecret = getEnv(`${upper}_CLIENT_SECRET`);
+      const clientId = readEnv(`${upper}_CLIENT_ID`);
+      const clientSecret = readEnv(`${upper}_CLIENT_SECRET`);
 
       if (!clientId || !clientSecret) {
         throw new Error(`Provider ${provider} is not configured`);
       }
 
-      // Exchange code for token
       const tokenResponse = await fetch(endpoints.endpoints.tokenUrl, {
         method: 'POST',
         headers: {
@@ -123,10 +108,8 @@ export function createExchangeToken() {
         );
       }
 
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: untrusted OAuth token response; needs a valibot schema (strict vs loose expires_in is an open owner decision)
-      const tokenData = (await tokenResponse.json()) as any;
+      const tokenData = parseTokenResponse(await tokenResponse.json());
 
-      // Format credentials
       const credentials = {
         accessToken: tokenData.access_token,
         refreshToken: tokenData.refresh_token || null,
@@ -137,7 +120,6 @@ export function createExchangeToken() {
         scope: tokenData.scope ? tokenData.scope.split(' ') : [],
       };
 
-      // Get user profile
       let profile: Record<string, unknown> | null = null;
       if (credentials.accessToken && endpoints.endpoints.profileUrl) {
         try {
@@ -149,7 +131,6 @@ export function createExchangeToken() {
           });
           if (profileResponse.ok) {
             const rawProfile = await profileResponse.json();
-            // Sanitize profile data from external provider (prevent stored XSS)
             profile = sanitizeProfileData(rawProfile);
           }
         } catch (e) {
@@ -157,7 +138,6 @@ export function createExchangeToken() {
         }
       }
 
-      // Save connection to Supabase
       const { error: upsertError } = await createAdminClient()
         .from('oauth_connections')
         .upsert(

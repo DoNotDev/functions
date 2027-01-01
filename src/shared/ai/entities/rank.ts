@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/entities/rank.ts
-
 /**
  * @fileoverview The entity verb `search`'s reading of a typed text: criteria, text rank, Jev scores
  * @description `search(table, text)` picks the rows worth scoring, then ranks them (owner decision
@@ -324,7 +322,6 @@ export function searchGroup(
   let best: string | null = null;
   let bestSum = Number.NEGATIVE_INFINITY;
   for (const [id, scores] of groups) {
-    // `ranked` is best first: a group's first `shown` scores are its best
     const sum = scores.slice(0, shown).reduce((total, s) => total + s, 0);
     if (sum > bestSum) {
       best = id;

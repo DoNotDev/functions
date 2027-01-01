@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/helpers/index.ts
-
 /**
  * @fileoverview Firebase helpers barrel exports
  * @description Centralized exports for Firebase helper functions

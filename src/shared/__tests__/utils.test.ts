@@ -4,11 +4,9 @@ import {
   expect,
   vi,
   beforeEach,
-  afterEach,
   afterAll,
 } from 'vitest';
 
-// Mock external dependencies that utils.ts imports at module level
 vi.mock('stripe', () => ({
   default: vi.fn(),
 }));
@@ -17,7 +15,8 @@ vi.mock('@donotdev/firebase/server', () => ({
   getFirebaseAdminFirestore: vi.fn(),
   initFirebaseAdmin: vi.fn(),
 }));
-vi.mock('@donotdev/core/server', () => {
+vi.mock('@donotdev/core/server', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@donotdev/core/server')>();
   class DoNotDevError extends Error {
     code: string;
     details: any;
@@ -31,28 +30,25 @@ vi.mock('@donotdev/core/server', () => {
       return `DoNotDevError [${this.code}]: ${this.message}`;
     }
   }
-  return { DoNotDevError };
+  return { ...original, DoNotDevError };
 });
 vi.mock('../utils/internal/auth.js', () => ({
   assertAuthenticated: vi.fn((uid: string) => uid),
   assertAdmin: vi.fn((uid: string) => Promise.resolve(uid)),
 }));
 
-import { DoNotDevError } from '@donotdev/core/server';
+import {
+  DoNotDevError,
+  USER_ROLES,
+  overrideUserRoles,
+} from '@donotdev/core/server';
 
+import { validateStripeEnvironment } from '../billing/stripeClient';
 import {
   getUserRole,
   createSuccessResponse,
   createErrorResponse,
-  validateCollectionName,
 } from '../utils';
-import { validateStripeEnvironment } from '../billing/stripeClient';
-
-// Need to import DoNotDevError from the mocked module for instanceof checks
-
-// ---------------------------------------------------------------------------
-// getUserRole
-// ---------------------------------------------------------------------------
 
 describe('getUserRole', () => {
   it('returns "guest" when auth is null', () => {
@@ -92,16 +88,25 @@ describe('getUserRole', () => {
     expect(getUserRole({ uid: 'u1' })).toBe('user');
   });
 
-  it('prefers role string over legacy flags', () => {
+  it('takes the highest of the role and the legacy flags, like the browser', () => {
     expect(
       getUserRole({ uid: 'u1', token: { role: 'admin', isSuper: true } })
-    ).toBe('admin');
+    ).toBe('super');
+  });
+
+  it('REGRESSION: keeps a role of the app and follows overrideUserRoles', () => {
+    expect(getUserRole({ uid: 'u1', token: { role: 'editor' } })).toBe('editor');
+    const standard = { ...USER_ROLES };
+    overrideUserRoles({ GUEST: 'visitor', ADMIN: 'moderator' });
+    try {
+      expect(getUserRole({ uid: 'u1', token: { role: 'moderator' } })).toBe('moderator');
+      expect(getUserRole({ uid: 'u1', token: { isAdmin: true } })).toBe('moderator');
+      expect(getUserRole(null)).toBe('visitor');
+    } finally {
+      overrideUserRoles(standard);
+    }
   });
 });
-
-// ---------------------------------------------------------------------------
-// createSuccessResponse
-// ---------------------------------------------------------------------------
 
 describe('createSuccessResponse', () => {
   it('wraps data in success envelope', () => {
@@ -122,10 +127,6 @@ describe('createSuccessResponse', () => {
     expect(result).toEqual({ success: true, data: [1, 2, 3] });
   });
 });
-
-// ---------------------------------------------------------------------------
-// createErrorResponse
-// ---------------------------------------------------------------------------
 
 describe('createErrorResponse', () => {
   it('formats DoNotDevError with code and details', () => {
@@ -164,49 +165,6 @@ describe('createErrorResponse', () => {
     expect(result.error.message).toBe('An unexpected error occurred');
   });
 });
-
-// ---------------------------------------------------------------------------
-// validateCollectionName
-// ---------------------------------------------------------------------------
-
-describe('validateCollectionName', () => {
-  it('accepts valid collection names', () => {
-    expect(() => validateCollectionName('users')).not.toThrow();
-    expect(() => validateCollectionName('myCollection')).not.toThrow();
-  });
-
-  it('rejects empty string', () => {
-    expect(() => validateCollectionName('')).toThrow(
-      'Collection name is required'
-    );
-  });
-
-  it('rejects names with slashes (path traversal)', () => {
-    expect(() => validateCollectionName('users/admin')).toThrow(
-      'Invalid collection name'
-    );
-  });
-
-  it('rejects names with double dots (path traversal)', () => {
-    expect(() => validateCollectionName('..users')).toThrow(
-      'Invalid collection name'
-    );
-  });
-
-  it('rejects names starting with underscore (internal collections)', () => {
-    expect(() => validateCollectionName('_internal')).toThrow(
-      'Invalid collection name'
-    );
-  });
-});
-
-// ---------------------------------------------------------------------------
-// assertAuthenticated
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// validateStripeEnvironment
-// ---------------------------------------------------------------------------
 
 describe('validateStripeEnvironment', () => {
   const originalEnv = { ...process.env };

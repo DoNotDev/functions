@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/script.ts
-
 /**
  * @fileoverview The bot's script: the welcome variants and the scope buttons, the editor's over the code's
  * @description The code defines the script (`defineAI` `welcome` and `scope`); the editor may

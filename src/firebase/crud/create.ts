@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/crud/create.ts
-
 /**
  * @fileoverview Generic function to create an entity.
  * @description Provides a reusable implementation for creating documents in Firestore with validation.
@@ -9,7 +7,6 @@
  * @author AMBROISE PARK Consulting
  */
 
-import type { Query, DocumentData } from 'firebase-admin/firestore';
 import { logger } from 'firebase-functions/v2';
 import type {
   CallableFunction,
@@ -21,143 +18,32 @@ import {
   assertCanWrite,
   IDEMPOTENCY_KEY_HEADER,
   prepareCreate,
-  REMOVED_STATUS,
   writeSchemasFor,
 } from '@donotdev/core/server';
-import type { Caller, Entity, UserRole, UniqueKeyDefinition } from '@donotdev/core/server';
+import type { Caller, Entity, UserRole } from '@donotdev/core/server';
 import { getFirebaseAdminFirestore } from '@donotdev/firebase/server';
 
-import {
-  prepareForFirestore,
-  transformFirestoreData,
-} from '../../shared/index.js';
-import { createMetadata } from '../../shared/index.js';
+import { findUniqueKeyMatch, uniqueKeysOf } from './uniqueKeys.js';
 import { writeDescriptorOf } from '../../shared/crud/access.js';
+import { lowercaseUniqueKeys } from '../../shared/crud/uniqueKeys.js';
 import { assertStoredRow, writtenOf } from '../../shared/crud/written.js';
-import { DoNotDevError } from '../../shared/utils.js';
 import { firestoreIdempotencyKeys } from '../../shared/idempotency/firestore.js';
 import {
   idempotent,
   readIdempotencyKey,
 } from '../../shared/idempotency/index.js';
+import { createMetadata } from '../../shared/index.js';
+import {
+  prepareForFirestore,
+  transformFirestoreData,
+} from '../../shared/index.js';
 import { createBaseFunction } from '../baseFunction.js';
 import { CRUD_CONFIG } from '../config/constants.js';
 
 export type CreateEntityRequest = {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-  payload: Record<string, any>;
+  payload: Record<string, unknown>;
   idempotencyKey?: string;
 };
-
-/**
- * Result of unique key check
- */
-type UniqueKeyCheckResult =
-  | { found: false }
-  | {
-      found: true;
-      existingDoc: Record<string, unknown>;
-      findOrCreate: boolean;
-    };
-
-/**
- * Checks unique key constraints against existing documents
- * Returns the first matching document if findOrCreate is enabled
- *
- * @param collection - Firestore collection name
- * @param payload - Document data to check
- * @param uniqueKeys - Unique key definitions from entity
- * @param isDraft - Whether the document is a draft
- * @returns Check result with existing document if found
- */
-/**
- * Normalize a value for case-insensitive comparison
- * Lowercases strings, leaves other types unchanged
- */
-function normalizeValue(value: unknown): unknown {
-  if (typeof value === 'string') {
-    return value.toLowerCase();
-  }
-  return value;
-}
-
-/**
- * Normalize unique key fields in payload to lowercase (for strings)
- * Returns a new object with normalized values for unique key fields
- */
-function normalizePayloadForUniqueKeys(
-  payload: Record<string, unknown>,
-  uniqueKeys: UniqueKeyDefinition[]
-): Record<string, unknown> {
-  const normalized = { ...payload };
-  for (const uniqueKey of uniqueKeys) {
-    for (const field of uniqueKey.fields) {
-      if (typeof normalized[field] === 'string') {
-        normalized[field] = normalized[field].toLowerCase();
-      }
-    }
-  }
-  return normalized;
-}
-
-async function checkUniqueKeys(
-  collection: string,
-  payload: Record<string, unknown>,
-  uniqueKeys: UniqueKeyDefinition[],
-  isDraft: boolean
-): Promise<UniqueKeyCheckResult> {
-  const db = getFirebaseAdminFirestore();
-
-  for (const uniqueKey of uniqueKeys) {
-    // Skip validation for drafts only if explicitly opted in (default: false)
-    if (isDraft && uniqueKey.skipForDrafts === true) continue;
-
-    // Check if all fields in the unique key have values
-    const allFieldsHaveValues = uniqueKey.fields.every(
-      (field) => payload[field] != null && payload[field] !== ''
-    );
-    if (!allFieldsHaveValues) continue;
-
-    // Build query for all fields in this unique key
-    // Normalize values to lowercase for case-insensitive matching
-    let query: Query<DocumentData> = db.collection(collection);
-    for (const field of uniqueKey.fields) {
-      query = query.where(field, '==', normalizeValue(payload[field]));
-    }
-
-    // A soft-deleted document is gone: it never holds a key (filtered here, not in the query:
-    // a `!=` on status next to the key's equalities would need a composite index)
-    const existing = await query.get();
-    const firstDoc = existing.docs.find((doc) => doc.get('status') !== REMOVED_STATUS);
-
-    if (firstDoc) {
-      const existingDoc = transformFirestoreData({
-        id: firstDoc.id,
-        ...firstDoc.data(),
-      });
-
-      if (uniqueKey.findOrCreate) {
-        // Return existing document for findOrCreate behavior
-        return { found: true, existingDoc, findOrCreate: true };
-      }
-
-      // Throw duplicate error
-      const fieldNames = uniqueKey.fields.join(' + ');
-      throw new DoNotDevError(
-        uniqueKey.errorMessage || `Duplicate ${fieldNames}`,
-        'already-exists',
-        {
-          details: {
-            fields: uniqueKey.fields,
-            existingId: firstDoc.id,
-          },
-        }
-      );
-    }
-  }
-
-  return { found: false };
-}
 
 /**
  * Generic business logic for creating entities
@@ -209,12 +95,9 @@ export function createEntityLogicFactory(
 
     assertCanWrite(descriptor, { op: 'create', caller, values: payload });
 
-    // One create per key (header, else body `idempotencyKey`): a retry replays the result
     const key = readIdempotencyKey(context.request.rawRequest.get(IDEMPOTENCY_KEY_HEADER), data);
     const scope = { caller: uid, operation: `create_${collection}`, key, input: payload };
     return idempotent(firestoreIdempotencyKeys(), scope, async () => {
-      // CRUD create rules (core/schemas crud/create), as on the client, on the caller's schemas:
-      // a required field it may not write is not demanded (CRUD rule 9).
       const schemas = writeSchemasFor(
         { create: createDocumentSchema, draft: draftDocumentSchema },
         descriptor,
@@ -222,60 +105,29 @@ export function createEntityLogicFactory(
       );
       const isDraft = prepareCreate(schemas, payload).schemaKey === 'draft';
 
-      // Check unique keys if schema has metadata with uniqueKeys
-      // This handles findOrCreate behavior and duplicate prevention
-      const schemaWithMeta = createDocumentSchema as {
-        metadata?: { uniqueKeys?: UniqueKeyDefinition[] };
-      };
-      const uniqueKeys = schemaWithMeta.metadata?.uniqueKeys;
-
-      if (uniqueKeys && uniqueKeys.length > 0) {
-        const checkResult = await checkUniqueKeys(
+      const uniqueKeys = uniqueKeysOf(createDocumentSchema);
+      const existing = await findUniqueKeyMatch(collection, uniqueKeys, payload, { isDraft });
+      if (existing) {
+        logger.info('[create_entity] findOrCreate: returning existing document', {
           collection,
-          payload,
-          uniqueKeys,
-          isDraft
-        );
-
-        if (checkResult.found && checkResult.findOrCreate) {
-          // G54: Log when returning existing document instead of creating new one
-          logger.info(
-            '[create_entity] findOrCreate: returning existing document',
-            {
-              collection,
-              existingId: checkResult.existingDoc.id,
-            }
-          );
-          return checkResult.existingDoc;
-        }
-        // If found but not findOrCreate, checkUniqueKeys already threw an error
+          existingId: existing.id,
+        });
+        return transformFirestoreData({ id: existing.id, ...existing.data() });
       }
 
-      // Normalize unique key fields to lowercase for case-insensitive storage
-      const normalizedPayload =
-        uniqueKeys && uniqueKeys.length > 0
-          ? normalizePayloadForUniqueKeys(payload, uniqueKeys)
-          : payload;
-
-      // Store the rules' `written` (resulting status included), never the raw payload.
-      const written = writtenOf(prepareCreate(schemas, normalizedPayload), collection, 'create');
-      // Firestore has no `required` CHECK: the row holds its required fields outside a status that may hold an incomplete row (`INCOMPLETE_STATUSES`)
+      const written = writtenOf(prepareCreate(schemas, lowercaseUniqueKeys(payload, uniqueKeys)), collection, 'create');
       assertStoredRow(descriptor, written, collection, 'create');
 
-      // Prepare the document for Firestore and add metadata
       const documentData = {
         ...prepareForFirestore(written),
         ...createMetadata(uid),
       };
 
-      // Save the document to Firestore
       const db = getFirebaseAdminFirestore();
       const docRef = await db.collection(collection).add(documentData);
 
-      // Retrieve the created document
       const doc = await docRef.get();
 
-      // Transform the document data back to the application format
       const result = transformFirestoreData({
         id: doc.id,
         ...doc.data(),
@@ -298,16 +150,12 @@ export function createEntityLogicFactory(
  */
 export const createEntity = (
   collection: string,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  createDocumentSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  draftDocumentSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
+  createDocumentSchema: v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>>,
+  draftDocumentSchema: v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>>,
   requiredRole: UserRole,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  customSchema?: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
+  customSchema?: v.BaseSchema<unknown, CreateEntityRequest, v.BaseIssue<unknown>>,
   entity?: Entity
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-): CallableFunction<CreateEntityRequest, Promise<any>> => {
+): CallableFunction<CreateEntityRequest, Promise<unknown>> => {
   const requestSchema =
     customSchema ||
     v.object({

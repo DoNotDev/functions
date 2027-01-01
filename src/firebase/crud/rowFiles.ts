@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/crud/rowFiles.ts
-
 /**
  * @fileoverview Firebase removal of the files of hard-deleted rows
  * @description The Firebase side of shared/crud/rowFiles.ts: a row's public files are located by
@@ -99,7 +97,6 @@ export async function removeDeletedRowFiles(
       }
       return values;
     },
-    // One bucket per project: the field's `bucket` names none on Firebase (it throws there)
     remove: async (_name, paths) => {
       await Promise.all(paths.map((path) => bucket.file(path).delete({ ignoreNotFound: true })));
     },

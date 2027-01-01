@@ -1,15 +1,13 @@
-// packages/functions/src/vercel/api/oauth/grant-github-access.ts
-
 /**
  * @fileoverview Grant GitHub access API handler
- * @description Vercel API route for granting GitHub access
+ * @description Vercel API route that grants access to a GitHub repository. Admin only: it acts with the app's GitHub token,
+ * on the user the admin names.
  *
- * @version 0.1.0
+ * @version 0.2.0
  * @since 0.0.1
  * @author AMBROISE PARK Consulting
  */
 
-import type { NextApiRequest, NextApiResponse } from 'next';
 import type * as v from 'valibot';
 
 import {
@@ -17,110 +15,40 @@ import {
   type GrantGitHubAccessRequest,
 } from '@donotdev/core/server';
 
-import { GitHubApiService } from '../../../shared/github.js';
+import { firebaseAuthProvider } from '../../../firebase/helpers/authProvider.js';
+import { requireEnv } from '../../../shared/env.js';
+import { grantRepositoryAccess } from '../../../shared/oauth/githubAccess.js';
+import { assertAdmin } from '../../../shared/utils/internal/auth.js';
 import { createVercelBaseFunction } from '../../baseFunction.js';
 
 /**
- * Business logic for granting GitHub access
- * Base function handles: validation, auth, rate limiting, monitoring
+ * Creates the route. Admin only.
  *
- * @version 0.1.0
- * @since 0.0.1
- * @author AMBROISE PARK Consulting
- */
-async function grantGitHubAccessLogic(
-  req: NextApiRequest,
-  res: NextApiResponse,
-  data: GrantGitHubAccessRequest,
-  context: { uid: string }
-) {
-  const {
-    githubUsername,
-    repoConfig,
-    permission = 'push',
-    customClaims,
-  } = data;
-  const userId = context.uid;
-
-  if (!githubUsername) {
-    throw new Error('GitHub username is required');
-  }
-
-  if (!repoConfig?.owner || !repoConfig?.repo) {
-    throw new Error('Repository owner and name are required');
-  }
-
-  // Get GitHub token
-  const githubToken = process.env.GITHUB_PERSONAL_ACCESS_TOKEN;
-  if (!githubToken) {
-    throw new Error('GitHub Personal Access Token not configured');
-  }
-
-  // Initialize GitHub API service
-  const githubApi = new GitHubApiService({ accessToken: githubToken });
-
-  // Add collaborator to repository
-  await githubApi.addCollaborator({
-    owner: repoConfig.owner,
-    repo: repoConfig.repo,
-    username: githubUsername,
-    permission: permission as 'push' | 'pull' | 'triage' | 'maintain' | 'admin',
-  });
-
-  // Update user's custom claims if provided
-  if (customClaims) {
-    const { getFirebaseAdminAuth } = await import('@donotdev/firebase/server');
-    const user = await getFirebaseAdminAuth().getUser(userId);
-    const updatedClaims = {
-      ...user.customClaims,
-      ...customClaims,
-      githubAccess: {
-        ...user.customClaims?.githubAccess,
-        [repoConfig.owner]: {
-          ...user.customClaims?.githubAccess?.[repoConfig.owner],
-          [repoConfig.repo]: {
-            username: githubUsername,
-            permission,
-            grantedAt: new Date().toISOString(),
-          },
-        },
-      },
-    };
-
-    await getFirebaseAdminAuth().setCustomUserClaims(userId, updatedClaims);
-  }
-
-  const result = {
-    success: true,
-    userId,
-    githubUsername,
-    repoConfig,
-    permission,
-    message: `Successfully granted ${githubUsername} ${permission} access to ${repoConfig.owner}/${repoConfig.repo}`,
-  };
-
-  return res.status(200).json(result);
-}
-
-/**
- * Vercel API handler for granting GitHub access
- * Base function handles all common concerns automatically
+ * @param customSchema - Request schema that replaces the framework's
+ * @returns The Vercel handler
  *
- * @version 0.1.0
+ * @version 0.2.0
  * @since 0.0.1
- * @author AMBROISE PARK Consulting
  */
 const grantGitHubAccess = (
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  customSchema?: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>
-) => {
-  const schema = customSchema || grantGitHubAccessSchema;
-  return createVercelBaseFunction(
+  customSchema?: v.BaseSchema<unknown, GrantGitHubAccessRequest, v.BaseIssue<unknown>>
+) =>
+  createVercelBaseFunction(
     'POST',
-    schema,
+    customSchema || grantGitHubAccessSchema,
     'grant_github_access',
-    grantGitHubAccessLogic
+    async (_req, res, data, { uid }) => {
+      await assertAdmin(uid);
+      return res
+        .status(200)
+        .json(
+          await grantRepositoryAccess(
+            data,
+            requireEnv('GITHUB_PERSONAL_ACCESS_TOKEN'),
+            firebaseAuthProvider
+          )
+        );
+    }
   );
-};
 
 export default grantGitHubAccess;

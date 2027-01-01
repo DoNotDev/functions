@@ -1,5 +1,3 @@
-// packages/functions/src/vercel/api/billing/backend.ts
-
 /**
  * @fileoverview Backend wiring for Vercel billing handlers
  * @description Vercel functions run against either Firebase or Supabase. The
@@ -15,6 +13,7 @@
 
 import type { BillingAuthProvider } from '@donotdev/core/server';
 
+import { firebaseAuthProvider } from '../../../firebase/helpers/authProvider.js';
 import {
   createFirestoreIdempotencyStore,
   createSupabaseIdempotencyStore,
@@ -56,17 +55,8 @@ export async function resolveBillingBackend(
       idempotencyStore: createSupabaseIdempotencyStore(supabaseAdmin),
     };
   }
-  const { getFirebaseAdminAuth } = await import('@donotdev/firebase/server');
   return {
-    authProvider: {
-      async getUser(userId) {
-        const user = await getFirebaseAdminAuth().getUser(userId);
-        return { customClaims: user.customClaims };
-      },
-      async setCustomUserClaims(userId, claims) {
-        await getFirebaseAdminAuth().setCustomUserClaims(userId, claims);
-      },
-    },
+    authProvider: firebaseAuthProvider,
     idempotencyStore: createFirestoreIdempotencyStore(),
   };
 }

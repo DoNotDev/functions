@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/config/constants.ts
-
 /**
  * @fileoverview Firebase Functions configuration constants
  * @description DRY configuration for regions, timeouts, and other function settings
@@ -13,7 +11,7 @@
 export const FIREBASE_REGION = process.env.FIREBASE_REGION || 'europe-west1';
 
 /** Enable App Check enforcement - set ENFORCE_APP_CHECK=true to enable */
-const ENFORCE_APP_CHECK = process.env.ENFORCE_APP_CHECK === 'true';
+export const ENFORCE_APP_CHECK = process.env.ENFORCE_APP_CHECK === 'true';
 
 /** Base config inherited by all function configs */
 const BASE_CONFIG = {
@@ -24,10 +22,10 @@ const BASE_CONFIG = {
 /** Default function config */
 export const FUNCTION_CONFIG = {
   ...BASE_CONFIG,
-  invoker: 'public', // Cloud Run allows HTTP, onCall validates Firebase Auth
+  invoker: 'public',
   memory: '1GiB' as const,
   timeoutSeconds: 60,
-  cors: true, // Enable CORS by default for all functions (required for web apps)
+  cors: true,
 } as const;
 
 /** Stripe/billing functions */
@@ -48,19 +46,19 @@ export const AUTH_CONFIG = {
 /** CRUD functions - all use public invoker (security enforced via role-based access in code) */
 export const CRUD_CONFIG = {
   ...BASE_CONFIG,
-  invoker: 'public', // Cloud Run allows HTTP, onCall validates Firebase Auth + role-based access
+  invoker: 'public',
   memory: '256MiB' as const,
   timeoutSeconds: 15,
-  cors: true, // Enable CORS for cross-origin requests (required for web apps)
+  cors: true,
 } as const;
 
 /** CRUD read functions (get, list) - can be public for guest access */
 export const CRUD_READ_CONFIG = {
   ...BASE_CONFIG,
-  invoker: 'public', // Cloud Run allows HTTP, onCall validates Firebase Auth
+  invoker: 'public',
   memory: '256MiB' as const,
   timeoutSeconds: 15,
-  cors: true, // Enable CORS for cross-origin requests (required for web apps)
+  cors: true,
 } as const;
 
 /**
@@ -71,20 +69,17 @@ export const CRUD_READ_CONFIG = {
  * @author AMBROISE PARK Consulting
  */
 export const AVAILABLE_REGIONS = {
-  // Europe (recommended for France)
   'europe-west1': 'Belgium',
   'europe-west2': 'London',
   'europe-west3': 'Frankfurt',
   'europe-west6': 'Zurich',
   'europe-central2': 'Warsaw',
 
-  // US
   'us-central1': 'Iowa',
   'us-east1': 'South Carolina',
   'us-east4': 'Northern Virginia',
   'us-west1': 'Oregon',
 
-  // Asia
   'asia-east1': 'Taiwan',
   'asia-northeast1': 'Tokyo',
   'asia-southeast1': 'Singapore',

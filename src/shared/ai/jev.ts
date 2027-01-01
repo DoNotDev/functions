@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/jev.ts
-
 /**
  * @fileoverview Jev (TypeSafe AI) client
  * @description Server-side client for `POST https://api.typesafe.ai/v1/systemone`.
@@ -20,7 +18,7 @@ import type {
   JevRequest,
   JevResponse,
 } from '@donotdev/core/server';
-import { JEV } from '@donotdev/core/server';
+import { JEV, getErrorMessage } from '@donotdev/core/server';
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const MAX_TIMEOUT_MS = 3_600_000;
@@ -300,7 +298,7 @@ export async function callJev(
     if (signal.aborted) {
       throw new JevError(`Jev request timed out after ${timeoutMs}ms`);
     }
-    const reason = error instanceof Error ? error.message : String(error);
+    const reason = getErrorMessage(error);
     throw new JevError(
       `Jev transport failure: ${redact(reason, apiKey) as string}`
     );

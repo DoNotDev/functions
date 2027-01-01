@@ -1,5 +1,3 @@
-// packages/functions/src/shared/utils/internal/firebase.ts
-
 /**
  * @fileoverview Firebase initialization utilities
  * @description Re-exports provider functions for DRY access

@@ -1,5 +1,3 @@
-// packages/functions/src/vercel/supabaseAdmin.ts
-
 /**
  * @fileoverview Supabase admin client for Vercel functions
  * @description Lazily created service-role client for Vercel functions backed by

@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/config/index.ts
-
 /**
  * @fileoverview Firebase config barrel exports
  * @description Centralized exports for Firebase configuration

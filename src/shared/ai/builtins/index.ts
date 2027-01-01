@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/builtins/index.ts
-
 /**
  * @fileoverview The built-in capabilities of `@donotdev/ai` (all opt-in)
  * @description An app lists the built-ins it wants in `defineAI({ capabilities })`, each with
@@ -49,7 +47,7 @@ export const builtins = {
   history,
 } as const;
 
-export type { AnswerLLM, AnswerLLMRequest, AnswerOptions, Passage } from './answer.js';
+export type { AnswerFile, AnswerLLM, AnswerLLMRequest, AnswerOptions, Passage } from './answer.js';
 export type { BugOptions } from './bug.js';
 export type { ContactOptions } from './contact.js';
 export type { FaqPath } from './faq.js';

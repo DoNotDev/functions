@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/billing/cancelSubscription.ts
-
 /**
  * @fileoverview Cancel Subscription — Supabase Edge Function
  * @description Wraps the shared `cancelUserSubscription` for Supabase.
@@ -9,28 +7,18 @@
  * @author AMBROISE PARK Consulting
  */
 
-import * as v from 'valibot';
-
+import { subscriptionOwner } from './subscriptionOwner.js';
 import { cancelUserSubscription } from '../../shared/billing/helpers/subscriptionManagement.js';
 import { initStripe } from '../../shared/billing/stripeClient.js';
+import { subscriptionRequestSchema } from '../../shared/billing/subscriptionRequests.js';
+import { requireEnv } from '../../shared/env.js';
 import { createSupabaseHandler } from '../baseFunction.js';
-import { createAdminClient } from '../serviceClient.js';
 import { createSupabaseAuthProvider } from '../helpers/authProvider.js';
-
-// =============================================================================
-// Schema
-// =============================================================================
-
-const cancelSubscriptionSchema = v.object({
-  userId: v.pipe(v.string(), v.minLength(1, 'User ID is required')),
-});
-
-// =============================================================================
-// Factory
-// =============================================================================
+import { createAdminClient } from '../serviceClient.js';
 
 /**
  * Create a Supabase Edge Function handler for subscription cancellation.
+ * Acts on the caller's subscription; an admin may name another user with `userId`.
  *
  * @returns `(req: Request) => Promise<Response>` handler
  *
@@ -40,25 +28,12 @@ const cancelSubscriptionSchema = v.object({
 export function createCancelSubscription() {
   return createSupabaseHandler(
     'cancel-subscription',
-    cancelSubscriptionSchema,
+    subscriptionRequestSchema,
     async (data, ctx) => {
-      initStripe(getStripeKey());
+      const userId = subscriptionOwner(data.userId, ctx);
+      initStripe(requireEnv('STRIPE_SECRET_KEY'));
       const authProvider = createSupabaseAuthProvider(createAdminClient());
-      return cancelUserSubscription(data.userId, authProvider);
+      return cancelUserSubscription(userId, authProvider);
     }
   );
 }
-
-function getStripeKey(): string {
-  const key = (
-    typeof Deno !== 'undefined'
-      ? Deno.env.get('STRIPE_SECRET_KEY')
-      : process.env.STRIPE_SECRET_KEY
-  ) as string | undefined;
-  if (!key) throw new Error('Missing STRIPE_SECRET_KEY environment variable');
-  return key;
-}
-
-declare const Deno:
-  | { env: { get(key: string): string | undefined } }
-  | undefined;

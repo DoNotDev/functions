@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/baseFunction.ts
-
 /**
  * @fileoverview Base Supabase Edge Function handler
  * @description Handles auth verification (the token checked locally, `verifyAccessToken`),
@@ -21,6 +19,7 @@ import {
   getBearerToken,
   getClientIp,
   hasRoleAccess,
+  USER_ROLES,
   isUserAccessToken,
   rateLimitKey,
 } from '@donotdev/core/server';
@@ -32,23 +31,20 @@ import type {
   SecurityContext,
 } from '@donotdev/core/server';
 
-import { getDenoEnv } from '../shared/denoEnv.js';
-import { DoNotDevError, httpErrorOf } from '../shared/errorHandling.js';
 import { asCaller, GUEST_SESSION, verifyAccessToken } from './caller.js';
 import type { CallerSession } from './caller.js';
 import { createAdminClient } from './serviceClient.js';
-import { visitorOf } from './visitor.js';
-import type { VisitorOptions } from './visitor.js';
 import { recordOperationMetrics } from './utils/monitoring.js';
 import {
   checkRateLimitWithPostgres,
   DEFAULT_RATE_LIMITS,
 } from './utils/rateLimiter.js';
+import { visitorOf } from './visitor.js';
+import type { VisitorOptions } from './visitor.js';
+import { readEnv } from '../shared/env.js';
+import { DoNotDevError, httpErrorOf } from '../shared/errorHandling.js';
 import type { RateLimitConfig } from './utils/rateLimiter.js';
 
-// =============================================================================
-// Types
-// =============================================================================
 
 /**
  * Context passed to Supabase Edge Function business logic
@@ -122,9 +118,6 @@ export interface SupabaseHandlerOptions {
   rateLimit?: RateLimitConfig;
 }
 
-// =============================================================================
-// Caller role
-// =============================================================================
 
 /**
  * Whether a signed-in caller of `userRole` passes an operation's `requiredRole` (`'guest'`:
@@ -139,12 +132,9 @@ export interface SupabaseHandlerOptions {
  * @since 0.5.0
  */
 export function roleAllows(userRole: UserRole, requiredRole: UserRole): boolean {
-  return requiredRole === 'guest' || hasRoleAccess(userRole, requiredRole);
+  return hasRoleAccess(USER_ROLES.GUEST, requiredRole) || hasRoleAccess(userRole, requiredRole);
 }
 
-// =============================================================================
-// Base Handler
-// =============================================================================
 
 /**
  * Create a Supabase Edge Function handler with built-in auth, validation, role checking, and error handling.
@@ -187,7 +177,7 @@ export function createSupabaseHandler<TReq, TRes>(
   options?: SupabaseHandlerOptions
 ): (req: Request) => Promise<Response> {
   const guests = options?.guests;
-  if (guests && requiredRole !== 'guest') {
+  if (guests && !hasRoleAccess(USER_ROLES.GUEST, requiredRole)) {
     throw new Error(
       `${operationName}: options.guests needs requiredRole 'guest' (got '${requiredRole}')`
     );
@@ -201,8 +191,6 @@ export function createSupabaseHandler<TReq, TRes>(
       const respond = (data: unknown, status: number) => jsonResponse(data, status);
       if (req.method !== 'POST') return respond({ error: 'Method not allowed' }, 405);
 
-      // Extract the auth token. With guests allowed, a caller with no user session (no bearer,
-      // or the project's anon / publishable key) is a guest; a user token is always verified.
       const token = getBearerToken(req.headers);
       const guestCall =
         guests !== undefined && (token === null || !isUserAccessToken(token));
@@ -218,7 +206,6 @@ export function createSupabaseHandler<TReq, TRes>(
       let caller: RequestCaller;
       let session: CallerSession;
       if (guestCall || token === null) {
-        // Guest (`guests` set; a missing token without it was refused above): keyed by client IP
         caller = { kind: 'guest', ip: getClientIp(req.headers) };
         let visitor: CallerSession | null = null;
         if (options?.visitors) {
@@ -228,9 +215,8 @@ export function createSupabaseHandler<TReq, TRes>(
             return respond({ error: 'Unknown site key' }, 401);
           }
         }
-        session = visitor ?? GUEST_SESSION;
+        session = visitor ?? { ...GUEST_SESSION, clientIp: caller.ip };
       } else {
-        // The token checked locally against the project's keys (no call to Auth)
         try {
           session = await verifyAccessToken(token);
         } catch {
@@ -238,7 +224,6 @@ export function createSupabaseHandler<TReq, TRes>(
         }
         caller = { kind: 'user', uid: session.caller.uid ?? GUEST_UID };
 
-        // Role-based access control ('guest': any signed-in role passes)
         if (!roleAllows(session.caller.role, requiredRole)) {
           return respond(
             {
@@ -251,7 +236,6 @@ export function createSupabaseHandler<TReq, TRes>(
       const userRole = session.caller.role;
       const uid = caller.kind === 'user' ? caller.uid : GUEST_UID;
 
-      // Rate limiting: per account for a signed-in caller, per client IP (the guest limit) for a guest
       const limited = await rateLimitCaller(
         supabaseAdmin,
         operationName,
@@ -264,7 +248,6 @@ export function createSupabaseHandler<TReq, TRes>(
         security
       );
       if (limited) return limited;
-      // A site's visitors together: one counter per tenant
       const site = session.caller.visitor;
       if (site && options?.visitors) {
         const siteLimited = await rateLimitCaller(
@@ -277,7 +260,6 @@ export function createSupabaseHandler<TReq, TRes>(
         if (siteLimited) return siteLimited;
       }
 
-      // Parse and validate request body (at most MAX_BODY_BYTES)
       const read = await readJsonBody(req);
       if (!read) return bodyTooLarge();
       const validationResult = v.safeParse(schema, read.body);
@@ -286,11 +268,9 @@ export function createSupabaseHandler<TReq, TRes>(
         return respond({ error: `Validation failed: ${issues}` }, 400);
       }
 
-      // Record metrics (only if enabled via ENABLE_METRICS env var)
       const enableMetrics = getEnv('ENABLE_METRICS') === 'true';
       const startTime = enableMetrics ? Date.now() : 0;
 
-      // Execute business logic
       let callerClient: SupabaseClient | null = null;
       let result: TRes;
       let error: Error | null = null;
@@ -312,7 +292,6 @@ export function createSupabaseHandler<TReq, TRes>(
             : new Error(String(handlerError));
         throw handlerError;
       } finally {
-        // Record metrics if enabled
         if (enableMetrics) {
           const durationMs = Date.now() - startTime;
           await recordOperationMetrics(supabaseAdmin, {
@@ -329,7 +308,6 @@ export function createSupabaseHandler<TReq, TRes>(
         }
       }
 
-      // Passthrough for streaming responses (e.g., AI SSE streams)
       if (result instanceof Response) {
         const headers = new Headers(result.headers);
         headers.set('Access-Control-Allow-Origin', allowedOrigin());
@@ -342,7 +320,6 @@ export function createSupabaseHandler<TReq, TRes>(
 
       return respond(result, 200);
     } catch (error) {
-      // A DoNotDevError answers its code's status (ERROR_CODE_HTTP_STATUS) and `details.reason`
       if (error instanceof DoNotDevError) {
         const { status, body } = httpErrorOf(error);
         if (status >= 500) console.error(`[${operationName}] Error:`, error);
@@ -352,8 +329,6 @@ export function createSupabaseHandler<TReq, TRes>(
       const rawMessage =
         error instanceof Error ? error.message : 'Internal server error';
       const errorCode = getErrorCode(rawMessage);
-      // Only pass through messages for known safe error codes.
-      // All other/unknown errors get a generic message to prevent information leaks.
       const SAFE_ERROR_CODES = new Set([
         'rate-limit-exceeded',
         'not-found',
@@ -361,7 +336,8 @@ export function createSupabaseHandler<TReq, TRes>(
         'invalid-argument',
         'already-exists',
       ]);
-      const message = SAFE_ERROR_CODES.has(errorCode)
+      const isOwnError = error instanceof Error && Object.getPrototypeOf(error) === Error.prototype;
+      const message = isOwnError && SAFE_ERROR_CODES.has(errorCode)
         ? rawMessage
         : 'Internal server error';
       return jsonResponse({ error: message }, getErrorStatus(rawMessage));
@@ -369,9 +345,6 @@ export function createSupabaseHandler<TReq, TRes>(
   };
 }
 
-// =============================================================================
-// Helpers
-// =============================================================================
 
 /** Largest request body a handler reads (1 MB). */
 export const MAX_BODY_BYTES = 1_048_576;
@@ -391,7 +364,7 @@ const CORS_ALLOWED_HEADERS =
  * @since 0.5.0
  */
 export function getEnv(key: string, defaultValue: string = ''): string {
-  return ('Deno' in globalThis ? getDenoEnv()?.get(key) : process.env[key]) || defaultValue;
+  return readEnv(key) || defaultValue;
 }
 
 /**

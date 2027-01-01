@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/crud/update.ts
-
 /**
  * @fileoverview Supabase function updating an entity row as its caller
  * @description The write pipeline (`updateRow`: MFA, the CRUD rules on the stored row, unique
@@ -15,12 +13,12 @@ import * as v from 'valibot';
 import { GUEST_UID, IDEMPOTENCY_KEY_HEADER } from '@donotdev/core/server';
 import type { AnyEntity } from '@donotdev/core/server';
 
-import { idempotent, readIdempotencyKey } from '../../shared/idempotency/index.js';
-import { supabaseIdempotencyKeys } from '../utils/idempotency.js';
 import { crudFunction } from './handler.js';
 import type { CrudFunctionOptions } from './handler.js';
 import { crudTargetOf } from './rows.js';
 import { updateRow } from './write.js';
+import { idempotent, readIdempotencyKey } from '../../shared/idempotency/index.js';
+import { supabaseIdempotencyKeys } from '../utils/idempotency.js';
 
 /** Request payload for updating an entity by ID with optional idempotency. */
 export type UpdateEntityRequest = {

@@ -1,5 +1,3 @@
-// packages/functions/src/shared/firebase.ts
-
 /**
  * @fileoverview Firebase data transformation utilities for functions
  * @description Server-safe functions for converting data between Firebase and application formats
@@ -9,7 +7,7 @@
  * @author AMBROISE PARK Consulting
  */
 
-import type { DateValue, FirestoreTimestamp } from '@donotdev/core/server';
+import type {  FirestoreTimestamp } from '@donotdev/core/server';
 
 /**
  * Create a server-safe version of the Timestamp creation
@@ -89,11 +87,14 @@ export function toISOString(timestamp: FirestoreTimestamp): string {
  * @since 0.0.1
  * @author AMBROISE PARK Consulting
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-export function isTimestamp(value: any): value is FirestoreTimestamp {
+export function isTimestamp(value: unknown): value is FirestoreTimestamp {
   return (
-    value &&
     typeof value === 'object' &&
+    value !== null &&
+    'seconds' in value &&
+    'nanoseconds' in value &&
+    'toDate' in value &&
+    'toMillis' in value &&
     typeof value.seconds === 'number' &&
     typeof value.nanoseconds === 'number' &&
     typeof value.toDate === 'function' &&
@@ -128,14 +129,12 @@ function isDocumentSnapshotLike(value: object): value is {
  * @since 0.0.1
  * @author AMBROISE PARK Consulting
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-export function transformFirestoreData<T = any>(
+export function transformFirestoreData<T = unknown>(
   data: T,
   includeDocumentIds: boolean = false
 ): T {
   if (!data) return data;
 
-  // Handle Firestore document with ID
   if (
     includeDocumentIds &&
     typeof data === 'object' &&
@@ -150,17 +149,14 @@ export function transformFirestoreData<T = any>(
     } as T;
   }
 
-  // Handle arrays
   if (Array.isArray(data)) {
     return data.map((item) => transformFirestoreData(item)) as unknown as T;
   }
 
-  // Handle Timestamps
   if (isTimestamp(data)) {
     return toISOString(data) as unknown as T;
   }
 
-  // Handle objects recursively
   if (typeof data === 'object' && data !== null) {
     const transformed: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(data)) {
@@ -169,12 +165,17 @@ export function transformFirestoreData<T = any>(
     return transformed as T;
   }
 
-  // Return primitive values unchanged
   return data;
 }
 
+/** Whether a value is a plain map. A Firestore value (`FieldValue`, `Timestamp`, reference…) is not. */
+function isPlainMap(value: object): boolean {
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === null || Object.getPrototypeOf(prototype) === null;
+}
+
 /**
- * Recursively prepares data for Firestore by converting Date objects to ISO strings.
+ * Recursively prepares data for Firestore (lists and plain maps; other values are kept) by converting Date objects to ISO strings.
  * ISO strings are kept as-is (no conversion needed).
  * @param data - The data to prepare
  * @param removeFields - Optional array of field names to remove
@@ -184,49 +185,37 @@ export function transformFirestoreData<T = any>(
  * @since 0.0.1
  * @author AMBROISE PARK Consulting
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-export function prepareForFirestore<T = any>(
+export function prepareForFirestore<T = unknown>(
   data: T,
   removeFields: string[] = []
 ): T {
   if (!data) return data;
 
-  // Handle arrays
   if (Array.isArray(data)) {
     return data.map((item) =>
       prepareForFirestore(item, removeFields)
     ) as unknown as T;
   }
 
-  // Handle objects recursively
-  if (typeof data === 'object' && data !== null) {
+  if (typeof data === 'object' && data !== null && isPlainMap(data)) {
     const prepared: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(data)) {
-      // Skip fields that should be removed
       if (removeFields.includes(key)) {
         continue;
       }
 
-      // Handle Date objects - convert to ISO string
       if (value instanceof Date) {
         prepared[key] = value.toISOString();
-      }
-      // ISO strings stay as strings - no conversion needed
-      // Handle nested objects and arrays
-      else {
+      } else {
         prepared[key] = prepareForFirestore(value, removeFields);
       }
     }
     return prepared as T;
   }
 
-  // Handle Date objects at root level - convert to ISO string
   if (data instanceof Date) {
     return data.toISOString() as unknown as T;
   }
 
-  // ISO strings stay as strings - no conversion needed
-
-  // Return primitive values unchanged
   return data;
 }

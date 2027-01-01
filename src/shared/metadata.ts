@@ -1,5 +1,3 @@
-// packages/functions/src/shared/metadata.ts
-
 /**
  * @fileoverview Document metadata utilities for functions
  * @description Server-safe metadata creation and update utilities

@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/entities/index.ts
-
 /**
  * @fileoverview Entities as AI capabilities (provider free): `entityCapabilities` (the verbs
  * `browse`, `search`, `get`, `update` over the opted-in tables) and the port a provider

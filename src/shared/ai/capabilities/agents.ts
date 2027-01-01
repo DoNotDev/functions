@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/agents.ts
-
 /**
  * @fileoverview What the app tells AI agents in public: its MCP server and what a connected agent can do
  * @description `GET ai/agents?language=` (decision `2026-12-14-agent-access`, D1): the public
@@ -8,7 +6,7 @@
  * server's. It answers only with `mcp` set (the MCP server's `resource`, so the site checks its
  * own URL against it). An agent always acts for a signed-in account with exactly its rights:
  * the summary lists what such an account may have an agent do, never more. A capability is in it
- * when an agent can call it (offered on `mcp`: `offeredOn`), not
+ * when an agent can call it (`startedBy` `call`), not
  * disabled by the editor, and its `when` holds (a
  * capability over tables: and one of its tables' on), or depends only on a caller fact no preset
  * fixes (a count), for an account that is signed in and not an admin: each of the app's personas
@@ -28,7 +26,7 @@
 import { AI_DEFAULT_PERMISSIONS } from '@donotdev/core/server';
 import type { FactValue, When } from '@donotdev/core/server';
 
-import { capabilityUnits, isOffered } from './define.js';
+import { capabilityUnits, startsBy } from './define.js';
 import type { AIPersona, AIRegistry } from './define.js';
 import type { Texts } from './translate.js';
 import { whenFacts, whenSettledFor } from './when.js';
@@ -111,7 +109,6 @@ export function agentInstructions<P>(ai: AIRegistry<P>, texts: Texts): string | 
  * the preset does not set is never guessed: not for it.
  */
 function isFor(when: When | undefined, facts: AgentAccount['facts']): boolean {
-  // a condition the set facts already rule out (admin and a count) is not for this account
   const holds = whenSettledFor(when, facts);
   if (holds !== null) return holds;
   // why: holds is null only with a `when` (whenSettledFor answers true without one)
@@ -145,8 +142,7 @@ export function agentsSummary<P>(
   for (const cap of ai.capabilities) {
     const { spec } = cap;
     if (disabled.includes(spec.name)) continue;
-    // a capability over tables: for an account when one of its tables (offered, on) is
-    const units = capabilityUnits(cap).filter((unit) => isOffered(unit, ['mcp']) && !disabled.includes(unit.name));
+    const units = capabilityUnits(cap).filter((unit) => startsBy(unit, ['call']) && !disabled.includes(unit.name));
     const audiences = accounts.filter(
       (account) => isFor(spec.when, account.facts) && units.some((unit) => isFor(unit.when, account.facts))
     );

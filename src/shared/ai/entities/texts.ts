@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/entities/texts.ts
-
 /**
  * @fileoverview The texts of the entity verbs on each table, from the entity's own labels
  * @description An entity's words (its name, plural, field labels, option labels) are keys of its

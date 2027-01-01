@@ -1,5 +1,3 @@
-// packages/functions/src/vercel/api/auth/remove-custom-claims.ts
-
 /**
  * @fileoverview Remove custom claims API handler
  * @description Vercel API route for removing custom user claims
@@ -10,9 +8,12 @@
  */
 
 import type { NextApiRequest, NextApiResponse } from 'next';
+import * as v from 'valibot';
 
-import { handleError } from '../../../shared/errorHandling.js';
+import { DoNotDevError } from '../../../shared/errorHandling.js';
 import { verifyAuthToken } from '../../../shared/utils/internal/auth.js';
+import { assertNoProtectedClaims } from '../../../shared/utils/internal/claims.js';
+import { answerError } from '../../errorResponse.js';
 
 export default async function handler(
   req: NextApiRequest,
@@ -23,21 +24,27 @@ export default async function handler(
   }
 
   try {
-    // C1: verify JWT — previously only checked header presence.
     const uid = await verifyAuthToken(req);
-    const { claimsToRemove } = req.body;
+    const { claimsToRemove } = req.body ?? {};
 
-    if (!Array.isArray(claimsToRemove)) {
-      throw handleError(new Error('claimsToRemove must be an array'));
+    const { success, output } = v.safeParse(
+      v.array(v.string()),
+      claimsToRemove
+    );
+    if (!success) {
+      throw new DoNotDevError(
+        'claimsToRemove must be an array of strings',
+        'invalid-argument'
+      );
     }
+    assertNoProtectedClaims(output, 'removed');
 
     const { getFirebaseAdminAuth } = await import('@donotdev/firebase/server');
     const user = await getFirebaseAdminAuth().getUser(uid);
     const currentClaims = user.customClaims || {};
 
-    // Remove specified claims
     const updatedClaims = { ...currentClaims };
-    claimsToRemove.forEach((claim) => {
+    output.forEach((claim) => {
       delete updatedClaims[claim];
     });
 
@@ -45,6 +52,6 @@ export default async function handler(
 
     return res.status(200).json({ success: true, customClaims: updatedClaims });
   } catch (error) {
-    throw handleError(error);
+    return answerError(res, error);
   }
 }

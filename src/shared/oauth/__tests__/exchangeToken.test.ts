@@ -1,5 +1,3 @@
-// packages/functions/src/shared/oauth/__tests__/exchangeToken.test.ts
-
 /**
  * @fileoverview Tests for exchangeTokenAlgorithm
  * @description Unit tests using dependency injection — no real OAuth or network calls.
@@ -17,10 +15,6 @@ import type {
 } from '@donotdev/core/server';
 
 import { exchangeTokenAlgorithm, type OAuthProvider } from '../exchangeToken';
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 function makeProvider(result: TokenResponse): OAuthProvider {
   return {
@@ -40,10 +34,6 @@ const BASE_REQUEST: ExchangeTokenRequest = {
   code: 'auth-code-abc',
   redirectUri: 'https://app.example.com/oauth/callback',
 };
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 describe('exchangeTokenAlgorithm', () => {
   describe('successful exchange', () => {

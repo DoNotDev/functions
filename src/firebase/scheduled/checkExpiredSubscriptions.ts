@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/scheduled/checkExpiredSubscriptions.ts
-
 /**
  * @fileoverview Check expired subscriptions scheduled function
  * @description Firebase scheduled function for checking and updating expired subscriptions
@@ -12,6 +10,7 @@
 import { logger } from 'firebase-functions/v2';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
 
+import { getErrorMessage } from '@donotdev/core/server';
 import {
   getFirebaseAdminAuth,
   getFirebaseAdminFirestore,
@@ -34,27 +33,20 @@ import { handleError } from '../../shared/errorHandling.js';
  */
 export const checkExpiredSubscriptions = onSchedule(
   {
-    schedule: '0 0 * * *', // Run daily at midnight UTC
+    schedule: '0 0 * * *',
     timeZone: 'UTC',
   },
   async () => {
     try {
       logger.info('Starting expired subscription check');
 
-      const auth = getFirebaseAdminAuth();
       const db = getFirebaseAdminFirestore();
       const now = new Date();
 
-      // W18: The 'users' collection name is configurable. Consumer apps may use
-      // a different collection. Default to 'users' but respect
-      // USERS_COLLECTION_PATH env var if set.
       const usersCollection = process.env.USERS_COLLECTION_PATH || 'users';
 
-      // Guard: if the collection doesn't exist the query returns empty, which
-      // is safe. Log a warning so operators know if misconfigured.
       const collectionRef = db.collection(usersCollection);
 
-      // Get all users with active subscriptions
       const usersSnapshot = await collectionRef
         .where('subscription.status', '==', 'active')
         .get();
@@ -71,7 +63,6 @@ export const checkExpiredSubscriptions = onSchedule(
             continue;
           }
 
-          // Check if subscription has expired
           if (new Date(subscription.subscriptionEnd) < now) {
             logger.info('Found expired subscription', {
               userId: userDoc.id,
@@ -87,7 +78,7 @@ export const checkExpiredSubscriptions = onSchedule(
         } catch (error) {
           logger.error('Error processing user subscription', {
             userId: userDoc.id,
-            error: error instanceof Error ? error.message : String(error),
+            error: getErrorMessage(error),
           });
         }
       }
@@ -98,7 +89,7 @@ export const checkExpiredSubscriptions = onSchedule(
       });
     } catch (error) {
       logger.error('Failed to check expired subscriptions', {
-        error: error instanceof Error ? error.message : String(error),
+        error: getErrorMessage(error),
       });
       throw handleError(error);
     }
@@ -117,7 +108,6 @@ async function revokeExpiredSubscription(
     const user = await auth.getUser(userId);
     const currentClaims = user.customClaims || {};
 
-    // Update subscription status to expired
     const nowISO = new Date().toISOString();
     const updatedClaims = {
       ...currentClaims,
@@ -135,14 +125,10 @@ async function revokeExpiredSubscription(
       userId,
       tier: subscription.tier,
     });
-
-    // Note: Consumers should implement their own business logic here
-    // to revoke access to their specific services (GitHub, APIs, etc.)
-    // based on the updated custom claims
   } catch (error) {
     logger.error('Failed to revoke expired subscription', {
       userId,
-      error: error instanceof Error ? error.message : String(error),
+      error: getErrorMessage(error),
     });
     throw error;
   }

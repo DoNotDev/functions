@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/billing/createCheckoutSession.ts
-
 /**
  * @fileoverview Create Checkout Session — Supabase Edge Function
  * @description Wraps the shared `createCheckoutAlgorithm` for Supabase.
@@ -10,19 +8,20 @@
  */
 
 import { CreateCheckoutSessionRequestSchema } from '@donotdev/core/server';
-import type { StripeBackConfig } from '@donotdev/core/server';
-import type { CreateCheckoutSessionRequest } from '@donotdev/core/server';
+import type {
+  CreateCheckoutSessionRequest,
+  StripeBackConfig,
+} from '@donotdev/core/server';
 
+import { assertCheckoutRedirects } from '../../shared/billing/checkoutValidation.js';
 import { createCheckoutAlgorithm } from '../../shared/billing/createCheckout.js';
-import type { StripeSessionProvider } from '../../shared/billing/createCheckout.js';
-import { initStripe, stripe, validateStripeEnvironment } from '../../shared/billing/stripeClient.js';
+import { initStripe, validateStripeEnvironment } from '../../shared/billing/stripeClient.js';
+import { stripeSessionProvider } from '../../shared/billing/stripeSessionProvider.js';
+import { requireEnv } from '../../shared/env.js';
 import { createSupabaseHandler } from '../baseFunction.js';
-import { createAdminClient } from '../serviceClient.js';
 import { createSupabaseAuthProvider } from '../helpers/authProvider.js';
+import { createAdminClient } from '../serviceClient.js';
 
-// =============================================================================
-// Factory
-// =============================================================================
 
 /**
  * Create a Supabase Edge Function handler for Stripe checkout session creation.
@@ -38,44 +37,19 @@ export function createCheckoutSession(billingConfig: StripeBackConfig) {
     'create-checkout-session',
     CreateCheckoutSessionRequestSchema,
     async (data: CreateCheckoutSessionRequest, ctx) => {
-      initStripe(getStripeKey());
+      assertCheckoutRedirects(data);
+      initStripe(requireEnv('STRIPE_SECRET_KEY'));
       validateStripeEnvironment();
 
       const authProvider = createSupabaseAuthProvider(createAdminClient());
 
-      const stripeProvider: StripeSessionProvider = {
-        async createStripeSession(params) {
-          const session = await stripe.checkout.sessions.create(params);
-          return { id: session.id, url: session.url };
-        },
-        async retrieveTaxRate(id) {
-          const rate = await stripe.taxRates.retrieve(id);
-          return { id: rate.id, inclusive: rate.inclusive };
-        },
-      };
-
-      // userId comes from the verified JWT, never from the client
       return createCheckoutAlgorithm(
         data,
         ctx.uid,
-        stripeProvider,
+        stripeSessionProvider,
         authProvider,
         billingConfig
       );
     }
   );
 }
-
-function getStripeKey(): string {
-  const key = (
-    typeof Deno !== 'undefined'
-      ? Deno.env.get('STRIPE_SECRET_KEY')
-      : process.env.STRIPE_SECRET_KEY
-  ) as string | undefined;
-  if (!key) throw new Error('Missing STRIPE_SECRET_KEY environment variable');
-  return key;
-}
-
-declare const Deno:
-  | { env: { get(key: string): string | undefined } }
-  | undefined;

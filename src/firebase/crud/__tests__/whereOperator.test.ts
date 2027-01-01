@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/crud/__tests__/whereOperator.test.ts
-
 /**
  * @fileoverview Firestore has no substring query: the Firebase CRUD functions refuse a
  * `contains` where clause (`unimplemented`, as the client CRUD does) before it reaches

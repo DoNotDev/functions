@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/crud/index.ts
-
 /**
  * @fileoverview Firebase CRUD functions barrel exports
  * @description Centralized exports for Firebase CRUD functions

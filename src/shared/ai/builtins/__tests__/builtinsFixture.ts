@@ -1,10 +1,3 @@
-// packages/functions/src/shared/ai/builtins/__tests__/builtinsFixture.ts
-// Shared harness of the built-in and admin-function tests: an AI of built-ins over in-memory
-// stores, the app's can() over a grant list, the framework's real English texts (a key a built-in
-// uses and the locale lacks throws), a queued fake Jev, a fake e-mail provider, a clock, one call
-// helper that goes through runCapability (the single door of the capabilities) and one through
-// runAIAdmin (the admin function's, its admin role checked by the adapter before).
-
 import { vi } from 'vitest';
 
 import aiEn from '@donotdev/core/locales/lazy/ai_en.json' with { type: 'json' };
@@ -152,6 +145,8 @@ export function harness(
       channel?: AIChannel;
       /** The admin's test mode (`AITestMode`). */
       test?: { persona?: string; draft: boolean };
+      /** The state of an `upload_required` answer. */
+      requestState?: string;
     } = {}
   ) =>
     runCapability(
@@ -164,6 +159,7 @@ export function harness(
           arguments: args,
           ...(o.history ? { history: o.history } : {}),
           ...(o.test ? { test: o.test } : {}),
+          ...(o.requestState ? { requestState: o.requestState } : {}),
         },
         idempotencyKey: o.key === undefined ? `k-${(keys += 1)}` : o.key,
         identity,
@@ -181,6 +177,8 @@ export function harness(
       key?: string | null;
       /** The raw request body, in place of `{ language: 'en', arguments: args }` (a malformed one). */
       body?: unknown;
+      /** The adapter's context of an approved task's requester. */
+      platformOf?: (identity: CallerIdentity) => Promise<unknown>;
     } = {}
   ) =>
     runAIAdmin(
@@ -193,7 +191,7 @@ export function harness(
         identity,
         channel: 'http',
       },
-      { stores, platform: null, frameworkTexts, jev, spend, now }
+      { stores, platform: null, frameworkTexts, jev, spend, now, ...(o.platformOf ? { platformOf: o.platformOf } : {}) }
     );
   return {
     ai,

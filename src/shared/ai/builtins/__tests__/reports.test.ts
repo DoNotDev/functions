@@ -1,28 +1,15 @@
-// packages/functions/src/shared/ai/builtins/__tests__/reports.test.ts
-// problem: input_required lists only the caller's own purchases; another caller's purchase is
-// refused; a guest gives an order number in the app's named format (checked on the server) and an
-// e-mail, and gets the same answer whether the order matched or not (only a match is filed);
-// it is a write (summary: key required). bug: the routed message, page and appVersion are the
-// client's fills. A filed report whose mail fails is logged, the call still succeeds.
-// contact: mailto is a browser button; the form files and mails (visitor text escaped).
-// reportReply (the admin function, not a capability): mails the author and records the reply.
-// problem's reason is required (the framework's, or the app's map: picked, overridden, added;
-// stored and mailed); `photos: true` takes photos from
-// signed-in callers only (files: ai_reports, the upload_required round, the stored files on the
-// report, their names in the mail), and cannot be combined with findGuestOrder.
-
 import { describe, expect, it, vi } from 'vitest';
 
 import { AI_PROBLEM_PHOTOS } from '@donotdev/core/server';
 
+import { fakeMail, frameworkTexts, guest, harness, now, other, staff, t, user } from './builtinsFixture';
 import { logger } from '../../../logger';
-import { runCapability } from '../../capabilities/run';
 import { capabilityCard, listFor } from '../../capabilities/list';
+import { runCapability } from '../../capabilities/run';
 import { createTexts } from '../../capabilities/translate';
 import { bug } from '../bug';
 import { contact } from '../contact';
 import { problem, PROBLEM_REASONS } from '../problem';
-import { fakeMail, frameworkTexts, guest, harness, now, other, staff, t, user } from './builtinsFixture';
 
 const PURCHASES: Record<string, { value: string; title: string }[]> = {
   u1: [{ value: 'o1', title: 'Order KB-001' }, { value: 'o2', title: 'Order KB-002' }],
@@ -208,7 +195,6 @@ describe("problem's questions (asks)", () => {
     const ctx = await h.open(user);
     await h.run(user, ctx, 'problem', { purchase: 'o1', reason: 'delivery' });
     expect(h.stores.reportRows).toMatchObject([{ reason: 'delivery' }]);
-    // no parcel tracked: nothing to remind
     expect((await cardFor(shop().h, user)).properties.reason).not.toHaveProperty('x-links');
   });
 
@@ -229,7 +215,6 @@ describe("problem's questions (asks)", () => {
     expect(properties.photos!['x-when']).toEqual({ reason: ['damaged'] });
     const ctx = await h.open(user);
     const call = (reason: string) => h.run(user, ctx, 'problem', { purchase: 'o1', reason, text: 'red skin' });
-    // a framework reason the app left out is refused like any unknown one
     expect((await call('return')).body).toMatchObject({ isError: true, issues: [{ path: 'reason' }] });
     await call('allergy');
     expect(h.stores.reportRows).toMatchObject([{ reason: 'allergy' }]);
@@ -313,7 +298,6 @@ describe('problem photos', () => {
   it('upload_required, then the same call with the state files the report with the stored photos and mails their names', async () => {
     const { h, m } = photoCap();
     const ctx = await h.open(user);
-    // the framework's texts plus the chat's `chatbot.*` one (a missing upload)
     const texts = (language: string) => {
       const base = frameworkTexts(language);
       return base && { ...base, 'capability.files.failed': 'File failed' };
@@ -380,7 +364,7 @@ describe('report text from the routed message', () => {
     ]);
     expect(h.ai.get('problem')!.spec.fill).toEqual({ text: 'message' });
     expect(h.ai.get('contact')!.spec.fill).toEqual({});
-    expect(h.ai.get('contact')!.spec.offeredOn).toEqual(['button']);
+    expect(h.ai.get('contact')!.spec.startedBy).toEqual(['button']);
   });
 });
 
@@ -488,6 +472,24 @@ describe('reportReply (admin function)', () => {
       issues: [{ message: t('capability.reportReply.noAddress') }],
     });
     expect(m.sent).toHaveLength(before + 1);
+  });
+
+  it("the subject is in the report's language, not the admin's", async () => {
+    const { h, m, mailed } = await setup();
+    await h.stores.settings.publish({
+      settings: {
+        disabled: [],
+        approval: {},
+        texts: { fr: { 'capability.reportReply.subject': 'Votre message' } },
+        retentionDays: null,
+      },
+      note: '',
+      author: 'a1',
+      at: '2026-12-09T10:00:00.000Z',
+    });
+    h.stores.reportRows[0]!.language = 'fr';
+    await h.admin(staff, 'reportReply', { reportId: mailed.reportId, text: 'Merci' });
+    expect(m.sent.at(-1)).toMatchObject({ subject: 'Votre message' });
   });
 
   it("reaches a signed-in author through the app's address", async () => {

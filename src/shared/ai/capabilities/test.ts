@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/test.ts
-
 /**
  * @fileoverview The admin's test mode of the bot's own endpoints (`list`, `route`, a call)
  * @description A request may carry `test: { persona?, draft }` (`AITestMode`). {@link openTest}
@@ -25,13 +23,13 @@ import * as v from 'valibot';
 import { ERROR_CODES } from '@donotdev/core/server';
 import type { AITestDebug, AITestMode, CallerIdentity } from '@donotdev/core/server';
 
-import { httpError } from '../../errorHandling.js';
-import type { HttpError } from '../../errorHandling.js';
 import { byAgent, createFactResolver, createPersonaResolver } from './caller.js';
 import type { FactResolver } from './caller.js';
 import type { AIChannel, AIPersona, AIRegistry } from './define.js';
 import type { Texts } from './translate.js';
 import { evaluateWhen, whenFacts } from './when.js';
+import type { HttpError } from '../../errorHandling.js';
+import { httpError } from '../../errorHandling.js';
 
 /** The `test` field of a `list`, `route` or call body (`AITestMode`). */
 export const AITestSchema = v.object({

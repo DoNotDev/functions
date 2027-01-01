@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/crud/__tests__/update.test.ts
-
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 vi.mock('firebase-functions/v2', () => ({
@@ -21,10 +19,10 @@ vi.mock('@donotdev/firebase/server', () => ({
   getFirebaseAdminFirestore: () => mockDb,
 }));
 
-// Import AFTER mocks are in place.
 import { createSchemas, defineEntity } from '@donotdev/core/server';
 
 import { updateEntityLogicFactory } from '../update';
+
 import { contactEntity } from '@dndev/test-entities';
 
 const schemas = createSchemas(contactEntity);
@@ -39,8 +37,6 @@ describe('updateEntity validation (same rules as the client)', () => {
   });
 
   it('non-draft: checks what the update writes against the update schema', async () => {
-    // Legacy document with a required field empty: the update schema does not demand it, but the
-    // row about to be stored must hold it (no database CHECK on Firestore): refused, nothing written
     stored = { name: null, status: 'available' };
     await expect(run({ phone: '+33 6 12 34 56 78' })).rejects.toMatchObject({ code: 'invalid-argument' });
     expect(update).not.toHaveBeenCalled();
@@ -67,24 +63,19 @@ describe('updateEntity validation (same rules as the client)', () => {
   });
 
   it('status rule: the sent status wins over the stored one (writeSchemaFor)', async () => {
-    // Publishing a draft: the patch is checked against the update schema
     stored = { name: null, status: 'draft' };
     await expect(run({ status: 'available', name: '' })).rejects.toMatchObject({ code: 'invalid-argument' });
-    // Back to draft from a published document: the merged document against the draft schema
     stored = { name: 'Ana', status: 'available' };
     await expect(run({ status: 'draft', name: null })).resolves.toBeDefined();
   });
 
   it('publishing a draft through a status-only patch checks the whole merged document', async () => {
     update.mockClear();
-    // Stored null required field
     stored = { name: null, status: 'draft' };
     await expect(run({ status: 'available' })).rejects.toMatchObject({ code: 'invalid-argument' });
-    // Required key absent from the stored document (counted as null)
     stored = { status: 'draft' };
     await expect(run({ status: 'available' })).rejects.toMatchObject({ code: 'invalid-argument' });
     expect(update).not.toHaveBeenCalled();
-    // Filled in: published; only the sent keys are written
     stored = { name: 'Ana', status: 'draft' };
     await expect(run({ status: 'available' })).resolves.toBeDefined();
     const written = update.mock.calls[0]![0];
@@ -131,7 +122,6 @@ describe('updateEntity result: what the caller sees', () => {
     expect(result).toMatchObject({ id: 'c1', label: 'b' });
     expect(result).not.toHaveProperty('cost');
     expect(result).not.toHaveProperty('pin');
-    // the stored document keeps them
     expect(stored).toMatchObject({ cost: 7, pin: 1234 });
   });
 
@@ -142,9 +132,6 @@ describe('updateEntity result: what the caller sees', () => {
   });
 });
 
-// CRUD rule 9: a required field is demanded only from a caller who supplies it. Firestore has
-// no database `required` CHECK, so the updated row (stored row + written values) is checked
-// (`assertStoredRow`).
 const textField = (name: string) => ({ name, label: name, type: 'text', visibility: 'user' }) as const;
 const requiredField = { validation: { required: true } } as const;
 /** `priority` is for admins. */
@@ -152,7 +139,6 @@ const ticketEntity = defineEntity({
   name: 'RuleNineUpdTicket',
   collection: 'rule_nine_upd_tickets',
   access: { create: 'user', read: 'user', update: 'user', delete: 'admin' },
-  // Users update the rows they created
   ownership: { ownerFields: ['createdById'] },
   fields: {
     subject: { ...textField('subject'), ...requiredField },

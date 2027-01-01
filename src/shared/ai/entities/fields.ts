@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/entities/fields.ts
-
 /**
  * @fileoverview An entity's fields as the entity verbs see them, and their per-table schemas
  * @description Derived once per table from `describeEntity` (the one interpretation of the field
@@ -166,7 +164,6 @@ export function entityFields(entity: AnyEntity): EntityFields {
   const filterable = readable.filter(
     (name) => field(name).visibleAt !== 'owner' && SCALAR_KINDS.has(field(name).value.kind)
   );
-  // the CRUD list's allowlist: its list fields, `status` and `id`
   const inList = (name: string) => lists.length === 0 || lists.includes(name) || name === 'status';
   const listFilterable = filterable.filter(inList);
   const sortable = [
@@ -180,7 +177,6 @@ export function entityFields(entity: AnyEntity): EntityFields {
     const list = optionsOf(entity, name);
     if (list.length > 0) options[name] = list;
   }
-  // every reader of the table sees a criterion field (a guest never reads: the port refuses one)
   const reader = lowestReader(descriptor);
   const own = entity.defaultSort;
   const defaultOrder =

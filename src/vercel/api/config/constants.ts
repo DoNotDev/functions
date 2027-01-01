@@ -1,5 +1,3 @@
-// packages/functions/src/vercel/api/config/constants.ts
-
 /**
  * @fileoverview Firebase Functions configuration constants
  * @description DRY configuration for regions, timeouts, and other function settings
@@ -28,10 +26,8 @@ export const FIREBASE_REGION = process.env.FIREBASE_REGION || 'europe-west1';
  * @author AMBROISE PARK Consulting
  */
 export const FUNCTION_CONFIG = {
-  // Default region for all functions
   region: FIREBASE_REGION,
 
-  // Memory and timeout defaults
   memory: '1GiB' as const,
   timeoutSeconds: 60,
 } as const;
@@ -83,20 +79,17 @@ export const CRUD_CONFIG = {
  * @author AMBROISE PARK Consulting
  */
 export const AVAILABLE_REGIONS = {
-  // Europe (recommended for France)
   'europe-west1': 'Belgium',
   'europe-west2': 'London',
   'europe-west3': 'Frankfurt',
   'europe-west6': 'Zurich',
   'europe-central2': 'Warsaw',
 
-  // US
   'us-central1': 'Iowa',
   'us-east1': 'South Carolina',
   'us-east4': 'Northern Virginia',
   'us-west1': 'Oregon',
 
-  // Asia
   'asia-east1': 'Taiwan',
   'asia-northeast1': 'Tokyo',
   'asia-southeast1': 'Singapore',

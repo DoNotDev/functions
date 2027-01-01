@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/tasks.ts
-
 /**
  * @fileoverview Approval tasks: opening, reading with expiry
  * @description A capability whose tenant approval mode is `manual` does not run: its validated

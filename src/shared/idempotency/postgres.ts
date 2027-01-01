@@ -1,5 +1,3 @@
-// packages/functions/src/shared/idempotency/postgres.ts
-
 /**
  * @fileoverview Idempotency keys on Postgres (Supabase)
  * @description The `idempotency` table and its three service-role-only SQL functions, one atomic

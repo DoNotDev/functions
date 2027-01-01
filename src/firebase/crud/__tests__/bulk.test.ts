@@ -1,8 +1,5 @@
-// packages/functions/src/firebase/crud/__tests__/bulk.test.ts
-
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// Mock firebase-functions logger before the module under test imports it.
 vi.mock('firebase-functions/v2', () => ({
   logger: {
     info: vi.fn(),
@@ -12,17 +9,14 @@ vi.mock('firebase-functions/v2', () => ({
   },
 }));
 
-// Firestore Admin mock — minted ids, a transaction stub that records every
-// tx.set / tx.update / tx.delete call in input order, and a handle to force
-// the transaction body to throw (simulates ROLLBACK).
 interface MockRef {
   id: string;
 }
 
 const txCalls: Array<
   | { op: 'set'; ref: MockRef; data: any }
-  | { op: 'update'; ref: MockRef; data: any }
-  | { op: 'delete'; ref: MockRef }
+  | { op: 'update'; ref: MockRef; data: any; precondition?: unknown }
+  | { op: 'delete'; ref: MockRef; precondition?: unknown }
 > = [];
 
 let mintedIdCounter = 0;
@@ -35,7 +29,19 @@ const mockDocRef = (id?: string): MockRef => {
   return { id: `minted-${mintedIdCounter}` };
 };
 
+/** Documents of the collection a unique-key query finds, by field equality. */
+let keyedDocs: Record<string, Record<string, unknown>> = {};
+const mockQuery = (where: [string, unknown][] = []): Record<string, unknown> => ({
+  where: (field: string, _op: string, value: unknown) => mockQuery([...where, [field, value]]),
+  get: async () => ({
+    docs: Object.entries(keyedDocs)
+      .filter(([, data]) => where.every(([field, value]) => data[field] === value))
+      .map(([id, data]) => ({ id, get: (field: string) => data[field] })),
+  }),
+});
+
 const mockCollection = () => ({
+  ...mockQuery(),
   doc: (id?: string) => mockDocRef(id),
 });
 
@@ -43,11 +49,11 @@ const tx = {
   set: vi.fn((ref: MockRef, data: any) => {
     txCalls.push({ op: 'set', ref, data });
   }),
-  update: vi.fn((ref: MockRef, data: any) => {
-    txCalls.push({ op: 'update', ref, data });
+  update: vi.fn((ref: MockRef, data: any, precondition?: unknown) => {
+    txCalls.push({ op: 'update', ref, data, ...(precondition ? { precondition } : {}) });
   }),
-  delete: vi.fn((ref: MockRef) => {
-    txCalls.push({ op: 'delete', ref });
+  delete: vi.fn((ref: MockRef, precondition?: unknown) => {
+    txCalls.push({ op: 'delete', ref, ...(precondition ? { precondition } : {}) });
   }),
 };
 
@@ -61,18 +67,16 @@ const mockDb = {
     refs.map((ref) => ({
       id: ref.id,
       exists: !missingIds.has(ref.id),
+      updateTime: `read-${ref.id}`,
       data: () => storedRows[ref.id] ?? { status: 'available' },
     }))
   ),
   runTransaction: vi.fn(async (fn: (t: typeof tx) => Promise<any>) => {
     runTransactionInvocations += 1;
     if (simulateRollback) {
-      // Fire the callback so any validation throw inside still surfaces, then
-      // propagate the rollback error.
       try {
         await fn(tx);
       } catch {
-        /* swallow — we propagate the rollback error below */
       }
       throw simulateRollback;
     }
@@ -84,7 +88,6 @@ vi.mock('@donotdev/firebase/server', () => ({
   getFirebaseAdminFirestore: () => mockDb,
 }));
 
-// Import AFTER mocks are in place.
 import { BulkCollisionError, createSchemas, defineEntity } from '@donotdev/core/server';
 
 import { bulkEntityLogicFactory } from '../bulk';
@@ -92,9 +95,6 @@ import { bulkEntityLogicFactory } from '../bulk';
 import * as v from 'valibot';
 import { contactEntity } from '@dndev/test-entities';
 
-// ---------------------------------------------------------------------------
-// Fixtures
-// ---------------------------------------------------------------------------
 
 const createSchema = v.object({
   name: v.string(),
@@ -137,6 +137,7 @@ function resetState() {
   runTransactionInvocations = 0;
   simulateRollback = null;
   storedRows = {};
+  keyedDocs = {};
   missingIds.clear();
   tx.set.mockClear();
   tx.update.mockClear();
@@ -145,9 +146,6 @@ function resetState() {
   mockDb.runTransaction.mockClear();
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 describe('bulkEntityLogicFactory', () => {
   beforeEach(resetState);
@@ -171,16 +169,12 @@ describe('bulkEntityLogicFactory', () => {
       ctx
     );
 
-    // Single transaction — the core atomicity contract.
     expect(runTransactionInvocations).toBe(1);
 
-    // Response shape and input-order id preservation.
     expect(result.insertedIds).toEqual(['minted-1', 'minted-2']);
     expect(result.updatedIds).toEqual(['u1']);
     expect(result.deletedIds).toEqual(['d1']);
 
-    // All ops issued within the transaction, in input order:
-    // [insert, insert, update, delete].
     expect(txCalls.map((c) => c.op)).toEqual([
       'set',
       'set',
@@ -188,7 +182,6 @@ describe('bulkEntityLogicFactory', () => {
       'delete',
     ]);
 
-    // Inserts carry metadata + status.
     const insertCalls = txCalls.filter((c) => c.op === 'set');
     for (const call of insertCalls) {
       expect(call.data.createdById).toBe('tester-uid');
@@ -196,7 +189,6 @@ describe('bulkEntityLogicFactory', () => {
       expect(call.data.status).toBeDefined();
     }
 
-    // Update patch carries updatedBy metadata.
     const updateCall = txCalls.find((c) => c.op === 'update') as {
       data: any;
     };
@@ -261,7 +253,6 @@ describe('bulkEntityLogicFactory', () => {
       )
     ).rejects.toBeInstanceOf(BulkCollisionError);
 
-    // No transaction opened.
     expect(runTransactionInvocations).toBe(0);
     expect(txCalls.length).toBe(0);
   });
@@ -279,7 +270,6 @@ describe('bulkEntityLogicFactory', () => {
     await expect(
       logic(
         {
-          // `name` missing — fails createSchema.
           inserts: [{ bogus: 'field' } as any],
         },
         ctx
@@ -311,7 +301,7 @@ describe('bulkEntityLogicFactory', () => {
           inserts: [{ name: 'OK' }],
           deletes: ['d1'],
         },
-        { ...ctx, userRole: 'user' as const, caller: callerOf('user') } // cannot delete.
+        { ...ctx, userRole: 'user' as const, caller: callerOf('user') }
       )
     ).rejects.toThrow(/Access denied for bulk delete/);
 
@@ -362,7 +352,6 @@ describe('bulkEntityLogicFactory', () => {
       )
     ).rejects.toThrow('Firestore transaction aborted');
 
-    // Transaction was opened, but caller sees the rollback.
     expect(runTransactionInvocations).toBe(1);
   });
 });
@@ -379,7 +368,6 @@ describe('bulkEntityLogicFactory — status rule on the stored row', () => {
   it('edit of a stored draft without a status is a draft write (empty required field accepted)', async () => {
     storedRows = { c1: { name: 'Ana', status: 'draft' } };
     await expect(logic()({ updates: [{ id: 'c1', patch: { name: null } }] }, ctx)).resolves.toMatchObject({ updatedIds: ['c1'] });
-    // Same patch on a published row: rejected
     storedRows = { c1: { name: 'Ana', status: 'available' } };
     await expect(logic()({ updates: [{ id: 'c1', patch: { name: null } }] }, ctx)).rejects.toMatchObject({ code: 'invalid-argument' });
   });
@@ -399,5 +387,75 @@ describe('bulkEntityLogicFactory — status rule on the stored row', () => {
     missingIds.add('gone');
     await expect(logic()({ updates: [{ id: 'gone', patch: { name: 'X' } }] }, ctx)).rejects.toMatchObject({ code: 'not-found' });
     expect(runTransactionInvocations).toBe(0);
+  });
+});
+
+const codeEntity = defineEntity({
+  name: 'BulkCode',
+  collection: 'bulk_codes',
+  access: { create: 'user', read: 'user', update: 'admin', delete: 'admin' },
+  uniqueKeys: [{ fields: ['code'], skipForDrafts: true }],
+  fields: {
+    code: { name: 'code', label: 'Code', type: 'text', visibility: 'user' },
+    note: { name: 'note', label: 'Note', type: 'text', visibility: 'user' },
+  },
+});
+
+describe('bulk: unique keys and rows changed meanwhile', () => {
+  beforeEach(resetState);
+  const { create, draft, update } = createSchemas(codeEntity);
+  const logic = bulkEntityLogicFactory(codeEntity.collection, create, draft, update, access, codeEntity);
+  const stored = (rows: Record<string, Record<string, unknown>>) => {
+    storedRows = rows;
+    keyedDocs = rows;
+  };
+
+  it('stores the key lowercased and refuses one another document holds', async () => {
+    await logic({ inserts: [{ code: 'NEW' }] } as never, ctx);
+    expect(txCalls[0]).toMatchObject({ op: 'set', data: { code: 'new' } });
+    stored({ a: { code: 'abc', status: 'available' } });
+    await expect(logic({ inserts: [{ code: 'ABC' }] } as never, ctx)).rejects.toMatchObject({
+      code: 'already-exists',
+      details: { fields: ['code'], existingId: 'a' },
+    });
+    expect(runTransactionInvocations).toBe(1);
+  });
+
+  it('refuses two rows of the bulk with one key, whichever way they are sent', async () => {
+    const refused = { code: 'already-exists' };
+    await expect(logic({ inserts: [{ code: 'x' }, { code: 'X' }] } as never, ctx)).rejects.toMatchObject(refused);
+    stored({ a: { code: 'abc', status: 'available' } });
+    await expect(
+      logic({ inserts: [{ code: 'abc' }], updates: [{ id: 'a', patch: { note: 'n' } }] } as never, ctx)
+    ).rejects.toMatchObject(refused);
+  });
+
+  it('lets a key move: freed by a delete or an update of the same bulk, swapped, or held by a removed row or a draft', async () => {
+    stored({
+      a: { code: 'one', status: 'available' },
+      b: { code: 'two', status: 'available' },
+      c: { code: 'three', status: 'available' },
+      gone: { code: 'four', status: 'deleted' },
+    });
+    await logic(
+      {
+        inserts: [{ code: 'three' }, { code: 'four' }, { code: 'five', status: 'draft' }, { code: 'five' }],
+        updates: [{ id: 'a', patch: { code: 'two' } }, { id: 'b', patch: { code: 'one' } }],
+        deletes: ['c'],
+      } as never,
+      ctx
+    );
+    expect(txCalls).toHaveLength(7);
+  });
+
+  it('writes an updated row only as it was read; a row changed meanwhile is unavailable', async () => {
+    stored({ a: { code: 'one', status: 'available' } });
+    const changes = {
+      updates: [{ id: 'a', patch: { note: '1' } }, { id: 'a', patch: { note: '2' } }],
+    } as never;
+    await logic(changes, ctx);
+    expect(txCalls.map((call) => ('precondition' in call ? call.precondition : null))).toEqual([{ lastUpdateTime: 'read-a' }, null]);
+    simulateRollback = Object.assign(new Error('the stored version does not match'), { code: 9 });
+    await expect(logic(changes, ctx)).rejects.toMatchObject({ code: 'unavailable' });
   });
 });

@@ -7,11 +7,11 @@
  * acting as the call's caller (the request's own, or the named user read now).
  */
 
+import { piiSecretEntity, weightedProductEntity } from '@dndev/test-entities';
 import { describe, expect, it, vi } from 'vitest';
 
 import { defineEntity } from '@donotdev/core/server';
 import type { Caller, SecurityContext } from '@donotdev/core/server';
-import { piiSecretEntity, weightedProductEntity } from '@dndev/test-entities';
 
 const callerById = vi.hoisted(() => vi.fn());
 vi.mock('../auth/databaseRole.js', () => ({ callerById }));
@@ -100,7 +100,6 @@ describe('createRow', () => {
     const row = await createRow(products, actor(db, visitor), { name: 'A' });
     const insert = calls.find(([m]) => m === 'insert')?.[1] as Record<string, unknown>;
     expect(insert.created_by_id).toBeUndefined();
-    // a caller that may not read what it created gets the written values
     expect(row).toMatchObject({ name: 'A' });
   });
 
@@ -151,16 +150,11 @@ describe('MFA (security.requireMfa)', () => {
   });
 });
 
-// CRUD rule 9: a required field is demanded only from a caller who supplies it. Rule 5 (may
-// send) is the database's on Supabase (policies, the editable guard): write.ts runs only the
-// rule 9 schema relaxation, so a field sent by a caller that may not write it reaches the
-// database, which refuses it.
 describe('CRUD rule 9: required fields the caller does not supply (database decides the stored row)', () => {
   const ticketEntity = defineEntity({
     name: 'RuleNineTicket',
     collection: 'rule_nine_tickets',
     access: { create: 'user', read: 'user', update: 'user', delete: 'admin' },
-    // Users update the rows they created
     ownership: { ownerFields: ['createdById'] },
     fields: {
       subject: { name: 'subject', label: 'Subject', type: 'text', visibility: 'user', validation: { required: true } },
@@ -248,7 +242,6 @@ describe('updateRow / deleteRow / readRow', () => {
     await readRow(products, actor(db), 'p1');
     const select = String(calls.find(([m]) => m === 'select')?.[1]).split(',');
     expect(select).toEqual(expect.arrayContaining(['id', 'status', 'name', 'weight_grams', 'brand_id']));
-    // `paidAt` is admin-only: a user's role was not granted it
     expect(select).not.toContain('paid_at');
     expect(calls.filter(([m]) => m === 'eq')).toEqual([['eq', 'id', 'p1']]);
     expect(calls.some(([m]) => m === 'not' || m === 'neq')).toBe(false);
@@ -274,6 +267,24 @@ describe('aggregateEntities', () => {
     expect(counted.calls).toContainEqual(['select', 'value:count()']);
     const avg = fakeDb([{ data: [{ value: 12.5 }], error: null }]);
     expect(await aggregateEntities(products, actor(avg.db), { aggregate: { field: 'weightGrams', operation: 'avg' } })).toEqual({ value: 12.5 });
+  });
+
+  it('a minimum or maximum is the value as stored, a date or a text included, null without rows', async () => {
+    const answer = async (value: unknown) => {
+      const { db } = fakeDb([{ data: [{ value }], error: null }]);
+      return aggregateEntities(products, actor(db), { aggregate: { field: 'name', operation: 'max' } });
+    };
+    expect(await answer('2026-12-28')).toEqual({ value: '2026-12-28' });
+    expect(await answer(12)).toEqual({ value: 12 });
+    expect(await answer(null)).toEqual({ value: null });
+  });
+
+  it('a minimum of an encrypted field is refused before the query', async () => {
+    const { calls, db } = fakeDb();
+    await expect(
+      aggregateEntities({ ...products, piiFields: ['name'] }, actor(db), { aggregate: { field: 'name', operation: 'min' } })
+    ).rejects.toMatchObject({ code: 'invalid-argument' });
+    expect(calls.filter(([m]) => m === 'select')).toEqual([]);
   });
 
   it('a field the entity lacks is refused before the query', async () => {
@@ -359,8 +370,6 @@ describe('databaseError: database refusals as framework errors', () => {
   });
 });
 
-// Files are keyed by the entity, not the row (`<collection>/[<tenant>/][<owner>/]…`): a hard
-// delete removes the row's files itself (shared/crud/rowFiles.ts); a soft delete keeps them.
 describe('deleteRow: the files of a hard-deleted row', () => {
   const STORAGE = 'https://x.supabase.co/storage/v1/object/public';
   const gallery = crudTargetOf(

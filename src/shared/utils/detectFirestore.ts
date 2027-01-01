@@ -1,5 +1,3 @@
-// packages/functions/src/shared/utils/detectFirestore.ts
-
 /**
  * @fileoverview Firestore Detection Utility
  * @description Detects if Firestore credentials are available
@@ -8,6 +6,8 @@
  * @since 0.0.1
  * @author AMBROISE PARK Consulting
  */
+
+import { getErrorMessage } from '@donotdev/core/server';
 
 /**
  * Check if Firestore is configured in environment
@@ -24,12 +24,10 @@
  * @author AMBROISE PARK Consulting
  */
 export function isFirestoreConfigured(): boolean {
-  // Check 1: Running in Firebase Functions (auto-configured)
   if (process.env.FUNCTION_NAME || process.env.FIREBASE_CONFIG) {
     return true;
   }
 
-  // Check 2: Manual Firebase Admin SDK configuration
   const hasProjectId = !!process.env.FIREBASE_PROJECT_ID;
   const hasClientEmail = !!process.env.FIREBASE_CLIENT_EMAIL;
   const hasPrivateKey = !!process.env.FIREBASE_PRIVATE_KEY;
@@ -54,15 +52,11 @@ export async function isFirestoreAvailable(): Promise<boolean> {
       await import('@donotdev/firebase/server');
     const db = getFirebaseAdminFirestore();
 
-    // Try to access Firestore (lightweight check)
     await db.collection('_health_check').limit(1).get();
 
     return true;
   } catch (error) {
-    console.warn(
-      '[Firestore] Not available:',
-      error instanceof Error ? error.message : String(error)
-    );
+    console.warn('[Firestore] Not available:', getErrorMessage(error));
     return false;
   }
 }

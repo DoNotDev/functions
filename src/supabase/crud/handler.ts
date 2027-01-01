@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/crud/handler.ts
-
 /**
  * @fileoverview The request gate of every Supabase CRUD function
  * @description A CRUD function lets every caller in (signed in, anonymous session, guest), its

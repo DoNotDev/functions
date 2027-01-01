@@ -1,5 +1,3 @@
-// packages/functions/src/vercel/api/billing/webhook-handler.ts
-
 /**
  * @fileoverview Stripe webhook handler API
  * @description Vercel API route for handling Stripe webhook events
@@ -16,9 +14,9 @@ import type { StripeBackConfig } from '@donotdev/core/server';
 import { resolveBillingBackend } from './backend.js';
 import type { VercelBillingOptions } from './backend.js';
 import { updateUserSubscription } from '../../../shared/billing/helpers/updateUserSubscription.js';
+import { stripe } from '../../../shared/billing/stripeClient.js';
 import { processWebhook } from '../../../shared/billing/webhookHandler.js';
 import { logger } from '../../../shared/logger.js';
-import { stripe } from '../../../shared/billing/stripeClient.js';
 
 /**
  * Create Vercel webhook handler from billing config.
@@ -60,21 +58,18 @@ export function createStripeWebhook(
         throw new Error('STRIPE_WEBHOOK_SECRET not configured');
       }
 
-      // Content-Length pre-check before streaming body
       const contentLength = parseInt(req.headers['content-length'] || '0', 10);
       if (contentLength > MAX_BODY_BYTES) {
         res.status(413).json({ error: 'Payload too large' });
         return;
       }
 
-      // Get raw body
       const rawBody = await getRawBody(req);
 
       const { authProvider, idempotencyStore } = await resolveBillingBackend(
         options.backend
       );
 
-      // Call shared algorithm
       await processWebhook(
         rawBody,
         sig,
@@ -99,8 +94,7 @@ export function createStripeWebhook(
   };
 }
 
-// W9: Cap raw-body reads at 1 MiB to prevent memory-exhaustion DoS.
-const MAX_BODY_BYTES = 1 * 1024 * 1024; // 1 MiB
+const MAX_BODY_BYTES = 1 * 1024 * 1024;
 
 async function getRawBody(req: NextApiRequest): Promise<Buffer> {
   const chunks: Buffer[] = [];

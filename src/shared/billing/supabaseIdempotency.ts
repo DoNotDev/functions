@@ -1,5 +1,3 @@
-// packages/functions/src/shared/billing/supabaseIdempotency.ts
-
 /**
  * @fileoverview Postgres (Supabase) webhook idempotency store
  * @description `webhook_events` table and its RPCs. Re-exported from

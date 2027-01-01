@@ -1,5 +1,3 @@
-// packages/functions/src/shared/email/createEmailRoute.ts
-
 /**
  * @fileoverview Email Route Handler
  * @description Platform-agnostic handler for email send requests.
@@ -42,7 +40,6 @@ export async function handleEmailRequest(
   config: EmailRouteConfig,
   provider: EmailProviderAdapter
 ): Promise<SendEmailResponse> {
-  // Validate request
   const validation = validateSendEmailRequest(request);
   if (!validation.success) {
     return {
@@ -51,7 +48,6 @@ export async function handleEmailRequest(
     };
   }
 
-  // Resolve template
   const template = config.templates[request.templateId];
   if (!template) {
     return {
@@ -60,12 +56,10 @@ export async function handleEmailRequest(
     };
   }
 
-  // Render template with locale
   const locale = request.locale || 'fr';
   const subject = template.subject(request.data, locale);
   const html = template.html(request.data, locale);
 
-  // Send via provider
   const result = await provider.send({
     from: request.from || config.defaultFrom,
     to: request.to,

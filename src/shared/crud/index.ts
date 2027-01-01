@@ -1,5 +1,3 @@
-// packages/functions/src/shared/crud/index.ts
-
 /**
  * @fileoverview Shared CRUD orchestration primitives.
  * @description Barrel for the target-agnostic CRUD cores that Firestore,

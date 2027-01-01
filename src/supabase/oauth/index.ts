@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/oauth/index.ts
-
 /**
  * @fileoverview Supabase OAuth functions barrel exports
  * @description Centralized exports for Supabase OAuth Edge Functions

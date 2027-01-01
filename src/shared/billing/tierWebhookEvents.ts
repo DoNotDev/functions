@@ -1,5 +1,3 @@
-// packages/functions/src/shared/billing/tierWebhookEvents.ts
-
 /**
  * @fileoverview Stripe webhook handlers for tier items
  * @description StripePayment / StripeSubscription event handlers routed by
@@ -18,12 +16,20 @@ import {
   SUBSCRIPTION_STATUS,
   SUBSCRIPTION_TIERS,
 } from '@donotdev/core/server';
-import type { BillingAuthProvider, StripeBackConfig, UpdateSubscriptionFn } from '@donotdev/core/server';
+import type {
+  BillingAuthProvider,
+  StripeBackConfig,
+  UpdateSubscriptionFn,
+} from '@donotdev/core/server';
 
+import { readSubscriptionClaim } from './helpers/subscriptionManagement.js';
 import { handleError } from '../errorHandling.js';
 import { logger } from '../logger.js';
 import type { OrderSessionEventType } from './orderWebhook.js';
-import { pinnedInvoiceSubscriptionId, pinnedSubscriptionPeriod } from './stripePinned.js';
+import {
+  pinnedInvoiceSubscriptionId,
+  pinnedSubscriptionPeriod,
+} from './stripePinned.js';
 
 /**
  * Checkout Session event of a StripePayment / StripeSubscription item.
@@ -101,6 +107,27 @@ export async function handleTierCheckoutEvent(
 }
 
 /**
+ * Run an app hook. A hook that throws is logged and never fails the webhook: the subscription
+ * state is already written.
+ */
+async function runHook(
+  hookName: string,
+  userId: string,
+  run: () => Promise<void> | undefined
+): Promise<void> {
+  try {
+    await run();
+  } catch (error) {
+    logger.error('[Webhook] Hook failed (non-critical)', {
+      error: error instanceof Error ? error : new Error(String(error)),
+      hookName,
+      userId,
+      operation: 'hook_execution',
+    });
+  }
+}
+
+/**
  * Grant the tier bought in a paid Checkout Session, then run the item hook.
  * Idempotent: it writes the same subscription state again on a replay.
  */
@@ -134,7 +161,6 @@ async function grantCheckoutPurchase(
     operation: 'purchase_processing',
   });
 
-  // Update subscription
   if (billingItem.type === 'StripePayment') {
     if (!authProvider) {
       throw handleError(
@@ -152,21 +178,9 @@ async function grantCheckoutPurchase(
       authProvider
     );
 
-    // Execute hook with graceful error handling
-    if (billingItem.onPurchaseSuccess) {
-      try {
-        await billingItem.onPurchaseSuccess(userId, session.metadata || {});
-      } catch (error) {
-        // Hook failures are non-critical - payment already processed
-        // Log for manual intervention but don't fail the webhook
-        logger.error('[Webhook] Hook failed (non-critical)', {
-          error: error instanceof Error ? error : new Error(String(error)),
-          hookName: 'onPurchaseSuccess',
-          userId,
-          operation: 'hook_execution',
-        });
-      }
-    }
+    await runHook('onPurchaseSuccess', userId, () =>
+      billingItem.onPurchaseSuccess?.(userId, session.metadata || {})
+    );
   }
 
   if (billingItem.type === 'StripeSubscription') {
@@ -187,21 +201,9 @@ async function grantCheckoutPurchase(
       authProvider
     );
 
-    // Execute hook with graceful error handling
-    if (billingItem.onSubscriptionCreated) {
-      try {
-        await billingItem.onSubscriptionCreated(userId, session.metadata || {});
-      } catch (error) {
-        // Hook failures are non-critical - subscription already created
-        // Log for manual intervention but don't fail the webhook
-        logger.error('[Webhook] Hook failed (non-critical)', {
-          error: error instanceof Error ? error : new Error(String(error)),
-          hookName: 'onSubscriptionCreated',
-          userId,
-          operation: 'hook_execution',
-        });
-      }
-    }
+    await runHook('onSubscriptionCreated', userId, () =>
+      billingItem.onSubscriptionCreated?.(userId, session.metadata || {})
+    );
   }
 
   logger.info('[Webhook] Purchase processed', {
@@ -228,11 +230,9 @@ export async function handleInvoicePaymentSucceeded(
   const subscriptionId = pinnedInvoiceSubscriptionId(invoice);
   if (!subscriptionId) return;
 
-  // ✅ FIX: Fetch subscription to get metadata
   const subscription = await stripe.subscriptions.retrieve(subscriptionId);
   const { userId, billingConfigKey } = subscription.metadata || {};
   if (!userId || !billingConfigKey) {
-    // G60: Log when subscription metadata is missing — silent return loses the event
     logger.error(
       '[Webhook] Subscription metadata missing userId or billingConfigKey',
       {
@@ -248,7 +248,6 @@ export async function handleInvoicePaymentSucceeded(
   const billingItem = config[billingConfigKey];
   if (!billingItem || billingItem.type !== 'StripeSubscription') return;
 
-  // Renew subscription
   if (!authProvider) {
     throw handleError(
       new Error('Auth provider required for subscription updates')
@@ -266,24 +265,9 @@ export async function handleInvoicePaymentSucceeded(
     authProvider
   );
 
-  // Execute hook with graceful error handling
-  if (billingItem.onSubscriptionRenewed) {
-    try {
-      await billingItem.onSubscriptionRenewed(
-        userId,
-        subscription.metadata || {}
-      );
-    } catch (error) {
-      // Hook failures are non-critical - subscription already renewed
-      // Log for manual intervention but don't fail the webhook
-      logger.error('[Webhook] Hook failed (non-critical)', {
-        error: error instanceof Error ? error : new Error(String(error)),
-        hookName: 'onSubscriptionRenewed',
-        userId,
-        operation: 'hook_execution',
-      });
-    }
-  }
+  await runHook('onSubscriptionRenewed', userId, () =>
+    billingItem.onSubscriptionRenewed?.(userId, subscription.metadata || {})
+  );
 
   logger.info('[Webhook] Subscription renewed', {
     userId,
@@ -293,7 +277,8 @@ export async function handleInvoicePaymentSucceeded(
 }
 
 /**
- * Handle subscription cancellation
+ * Handle subscription cancellation: back to the free tier, then the item hook. The end of a
+ * subscription the user has since replaced (another one, or a one-time purchase) changes nothing.
  *
  * @version 0.1.0
  * @since 0.0.1
@@ -311,12 +296,25 @@ export async function handleSubscriptionDeleted(
   const billingItem = config[billingConfigKey];
   if (!billingItem || billingItem.type !== 'StripeSubscription') return;
 
-  // Update to cancelled
   if (!authProvider) {
     throw handleError(
       new Error('Auth provider required for subscription updates')
     );
   }
+  const current = await readSubscriptionClaim(userId, authProvider);
+  const isReplaced = current.subscriptionId
+    ? current.subscriptionId !== subscription.id
+    : current.tier !== undefined && current.tier !== SUBSCRIPTION_TIERS.FREE;
+  if (isReplaced) {
+    logger.info('[Webhook] Replaced subscription ended, nothing changed', {
+      userId,
+      billingConfigKey,
+      subscriptionId: subscription.id,
+      operation: 'subscription_cancelled_replaced',
+    });
+    return;
+  }
+
   await updateSubscription(
     userId,
     {
@@ -331,24 +329,9 @@ export async function handleSubscriptionDeleted(
     authProvider
   );
 
-  // Execute hook with graceful error handling
-  if (billingItem.onSubscriptionCancelled) {
-    try {
-      await billingItem.onSubscriptionCancelled(
-        userId,
-        subscription.metadata || {}
-      );
-    } catch (error) {
-      // Hook failures are non-critical - subscription already cancelled
-      // Log for manual intervention but don't fail the webhook
-      logger.error('[Webhook] Hook failed (non-critical)', {
-        error: error instanceof Error ? error : new Error(String(error)),
-        hookName: 'onSubscriptionCancelled',
-        userId,
-        operation: 'hook_execution',
-      });
-    }
-  }
+  await runHook('onSubscriptionCancelled', userId, () =>
+    billingItem.onSubscriptionCancelled?.(userId, subscription.metadata || {})
+  );
 
   logger.info('[Webhook] Subscription cancelled', {
     userId,
@@ -358,17 +341,34 @@ export async function handleSubscriptionDeleted(
 }
 
 /**
+ * The metadata that names the user and the plan of a failed invoice: the invoice's own, else
+ * its subscription's (the checkout writes it there, Stripe does not copy it to the invoice).
+ */
+async function readFailedInvoiceMetadata(
+  invoice: Stripe.Invoice,
+  stripe: Stripe
+): Promise<Stripe.Metadata> {
+  const own = invoice.metadata ?? {};
+  if (own.userId && own.billingConfigKey) return own;
+  const subscriptionId = pinnedInvoiceSubscriptionId(invoice);
+  if (!subscriptionId) return own;
+  return (await stripe.subscriptions.retrieve(subscriptionId)).metadata;
+}
+
+/**
  * Handle payment failure
  *
- * @version 0.1.0
+ * @version 0.2.0
  * @since 0.0.1
  * @author AMBROISE PARK Consulting
  */
 export async function handlePaymentFailed(
   invoice: Stripe.Invoice,
-  config: StripeBackConfig
+  config: StripeBackConfig,
+  stripe: Stripe
 ): Promise<void> {
-  const { userId, billingConfigKey } = invoice.metadata || {};
+  const metadata = await readFailedInvoiceMetadata(invoice, stripe);
+  const { userId, billingConfigKey } = metadata;
   if (!userId || !billingConfigKey) {
     logger.warn('[Webhook] Payment failed - missing metadata', {
       invoiceId: invoice.id,
@@ -390,39 +390,16 @@ export async function handlePaymentFailed(
     return;
   }
 
-  // Execute hooks with graceful error handling
-  if (billingItem.type === 'StripePayment' && billingItem.onPurchaseFailure) {
-    try {
-      // Pass the actual metadata - we've already validated it exists
-      await billingItem.onPurchaseFailure(userId, invoice.metadata || {});
-    } catch (error) {
-      // Hook failures are non-critical - payment already failed
-      // Log for manual intervention but don't fail the webhook
-      logger.error('[Webhook] Hook failed (non-critical)', {
-        error: error instanceof Error ? error : new Error(String(error)),
-        hookName: 'onPurchaseFailure',
-        userId,
-        operation: 'hook_execution',
-      });
-    }
+  if (billingItem.type === 'StripePayment') {
+    await runHook('onPurchaseFailure', userId, () =>
+      billingItem.onPurchaseFailure?.(userId, metadata)
+    );
   }
 
-  if (
-    billingItem.type === 'StripeSubscription' &&
-    billingItem.onPaymentFailed
-  ) {
-    try {
-      await billingItem.onPaymentFailed(userId, invoice.metadata || {});
-    } catch (error) {
-      // Hook failures are non-critical - payment already failed
-      // Log for manual intervention but don't fail the webhook
-      logger.error('[Webhook] Hook failed (non-critical)', {
-        error: error instanceof Error ? error : new Error(String(error)),
-        hookName: 'onPaymentFailed',
-        userId,
-        operation: 'hook_execution',
-      });
-    }
+  if (billingItem.type === 'StripeSubscription') {
+    await runHook('onPaymentFailed', userId, () =>
+      billingItem.onPaymentFailed?.(userId, metadata)
+    );
   }
 
   logger.warn('[Webhook] Payment failed', {

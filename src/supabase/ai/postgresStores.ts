@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/ai/postgresStores.ts
-
 /**
  * @fileoverview The AI stores on Postgres (Supabase adapter)
  * @description `AIStores` over the `ai_*` tables of `@donotdev/ai/entities` (`AI_STORAGE`), with
@@ -54,6 +52,7 @@ import type {
 } from '../../shared/ai/capabilities/stores.js';
 import { sha256Base64Url } from '../../shared/ai/capabilities/files.js';
 import type { PageRequest } from '../../shared/ai/capabilities/paging.js';
+import { DoNotDevError } from '../../shared/errorHandling.js';
 import type { IdempotencyKeys, IdempotencyScope } from '../../shared/idempotency/index.js';
 import { postgresIdempotencyKeys } from '../../shared/idempotency/postgres.js';
 
@@ -131,6 +130,11 @@ const MessageRowSchema = v.object({
   reply: v.nullable(v.string()),
   rating: v.nullable(v.picklist(CHAT_RATINGS)),
 });
+
+type MessageRow = v.InferOutput<typeof MessageRowSchema>;
+
+/** Messages read per request of a history. */
+const HISTORY_PAGE = 1000;
 
 /** A message of the conversation as `recent` reads it. */
 const RecentRowSchema = v.object({
@@ -251,7 +255,7 @@ function isNotFound(error: { message: string }): boolean {
 
 /** Throws a database error with the operation named (fail loud: the call answers 500). */
 function check<T>(what: string, result: { data: T; error: { message: string } | null }): T {
-  if (result.error) throw new Error(`[ai] ${what} failed: ${result.error.message}`);
+  if (result.error) throw new DoNotDevError(`[ai] ${what} failed: ${result.error.message}`, 'internal');
   return result.data;
 }
 
@@ -404,12 +408,11 @@ export function createPostgresAIStores(admin: SupabaseClient, bot: string): AISt
           .select('id', { count: 'exact', head: true })
           .eq('context_id', contextId)
           .eq('kind', 'route');
-        if (error) throw new Error(`[ai] counting routes failed: ${error.message}`);
+        if (error) throw new DoNotDevError(`[ai] counting routes failed: ${error.message}`, 'internal');
         return count ?? 0;
       },
       async rate(contextId, seq, value, owner) {
         if (!UUID.test(contextId)) return false;
-        // the owner column is an auth user id: any other owner logged no turn
         if (owner !== undefined && !UUID.test(owner)) return false;
         let update = admin
           .from(AI_STORAGE.TURNS)
@@ -422,24 +425,29 @@ export function createPostgresAIStores(admin: SupabaseClient, bot: string): AISt
         return rows?.length === 1;
       },
       async history(sub, limit) {
-        // the owner column is an auth user id: any other sub owns no conversation
         if (!UUID.test(sub)) return [];
         const summaries = await readConversations({ limit, after: null }, sub);
         if (summaries.length === 0) return [];
-        const rows = check(
-          'reading past conversations',
-          await admin
+        const contextIds = summaries.map((c) => c.contextId);
+        const messages: MessageRow[] = [];
+        // why: the data API cuts a response at its own row cap, unknown here: read on until all counted rows are in
+        for (let total = Infinity; messages.length < total; ) {
+          const page = await admin
             .from(AI_STORAGE.TURNS)
-            .select('context_id, seq, at, text, reply, rating')
+            .select('context_id, seq, at, text, reply, rating', { count: 'exact' })
             .eq('bot', bot)
             .eq('created_by_id', sub)
-            .in('context_id', summaries.map((c) => c.contextId))
-            // live turns only: a test turn (null before the column: live) is never History
+            .in('context_id', contextIds)
             .not('test', 'is', true)
             .or('text.not.is.null,reply.not.is.null')
+            .order('context_id', { ascending: true })
             .order('seq', { ascending: true })
-        );
-        const messages = (rows ?? []).map((row) => v.parse(MessageRowSchema, row));
+            .range(messages.length, messages.length + HISTORY_PAGE - 1);
+          const rows = check('reading past conversations', page) ?? [];
+          if (rows.length === 0) break;
+          messages.push(...rows.map((row) => v.parse(MessageRowSchema, row)));
+          total = page.count ?? messages.length;
+        }
         return summaries.map(({ contextId, startedAt, lastAt }) => ({
           contextId,
           startedAt,
@@ -621,7 +629,7 @@ export function createPostgresAIStores(admin: SupabaseClient, bot: string): AISt
           .select('id', { count: 'exact', head: true })
           .eq('bot', bot)
           .eq('report_status', 'open');
-        if (error) throw new Error(`[ai] counting open reports failed: ${error.message}`);
+        if (error) throw new DoNotDevError(`[ai] counting open reports failed: ${error.message}`, 'internal');
         if (count === null) throw new Error('[ai] counting open reports returned no count');
         return count;
       },
@@ -629,14 +637,14 @@ export function createPostgresAIStores(admin: SupabaseClient, bot: string): AISt
     files: {
       async signUpload(path) {
         const { data, error } = await uploads().createSignedUploadUrl(path);
-        if (error) throw new Error(`[ai] signing an upload failed: ${error.message}`);
+        if (error) throw new DoNotDevError(`[ai] signing an upload failed: ${error.message}`, 'internal');
         return data.signedUrl;
       },
       async stat(path) {
         const { data, error } = await uploads().info(path);
         if (error) {
           if (isNotFound(error)) return null;
-          throw new Error(`[ai] reading an upload failed: ${error.message}`);
+          throw new DoNotDevError(`[ai] reading an upload failed: ${error.message}`, 'internal');
         }
         if (typeof data.size !== 'number' || typeof data.contentType !== 'string')
           throw new Error('[ai] reading an upload returned no size or type');
@@ -646,13 +654,13 @@ export function createPostgresAIStores(admin: SupabaseClient, bot: string): AISt
         const { data, error } = await uploads().download(path);
         if (error) {
           if (isNotFound(error)) return null;
-          throw new Error(`[ai] reading an upload failed: ${error.message}`);
+          throw new DoNotDevError(`[ai] reading an upload failed: ${error.message}`, 'internal');
         }
         return sha256Base64Url(new Uint8Array(await data.arrayBuffer()));
       },
       async remove(paths) {
         const { error } = await uploads().remove([...paths]);
-        if (error) throw new Error(`[ai] removing an upload failed: ${error.message}`);
+        if (error) throw new DoNotDevError(`[ai] removing an upload failed: ${error.message}`, 'internal');
       },
     },
     settings: {
@@ -668,8 +676,6 @@ export function createPostgresAIStores(admin: SupabaseClient, bot: string): AISt
       },
       read: readSettings,
       async saveDraft(draft) {
-        // the bot's unique key is an expression index (lower(bot), partial): no ON CONFLICT
-        // target matches it, so update, else insert (a concurrent first save fails loud on it)
         const rows = check(
           'saving the bot draft',
           await admin.from(AI_STORAGE.BOTS).update({ draft }).eq('bot', bot).select('id')

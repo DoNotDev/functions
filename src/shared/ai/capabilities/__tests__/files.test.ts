@@ -1,12 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/__tests__/files.test.ts
-// File arguments (MCP files extension): aiFile accepts the declared types and sizes and marks
-// its JSON Schema (`x-mcp-file`); requestUploads names one path per file under
-// `<folder>/<account>/<uuid>.<ext>` and refuses a guest or two files with one id; takeUploads
-// takes the state back only for this capability, this caller, these ids, their own folder and
-// within the TTL (else request-state-invalid), then checks each stored file's size, type and
-// digest (the field comes back as missing, a file stored otherwise is removed) and hands the
-// handler the stored files.
-
 import * as v from 'valibot';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -107,7 +98,6 @@ describe('aiFile', () => {
     expect(parse({ id: 'a', mimeType: 'image/png', size: 1.5 }).success).toBe(false);
     expect(parse({ id: 'a', mimeType: 'image/png', size: -1 }).success).toBe(false);
     expect(parse({ id: '', mimeType: 'image/png', size: 1 }).success).toBe(false);
-    // a new line in a name would forge a line of the report mail
     expect(parse({ id: 'a', name: 'pic\n.png', mimeType: 'image/png', size: 1 }).success).toBe(false);
     expect(parse({ id: 'a', mimeType: 'image/png', size: 1, digest: { algorithm: 'sha-256', value: 'short' } }).success).toBe(false);
     expect(parse({ id: 'a', mimeType: 'image/png', size: 1, digest: { algorithm: 'md5', value: 'A'.repeat(43) } }).success).toBe(false);
@@ -183,7 +173,6 @@ describe('requestUploads', () => {
     expect(paths[2]).toMatch(UUID_PATH('u1', 'jpg'));
     expect(new Set(paths).size).toBe(3);
     expect(res.uploads[1]).toMatchObject({ headers: { 'Content-Type': 'image/png' }, credentials: 'omit' });
-    // the state names this capability, the caller, the instant and each file's path by id
     expect(decode(res.requestState)).toEqual({
       c: 'problem',
       s: 'u1',
@@ -219,7 +208,6 @@ describe('takeUploads', () => {
           mimeType: 'image/jpeg',
           uploadedAt: NOW.toISOString(),
         },
-        // no name: the id
         photos: [{ private: true, path: path('b'), filename: 'b', size: 20, mimeType: 'image/jpeg', uploadedAt: NOW.toISOString() }],
       },
     });
@@ -256,16 +244,11 @@ describe('takeUploads', () => {
     const real = decode(res.requestState) as { c: string; s: string; t: number; f: Record<string, string> };
     const forge = (f: Record<string, string>) => encode({ ...real, f });
     const uuid = real.f.a!.split('/').pop()!;
-    // a path in another caller's folder, though the state names this caller
     expect(await takeUploads(call, forge({ ...real.f, a: `${FOLDER}/u2/${uuid}` }))).toEqual(invalidState);
-    // another folder
     expect(await takeUploads(call, forge({ ...real.f, a: `other/u1/${uuid}` }))).toEqual(invalidState);
-    // a name that is no generated one (traversal, a file the caller did not upload here)
     expect(await takeUploads(call, forge({ ...real.f, a: `${FOLDER}/u1/../u2/${uuid}` }))).toEqual(invalidState);
     expect(await takeUploads(call, forge({ ...real.f, a: `${FOLDER}/u1/secret.jpg` }))).toEqual(invalidState);
-    // an id the state does not name
     expect(await takeUploads({ ...call, input: { photo: ref('zzz') } }, res.requestState)).toEqual(invalidState);
-    // fewer files in the call than in the state, more files in the call than in the state
     expect(await takeUploads({ ...call, input: { photo: input.photo } }, res.requestState)).toEqual(invalidState);
     expect(await takeUploads({ ...call, input: { ...input, photos: [...input.photos, ref('c')] } }, res.requestState)).toEqual(invalidState);
   });
@@ -319,12 +302,10 @@ describe('takeUploads', () => {
     put(s.stores, res, [withDigest.photo]);
     expect(await takeUploads(s.call, res.requestState)).toHaveProperty('input');
 
-    // same size and type, other bytes
     const path = res.uploads[0]!.url.replace('memory://upload/', '');
     s.stores.fileRows.set(path, { mimeType: 'image/jpeg', bytes: new Uint8Array(4).fill(9) });
     expect(await takeUploads(s.call, res.requestState)).toEqual({ missing: ['photo'] });
 
-    // no digest sent: the store's hash is never asked
     const plain = setup({ input: { photo: ref('a', { size: 4 }) } });
     const sha256 = vi.spyOn(plain.stores.files, 'sha256');
     const sent = await first(plain.call);

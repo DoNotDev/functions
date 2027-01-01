@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/config/secrets.ts
-
 /**
  * @fileoverview Firebase Functions V2 Secrets
  * @description Definition of secrets using the modern defineSecret API

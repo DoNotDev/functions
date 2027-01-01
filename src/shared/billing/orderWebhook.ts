@@ -1,5 +1,3 @@
-// packages/functions/src/shared/billing/orderWebhook.ts
-
 /**
  * @fileoverview StripeOrder webhook handling
  * @description Maps Checkout Session events of one-time, multi-line orders to the
@@ -197,8 +195,6 @@ export async function handleOrderSessionEvent(
   orderItem: StripeOrderBackItem,
   stripe: Stripe
 ): Promise<void> {
-  // API versions are date-prefixed (YYYY-MM-DD.name): compare the dates.
-  // event.api_version is the webhook ENDPOINT's version, not STRIPE_API_VERSION.
   if (
     !apiVersion ||
     apiVersion.slice(0, 10) < MIN_ORDER_API_VERSION.slice(0, 10)

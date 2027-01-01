@@ -9,10 +9,6 @@ import {
   prepareForFirestore,
 } from '../firebase';
 
-// ---------------------------------------------------------------------------
-// createTimestamp
-// ---------------------------------------------------------------------------
-
 describe('createTimestamp', () => {
   it('converts Date to timestamp with correct seconds and nanoseconds', () => {
     const date = new Date('2026-01-15T12:00:00.500Z');
@@ -68,10 +64,6 @@ describe('createTimestamp', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// toTimestamp
-// ---------------------------------------------------------------------------
-
 describe('toTimestamp', () => {
   it('converts ISO string to timestamp', () => {
     const ts = toTimestamp('2026-01-15T12:00:00.000Z');
@@ -101,10 +93,6 @@ describe('toTimestamp', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// toISOString
-// ---------------------------------------------------------------------------
-
 describe('toISOString', () => {
   it('converts timestamp to ISO string', () => {
     const date = new Date('2026-01-15T12:00:00.000Z');
@@ -113,10 +101,6 @@ describe('toISOString', () => {
     expect(toISOString(ts)).toBe('2026-01-15T12:00:00.000Z');
   });
 });
-
-// ---------------------------------------------------------------------------
-// isTimestamp
-// ---------------------------------------------------------------------------
 
 describe('isTimestamp', () => {
   it('returns true for valid timestamp object', () => {
@@ -145,10 +129,6 @@ describe('isTimestamp', () => {
     expect(isTimestamp(12345)).toBe(false);
   });
 });
-
-// ---------------------------------------------------------------------------
-// transformFirestoreData
-// ---------------------------------------------------------------------------
 
 describe('transformFirestoreData', () => {
   it('returns falsy values unchanged', () => {
@@ -219,10 +199,6 @@ describe('transformFirestoreData', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// prepareForFirestore
-// ---------------------------------------------------------------------------
-
 describe('prepareForFirestore', () => {
   it('returns falsy values unchanged', () => {
     expect(prepareForFirestore(null)).toBe(null);
@@ -239,14 +215,12 @@ describe('prepareForFirestore', () => {
     expect(result.name).toBe('test');
   });
 
-  it('converts root-level Date to empty object (Date is object, enters object branch)', () => {
-    // Note: Date is typeof 'object', so it enters the object iteration branch
-    // before reaching the root-level Date check. This is a known source quirk.
+  it('converts a root-level Date to its ISO string', () => {
     const date = new Date('2026-01-15T12:00:00.000Z');
 
     const result = prepareForFirestore(date);
 
-    expect(result).toEqual({});
+    expect(result).toBe('2026-01-15T12:00:00.000Z');
   });
 
   it('removes specified fields', () => {

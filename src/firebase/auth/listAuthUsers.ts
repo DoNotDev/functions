@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/auth/listAuthUsers.ts
-
 /**
  * @fileoverview List auth users Firebase function
  * @description Admin-only Firebase callable listing every auth account (email,
@@ -97,7 +95,7 @@ async function listAuthUsersLogic(
  */
 export const listAuthUsers = (
   // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: same signature as the sibling auth factories (accepts schemas of any output type)
-  customSchema?: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>
+  customSchema?: v.BaseSchema<unknown, ListAuthUsersRequest, v.BaseIssue<unknown>>
 ): CallableFunction<ListAuthUsersRequest, Promise<ListAuthUsersResponse>> => {
   const schema = customSchema || listAuthUsersSchema;
   return createBaseFunction(

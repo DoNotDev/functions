@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/builtins/problem.ts
-
 /**
  * @fileoverview The `problem` built-in: reporting a problem with something bought from the app
  * @description A write (idempotency key) about one purchase, asked in the chat as one form (`form`),
@@ -30,12 +28,12 @@ import * as v from 'valibot';
 import { AI_LINKS_MARKER, AI_PROBLEM_PHOTOS, AI_REQUIRED_WHEN_MARKER, AI_STORAGE, AI_WHEN_MARKER } from '@donotdev/core/server';
 import type { CapabilityCaller, CapabilityResult, When } from '@donotdev/core/server';
 
-import { defineCapability, NAME_PATTERN } from '../capabilities/define.js';
-import { aiFile } from '../capabilities/files.js';
-import type { Capability, CapabilityAsks, CapabilityContext } from '../capabilities/define.js';
 import { fieldError, RECEIVED, ReceivedOutputSchema, REPORT_WRITE } from './common.js';
 import { fileReport, ReportTextSchema } from './reportReply.js';
 import type { ReportMail } from './reportReply.js';
+import type { Capability, CapabilityAsks, CapabilityContext } from '../capabilities/define.js';
+import { defineCapability, NAME_PATTERN } from '../capabilities/define.js';
+import { aiFile } from '../capabilities/files.js';
 
 /** One purchase the caller may report on: the id the app knows it by, and its title. */
 export interface ProblemChoice {
@@ -197,7 +195,6 @@ export function problem<P = unknown>(o: ProblemOptions<P>): Capability<P> {
   if (names.length === 0) throw new Error('problem: reasons is empty');
   for (const name of names)
     if (!NAME_PATTERN.test(name)) throw new Error(`problem: reason "${name}" must match ${NAME_PATTERN}`);
-  // the fields are in the order they are asked: what it is about, why, which items, the photos, the words
   const about = { purchase: v.optional(Id) };
   const why = {
     reason: v.picklist(names),
@@ -211,7 +208,7 @@ export function problem<P = unknown>(o: ProblemOptions<P>): Capability<P> {
     orderNumber: v.optional(v.pipe(Id, v.metadata({ format: orderNumberFormat ?? '' }))),
     email: v.optional(v.pipe(v.string(), v.trim(), v.email(), v.maxLength(320))),
   };
-  const inputSchema = v.object({ ...about, ...guest, ...why, photos, ...words });
+  const _inputSchema = v.object({ ...about, ...guest, ...why, photos, ...words });
   return defineCapability({
     framework: true,
     name: 'problem',
@@ -222,7 +219,7 @@ export function problem<P = unknown>(o: ProblemOptions<P>): Capability<P> {
       ? v.object({ ...about, ...guest, ...why, ...words })
       : o.photos
         ? v.object({ ...about, ...why, photos, ...words })
-        : v.object({ ...about, ...why, ...words })) as unknown as typeof inputSchema,
+        : v.object({ ...about, ...why, ...words })) as unknown as typeof _inputSchema,
     ...(o.photos ? { files: AI_STORAGE.REPORTS } : {}),
     outputSchema: ReceivedOutputSchema,
     annotations: REPORT_WRITE,
@@ -244,7 +241,6 @@ export function problem<P = unknown>(o: ProblemOptions<P>): Capability<P> {
             email: { type: 'string', format: 'email', title: title('email') },
           });
         const purchase = await findGuestOrder(input.orderNumber, input.email, ctx.platform);
-        // same answer matched or not: only a match is filed
         if (purchase !== null)
           await fileReport(ctx, o.notify, {
             kind: 'problem',
@@ -267,7 +263,6 @@ export function problem<P = unknown>(o: ProblemOptions<P>): Capability<P> {
             oneOf: choices.map(pickable),
           },
         });
-      // ownership: the answer must be one of THIS caller's purchases, whatever the client sent
       const chosen = choices.find((c) => c.value === input.purchase);
       if (!chosen) return fieldError('purchase', ctx.t('capability.problem.unknown'));
       const items = (input.items ?? []).map((id) => chosen.items?.find((item) => item.value === id)?.title);

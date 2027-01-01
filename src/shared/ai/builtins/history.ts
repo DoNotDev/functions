@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/builtins/history.ts
-
 /**
  * @fileoverview The `history` built-in: the caller's own past conversations
  * @description Read-only: the contexts of the caller's account (`sub`), newest first, at most
@@ -7,7 +5,7 @@
  * answered, the turn's number and the visitor's rating of it: History shows and changes them
  * through `rate` in that context). Never another account's: the store filters on the caller's `sub`. A guest has no
  * account, so no past conversation. The bot's settings may purge old turns (`retentionDays`).
- * The widget's own call (`widget`), offered on `button` only: never in MCP, `describe` or OpenAPI.
+ * The widget's own call (`widget`), started by `button` only: never in MCP, `describe` or OpenAPI.
  *
  * @version 0.1.0
  * @since 0.5.0
@@ -19,9 +17,9 @@ import * as v from 'valibot';
 import { CHAT_RATINGS } from '@donotdev/core/server';
 import type { When } from '@donotdev/core/server';
 
+import { IsoDateTime, READ_ONLY } from './common.js';
 import { defineCapability } from '../capabilities/define.js';
 import type { Capability } from '../capabilities/define.js';
-import { IsoDateTime, READ_ONLY } from './common.js';
 
 /** Most conversations `history` lists. */
 export const HISTORY_MAX = 50;
@@ -37,7 +35,7 @@ export function history<P = unknown>(o: { when?: When } = {}): Capability<P> {
     framework: true,
     name: 'history',
     widget: true,
-    offeredOn: ['button'],
+    startedBy: ['button'],
     when: o.when,
     inputSchema: v.object({}),
     outputSchema: v.object({

@@ -84,7 +84,7 @@ describe('createDeleteAccount', () => {
     const { ctx, deleteUser } = setup();
     const handler = createDeleteAccount({
       beforeDelete: async () => {
-        // eslint-disable-next-line @typescript-eslint/only-throw-error -- why: PostgREST rejects with plain objects
+         
         throw { message: 'open_orders', code: 'P0001', details: null };
       },
     }) as unknown as Handler;

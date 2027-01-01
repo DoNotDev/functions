@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/oauth/getConnections.ts
-
 /**
  * @fileoverview Get OAuth connections Firebase function
  * @description Firebase callable function for retrieving user OAuth connections
@@ -9,11 +7,12 @@
  * @author AMBROISE PARK Consulting
  */
 
-import { onCall, HttpsError } from 'firebase-functions/v2/https';
+import { onCall } from 'firebase-functions/v2/https';
 
 import type { OAuthPurpose } from '@donotdev/core/server';
 import { getFirebaseAdminFirestore } from '@donotdev/firebase/server';
 
+import { callableError } from './callableError.js';
 import { assertAuthenticated } from '../../shared/utils/internal/auth.js';
 
 /**
@@ -25,29 +24,24 @@ import { assertAuthenticated } from '../../shared/utils/internal/auth.js';
  */
 export const getConnections = onCall<{ purpose?: OAuthPurpose }>(
   async (request) => {
-    // Verify authentication
     const uid = assertAuthenticated(request.auth?.uid);
 
     const { purpose } = request.data || {};
 
     try {
-      // Query Firestore for user's connections
       const connectionsRef = getFirebaseAdminFirestore()
         .collection('oauth_connections')
         .where('userId', '==', uid);
 
-      // Apply purpose filter if provided
       const query = purpose
         ? connectionsRef.where('purpose', '==', purpose)
         : connectionsRef;
 
       const snapshot = await query.get();
 
-      // Format connections
       const connections = snapshot.docs.map((doc) => {
         const data = doc.data();
 
-        // Check if the token is expired
         const isExpired = data.credentials?.expiresAt
           ? data.credentials.expiresAt < Math.floor(Date.now() / 1000)
           : false;
@@ -67,7 +61,6 @@ export const getConnections = onCall<{ purpose?: OAuthPurpose }>(
           lastUsed: data.lastUsed?.toDate?.()
             ? data.lastUsed.toDate().toISOString()
             : data.lastUsed,
-          // Only expose connection status, not raw tokens — credentials stay server-side
           hasCredentials: !isExpired && !!data.credentials,
           profile: data.profile,
         };
@@ -76,10 +69,7 @@ export const getConnections = onCall<{ purpose?: OAuthPurpose }>(
       return { connections };
     } catch (error) {
       console.error('Error getting OAuth connections:', error);
-      throw new HttpsError(
-        'internal',
-        error instanceof Error ? error.message : 'Failed to get connections'
-      );
+      throw callableError(error, 'Failed to get connections');
     }
   }
 );

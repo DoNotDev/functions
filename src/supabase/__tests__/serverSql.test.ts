@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/__tests__/serverSql.test.ts
-
 /**
  * @fileoverview Tests for the composed server SQL (`@donotdev/functions/supabase/sql`)
  * @description The script `dn deploy` applies holds every SQL object the functions call by RPC
@@ -17,7 +15,6 @@ import { describe, expect, it } from 'vitest';
 
 import { WEBHOOK_EVENTS_SQL as WEBHOOK_FROM_STORE } from '../../shared/billing/supabaseIdempotency.js';
 import { IDEMPOTENCY_SQL as IDEMPOTENCY_FROM_STORE } from '../../shared/idempotency/postgres.js';
-import { RATE_LIMIT_CHECK_SQL as RATE_LIMIT_FROM_LIMITER } from '../utils/rateLimiter.js';
 import {
   CLEANUP_JOBS_SQL,
   CRUD_BULK_SQL,
@@ -27,6 +24,7 @@ import {
   SUPABASE_SERVER_SQL,
   WEBHOOK_EVENTS_SQL,
 } from '../sql.js';
+import { RATE_LIMIT_CHECK_SQL as RATE_LIMIT_FROM_LIMITER } from '../utils/rateLimiter.js';
 
 const source = (relative: string): string =>
   readFileSync(fileURLToPath(new URL(relative, import.meta.url)), 'utf8');

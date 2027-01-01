@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/oauth/refreshToken.ts
-
 /**
  * @fileoverview OAuth token refresh Firebase function
  * @description Factory for the Firebase callable that refreshes OAuth tokens,
@@ -23,8 +21,10 @@ import {
   FieldValue,
 } from '@donotdev/firebase/server';
 
-import { assertAuthenticated } from '../../shared/utils/internal/auth.js';
+import { callableError } from './callableError.js';
 import { defineOAuthProviderSecrets } from './providerSecrets.js';
+import { parseTokenResponse } from '../../shared/oauth/tokenResponse.js';
+import { assertAuthenticated } from '../../shared/utils/internal/auth.js';
 
 /**
  * Create the callable that refreshes an OAuth token.
@@ -65,14 +65,14 @@ export function createRefreshToken(
 }
 
 /**
- * Refresh an OAuth token (enabled providers only).
+ * Refresh an OAuth token (enabled providers only) and store it on the caller's connection
+ * holding the sent refresh token: a user may have one connection per purpose.
  */
 async function refreshTokenHandler(
   authUid: string | undefined,
   data: OAuthRefreshRequest,
   allowed: ReadonlySet<string>
 ) {
-  // Verify authentication
   const uid = assertAuthenticated(authUid);
 
   const { provider, refreshToken: refreshTokenValue, redirectUri } = data;
@@ -85,7 +85,6 @@ async function refreshTokenHandler(
   }
 
   try {
-    // Get provider endpoints
     const endpoints = OAUTH_PARTNERS[provider];
     if (!endpoints?.endpoints?.tokenUrl) {
       throw new HttpsError(
@@ -94,7 +93,6 @@ async function refreshTokenHandler(
       );
     }
 
-    // Get client credentials: {PROVIDER}_CLIENT_ID, {PROVIDER}_CLIENT_SECRET
     const upper = provider.toUpperCase();
     const clientId = process.env[`${upper}_CLIENT_ID`];
     const clientSecret = process.env[`${upper}_CLIENT_SECRET`];
@@ -106,7 +104,19 @@ async function refreshTokenHandler(
       );
     }
 
-    // Refresh the token
+    const snapshot = await getFirebaseAdminFirestore()
+      .collection('oauth_connections')
+      .where('userId', '==', uid)
+      .where('provider', '==', provider)
+      .get();
+    const connection = snapshot.docs.find(
+      (doc) => doc.data().credentials?.refreshToken === refreshTokenValue
+    );
+    if (!connection) {
+      throw new HttpsError('not-found', 'OAuth connection not found');
+    }
+    const { credentials } = connection.data();
+
     const response = await fetch(endpoints.endpoints.tokenUrl, {
       method: 'POST',
       headers: {
@@ -130,65 +140,32 @@ async function refreshTokenHandler(
       );
     }
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: untrusted OAuth token response; needs a valibot schema (strict vs loose expires_in is an open owner decision)
-    const tokenData = (await response.json()) as any;
+    const tokenData = parseTokenResponse(await response.json());
 
-    // Update the connection in Firestore
-    const connectionRef = getFirebaseAdminFirestore()
-      .collection('oauth_connections')
-      .where('userId', '==', uid)
-      .where('provider', '==', provider);
-
-    const snapshot = await connectionRef.get();
-
-    if (!snapshot.empty) {
-      const connectionDoc = snapshot.docs[0];
-      if (!connectionDoc) {
-        throw new HttpsError(
-          'not-found',
-          'OAuth connection document not found'
-        );
-      }
-
-      const connectionData = connectionDoc.data();
-      if (!connectionData) {
-        throw new HttpsError('internal', 'OAuth connection data is invalid');
-      }
-
-      const updatedCredentials = {
-        ...connectionData.credentials,
+    const expiresAt = tokenData.expires_in
+      ? Math.floor(Date.now() / 1000) + tokenData.expires_in
+      : null;
+    await connection.ref.update({
+      credentials: {
+        ...credentials,
         accessToken: tokenData.access_token,
-        expiresAt: tokenData.expires_in
-          ? Math.floor(Date.now() / 1000) + tokenData.expires_in
-          : connectionData.credentials.expiresAt,
-        refreshToken:
-          tokenData.refresh_token || connectionData.credentials.refreshToken,
-      };
+        expiresAt: expiresAt ?? credentials.expiresAt,
+        refreshToken: tokenData.refresh_token || credentials.refreshToken,
+      },
+      updatedAt: FieldValue.serverTimestamp(),
+    });
 
-      await connectionDoc.ref.update({
-        credentials: updatedCredentials,
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-
-      return {
-        success: true,
-        credentials: {
-          accessToken: tokenData.access_token,
-          refreshToken: tokenData.refresh_token,
-          expiresAt: tokenData.expires_in
-            ? Math.floor(Date.now() / 1000) + tokenData.expires_in
-            : null,
-          scope: tokenData.scope ? tokenData.scope.split(' ') : [],
-        },
-      };
-    } else {
-      throw new HttpsError('not-found', 'OAuth connection not found');
-    }
+    return {
+      success: true,
+      credentials: {
+        accessToken: tokenData.access_token,
+        refreshToken: tokenData.refresh_token,
+        expiresAt,
+        scope: tokenData.scope ? tokenData.scope.split(' ') : [],
+      },
+    };
   } catch (error) {
     console.error(`OAuth token refresh error for ${provider}:`, error);
-    throw new HttpsError(
-      'internal',
-      error instanceof Error ? error.message : 'Failed to refresh token'
-    );
+    throw callableError(error, 'Failed to refresh token');
   }
 }

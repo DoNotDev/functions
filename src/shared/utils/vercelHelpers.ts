@@ -1,5 +1,3 @@
-// packages/functions/src/shared/utils/vercelHelpers.ts
-
 /**
  * @fileoverview DRY helpers for Vercel API functions with schema validation
  * @description Provides reusable patterns for Vercel API routes

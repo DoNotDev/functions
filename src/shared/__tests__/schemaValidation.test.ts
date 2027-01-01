@@ -50,7 +50,6 @@ describe('validateRequestData', () => {
       name: v.pipe(v.string(), v.minLength(5)),
     });
 
-    // Passes default but fails custom
     const result = validateRequestData(
       { name: 'Al' },
       TestSchema,

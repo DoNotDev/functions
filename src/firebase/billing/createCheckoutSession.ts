@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/billing/createCheckoutSession.ts
-
 /**
  * @fileoverview Create checkout session Firebase function
  * @description Firebase callable function for creating Stripe checkout sessions.
@@ -21,15 +19,16 @@ import type {
   StripeBackConfig,
 } from '@donotdev/core/server';
 import { CreateCheckoutSessionRequestSchema } from '@donotdev/core/server';
-import { getFirebaseAdminAuth } from '@donotdev/firebase/server';
 
-import { assertCheckoutSessionMetadata } from '../../shared/billing/checkoutValidation.js';
+import { assertCheckoutRedirects, assertCheckoutSessionMetadata } from '../../shared/billing/checkoutValidation.js';
 import { createCheckoutAlgorithm } from '../../shared/billing/createCheckout.js';
 import type { StripeSessionProvider } from '../../shared/billing/createCheckout.js';
-import { initStripe, stripe, validateStripeEnvironment } from '../../shared/billing/stripeClient.js';
+import { initStripe, validateStripeEnvironment } from '../../shared/billing/stripeClient.js';
+import { stripeSessionProvider } from '../../shared/billing/stripeSessionProvider.js';
 import { createBaseFunction } from '../baseFunction.js';
 import { STRIPE_CONFIG } from '../config/constants.js';
 import { stripeSecretKey } from '../config/secrets.js';
+import { firebaseAuthProvider } from '../helpers/authProvider.js';
 
 /** Stripe options plus the secrets this function reads (bound at deploy). */
 const CHECKOUT_CONFIG = { ...STRIPE_CONFIG, secrets: [stripeSecretKey] };
@@ -46,13 +45,13 @@ async function createCheckoutSessionLogic(
   },
   billingConfig: StripeBackConfig
 ) {
-  // Initialize Stripe with Firebase secret
+  assertCheckoutRedirects(data);
   initStripe(stripeSecretKey.value());
   validateStripeEnvironment();
 
   const stripeProvider: StripeSessionProvider = {
+    ...stripeSessionProvider,
     async createStripeSession(params) {
-      // 0.1.x Firebase sessions carry firebaseUid alongside userId
       /** @grill-refuted Firebase-only by design (0.1.x parity); nothing reads firebaseUid, userId is the cross-provider key. */
       const firebaseUid = context.uid;
       const sessionParams: Stripe.Checkout.SessionCreateParams = {
@@ -66,29 +65,15 @@ async function createCheckoutSessionLogic(
         }),
       };
       assertCheckoutSessionMetadata(sessionParams);
-      const session = await stripe.checkout.sessions.create(sessionParams);
-      return { id: session.id, url: session.url };
-    },
-    async retrieveTaxRate(id) {
-      const rate = await stripe.taxRates.retrieve(id);
-      return { id: rate.id, inclusive: rate.inclusive };
+      return stripeSessionProvider.createStripeSession(sessionParams);
     },
   };
 
-  // Create auth provider
-  const authProvider = {
-    async getUser(userId: string) {
-      const user = await getFirebaseAdminAuth().getUser(userId);
-      return { customClaims: user.customClaims };
-    },
-  };
-
-  // userId comes from the authenticated context, never from the client
   return createCheckoutAlgorithm(
     data,
     context.uid,
     stripeProvider,
-    authProvider,
+    firebaseAuthProvider,
     billingConfig
   );
 }

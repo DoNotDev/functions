@@ -1,5 +1,3 @@
-// packages/functions/src/shared/idempotency/firestore.ts
-
 /**
  * @fileoverview Idempotency keys on Firestore (Firebase, Vercel)
  * @description One document per key in the `idempotency` collection, each step one transaction
@@ -15,9 +13,9 @@
 
 import * as v from 'valibot';
 
-import { RESERVATION_LEASE_MS } from '../billing/idempotencyContract.js';
 import { sha256Hex } from './fingerprint.js';
 import type { IdempotencyKeys, IdempotencyScope } from './index.js';
+import { RESERVATION_LEASE_MS } from '../billing/idempotencyContract.js';
 
 /** Firestore collection of the keys. */
 const COLLECTION = 'idempotency';

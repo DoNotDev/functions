@@ -151,9 +151,14 @@ export const createCheckout = onCall(STRIPE_CONFIG, async (request) => {
 
 ```typescript
 // functions/src/shared/billing/createCheckout.ts
-// (request, userId, provider, authProvider, config); the 0.1.x shape
-// (request, provider, authProvider, config) with request.userId still works.
-export async function createCheckoutAlgorithm(...args) {
+// userId comes from the verified auth context, never from the request.
+export async function createCheckoutAlgorithm(
+  request,
+  userId,
+  stripeProvider,
+  authProvider,
+  billingConfig
+) {
   // Billing logic shared by Firebase, Supabase and Vercel.
   // Platform-specific operations go through the provider interfaces.
 }
@@ -320,11 +325,8 @@ const refreshSubscription = httpsCallable(
   'refreshSubscriptionStatus'
 );
 
-const result = await refreshSubscription({
-  userId: user.uid,
-});
-
-console.log(result.data.subscription); // Updated subscription data
+const { data } = await refreshSubscription();
+// { success, userId, status, currentPeriodEnd, cancelAtPeriodEnd }
 ```
 
 ### Vercel API Routes
@@ -369,12 +371,10 @@ const response = await fetch('/api/auth/refresh-subscription', {
     'Content-Type': 'application/json',
     Authorization: `Bearer ${await user.getIdToken()}`,
   },
-  body: JSON.stringify({
-    userId: user.uid,
-  }),
+  body: '{}',
 });
 
-const { subscription } = await response.json();
+const { status, currentPeriodEnd, cancelAtPeriodEnd } = await response.json();
 ```
 
 ## 🎯 Subscription Management

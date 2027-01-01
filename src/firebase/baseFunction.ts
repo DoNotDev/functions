@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/baseFunction.ts
-
 /**
  * @fileoverview Base Firebase function that handles all common concerns
  * @description Rate limiting, monitoring, authentication, validation - all in one place
@@ -19,16 +17,17 @@ import type {
 import * as v from 'valibot';
 
 import type { SecurityContext } from '@donotdev/core';
-import { guestCaller, hasRoleAccess } from '@donotdev/core/server';
+import {
+  guestCaller,
+  hasRoleAccess,
+  USER_ROLES,
+} from '@donotdev/core/server';
 import type { Caller, ErrorCode, UserRole } from '@donotdev/core/server';
 
-import { FUNCTION_CONFIG } from './config/constants.js';
 import { handleError, DoNotDevError } from '../shared/errorHandling.js';
-import { effectiveTier, getUserRole } from '../shared/utils.js';
 import { assertAuthenticated } from '../shared/utils/internal/auth.js';
+import { effectiveTier, getUserRole } from '../shared/utils.js';
 
-// Optional monitoring imports - only used when enabled
-// Lazy loaded to avoid unnecessary Firestore operations
 let checkRateLimitWithFirestore:
   | typeof import('../shared/utils/internal/rateLimiter.js').checkRateLimitWithFirestore
   | null = null;
@@ -83,7 +82,6 @@ function getClientIp(request: CallableRequest<unknown>): string {
     const raw = Array.isArray(forwardedFor)
       ? forwardedFor.join(',')
       : forwardedFor;
-    // Split and take the RIGHTMOST entry (last untrusted / first-to-be-trusted)
     const ips = raw
       .split(',')
       .map((s) => s.trim())
@@ -93,7 +91,6 @@ function getClientIp(request: CallableRequest<unknown>): string {
     }
   }
 
-  // Fallback to raw socket IP (not proxied)
   const rawIp =
     request.rawRequest.ip || request.rawRequest.socket?.remoteAddress;
   return rawIp || 'unknown';
@@ -144,7 +141,6 @@ export function callerOfAuth(
  * @author AMBROISE PARK Consulting
  */
 export function createBaseFunction<TRequest, TResponse>(
-  // W16: Typed as CallableOptions instead of `any`.
   config: CallableOptions,
   schema: v.BaseSchema<unknown, TRequest, v.BaseIssue<unknown>>,
   operation: string,
@@ -160,7 +156,6 @@ export function createBaseFunction<TRequest, TResponse>(
   requiredRole: UserRole = 'user',
   security?: SecurityContext
 ) {
-  // Validate schema at function creation time (framework-level robustness)
   if (!schema) {
     const error = new Error(
       `Schema is undefined for ${operation}. Ensure the schema is properly imported and exported.`
@@ -178,7 +173,6 @@ export function createBaseFunction<TRequest, TResponse>(
     throw error;
   }
 
-  // Validate schema is a valid Valibot schema
   if (typeof schema !== 'object' || schema === null) {
     const error = new Error(
       `Invalid schema type for ${operation}. Expected Valibot schema object, got ${typeof schema}.`
@@ -195,26 +189,13 @@ export function createBaseFunction<TRequest, TResponse>(
     config,
     async (request: CallableRequest<TRequest>) => {
       try {
-        // Log incoming request for debugging
         logger.info(`[${operation}] Request received`, {
           hasAuth: !!request.auth,
           userId: request.auth?.uid || 'anonymous',
           hasData: request.data !== undefined && request.data !== null,
           dataKeys: request.data ? Object.keys(request.data) : [],
-          // G73: Wrap in try-catch to avoid broken mid-JSON output on circular refs
-          dataPreview: (() => {
-            if (!request.data) return 'null';
-            try {
-              const json = JSON.stringify(request.data);
-              return json.length > 200 ? json.substring(0, 200) + '...' : json;
-            } catch {
-              return '[unserializable]';
-            }
-          })(),
         });
 
-        // App Check monitoring (logs missing tokens for visibility)
-        // Actual enforcement is via enforceAppCheck in config
         if (!request.app) {
           logger.warn(`[AppCheck] Missing token for ${operation}`, {
             hasAuth: !!request.auth,
@@ -222,15 +203,12 @@ export function createBaseFunction<TRequest, TResponse>(
           });
         }
 
-        // Schema should already be validated at function creation time
-        // This is a defensive check in case schema becomes undefined at runtime (shouldn't happen)
         if (!schema) {
           logger.error(
             `[${operation}] Schema became undefined at runtime (this should not happen)`,
             {
               operation,
               schemaType: typeof schema,
-              requestData: request.data,
             }
           );
           throw new Error(
@@ -238,8 +216,6 @@ export function createBaseFunction<TRequest, TResponse>(
           );
         }
 
-        // Normalize undefined/null to empty object for validation
-        // This allows callable functions with no parameters to work correctly
         const requestData = request.data ?? {};
 
         let validatedData: TRequest;
@@ -247,55 +223,46 @@ export function createBaseFunction<TRequest, TResponse>(
           validatedData = v.parse(schema, requestData);
         } catch (parseError) {
           logger.error(`Schema validation failed for ${operation}`, {
-            error:
-              parseError instanceof Error
-                ? parseError.message
-                : String(parseError),
-            data: request.data,
+            fields: v.isValiError(parseError)
+              ? parseError.issues.map((issue) => v.getDotPath(issue) ?? issue.type)
+              : [],
           });
           throw parseError;
         }
 
-        // Get user role from auth context
         const userRole = getUserRole(request.auth);
         let uid: string;
 
-        // Role-based access control
-        if (requiredRole === 'guest') {
-          // Guest access: no authentication required
-          // Use 'guest' as UID for unauthenticated users
+        const isGuestAllowed = hasRoleAccess(USER_ROLES.GUEST, requiredRole);
+        if (isGuestAllowed) {
           uid = request.auth?.uid || 'guest';
         } else {
-          // Non-guest access: require authentication
           uid = assertAuthenticated(request.auth?.uid);
 
-          // Verify user has required role level
           if (!hasRoleAccess(userRole, requiredRole)) {
             logger.warn(`Insufficient role for ${operation}`, {
               userId: uid,
               userRole,
               requiredRole,
             });
-            throw new Error(
-              `Access denied. Required role: ${requiredRole}, your role: ${userRole}`
+            throw new DoNotDevError(
+              `Access denied. Required role: ${requiredRole}, your role: ${userRole}`,
+              'permission-denied'
             );
           }
         }
 
-        // Rate limiting (on by default, set DISABLE_RATE_LIMITING=true to opt out)
         if (process.env.DISABLE_RATE_LIMITING !== 'true') {
           const {
             checkRateLimitWithFirestore: checkLimit,
             DEFAULT_RATE_LIMITS: limits,
           } = await loadRateLimiter();
 
-          // Use IP-based key for guest operations, UID-based for authenticated
           const rateLimitIdentifier =
-            requiredRole === 'guest' && uid === 'guest'
+            isGuestAllowed && uid === 'guest'
               ? `ip_${getClientIp(request)}`
               : `uid_${uid}`;
           const rateLimitKey = `${operation}_${rateLimitIdentifier}`;
-          // G52: Guard against prototype pollution — only allow own properties on limits
           const rateLimitConfig = Object.hasOwn(limits!, operation)
             ? limits![operation as keyof typeof limits]
             : limits!.api;
@@ -315,13 +282,13 @@ export function createBaseFunction<TRequest, TResponse>(
               userId: uid,
               metadata: { operation, remaining: 0 },
             });
-            throw new Error(
-              `Rate limit exceeded. Try again in ${rateLimitResult.blockRemainingSeconds} seconds.`
+            throw new DoNotDevError(
+              `Rate limit exceeded. Try again in ${rateLimitResult.blockRemainingSeconds} seconds.`,
+              'rate-limit-exceeded'
             );
           }
         }
 
-        // Call user's business logic
         const result = await businessLogic(validatedData, {
           uid,
           userRole,
@@ -329,7 +296,6 @@ export function createBaseFunction<TRequest, TResponse>(
           request,
         });
 
-        // Record metrics (only if enabled via ENABLE_METRICS env var)
         if (process.env.ENABLE_METRICS === 'true') {
           const recordMetrics = await loadMonitoring();
           await recordMetrics!({
@@ -346,7 +312,6 @@ export function createBaseFunction<TRequest, TResponse>(
 
         return result;
       } catch (error) {
-        // Record error metrics (only if enabled)
         if (process.env.ENABLE_METRICS === 'true') {
           const recordMetrics = await loadMonitoring();
           await recordMetrics!({

@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/crud/get.ts
-
 /**
  * @fileoverview Generic function to retrieve a single entity.
  * @description Provides a reusable implementation for retrieving documents from Firestore with visibility filtering.
@@ -58,28 +56,21 @@ export function getEntityLogicFactory(
     const { id } = data;
     const { caller } = context;
 
-    // Get the document reference
     const db = getFirebaseAdminFirestore();
     const docRef = db.collection(collection).doc(id);
 
-    // Retrieve the document
     const doc = await docRef.get();
 
-    // Check if the document exists
     if (!doc.exists) {
       throw new DoNotDevError('Entity not found', 'not-found');
     }
 
     const rawData = doc.data() || {};
 
-    // The read rule (core/schemas crud/read): owners read theirs; below admin, no hidden
-    // status (not-found otherwise). The admin SDK skips the database rules: the only check.
     assertCanRead(descriptor, { caller, row: transformFirestoreData(rawData), at: new Date() });
 
-    // The fields whose visibility admits the caller on this row
     const filteredData = filterVisibleFields(rawData, documentSchema, caller);
 
-    // Transform the document data back to the application format
     return transformFirestoreData({
       id: doc.id,
       ...filteredData,
@@ -99,14 +90,11 @@ export function getEntityLogicFactory(
  */
 export const getEntity = (
   collection: string,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  documentSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
+  documentSchema: v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>>,
   requiredRole: UserRole,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  customSchema?: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
+  customSchema?: v.BaseSchema<unknown, GetEntityRequest, v.BaseIssue<unknown>>,
   entity?: Entity
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-): CallableFunction<GetEntityRequest, Promise<any>> => {
+): CallableFunction<GetEntityRequest, Promise<unknown>> => {
   const requestSchema =
     customSchema ||
     v.object({

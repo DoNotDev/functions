@@ -1,5 +1,3 @@
-// packages/functions/src/shared/email/resendProvider.ts
-
 /**
  * @fileoverview Resend Email Provider
  * @description Zero-dependency Resend implementation using raw fetch.

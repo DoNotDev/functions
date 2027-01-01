@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/sql.ts
-
 /**
  * @fileoverview The server SQL of the Supabase functions, composed
  * @description Subpath `@donotdev/functions/supabase/sql`: every SQL object the functions call
@@ -18,8 +16,8 @@ import { CRUD_BULK_SQL } from './crud/bulkSql.js';
 import { CLEANUP_JOBS_SQL } from './utils/cleanupJobsSql.js';
 import { OPERATION_METRICS_SQL } from './utils/operationMetricsSql.js';
 import { RATE_LIMIT_CHECK_SQL } from './utils/rateLimitSql.js';
-import { IDEMPOTENCY_SQL } from '../shared/idempotency/sql.js';
 import { WEBHOOK_EVENTS_SQL } from '../shared/billing/webhookEventsSql.js';
+import { IDEMPOTENCY_SQL } from '../shared/idempotency/sql.js';
 
 export {
   CLEANUP_JOBS_SQL,

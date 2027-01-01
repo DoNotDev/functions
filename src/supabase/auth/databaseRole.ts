@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/auth/databaseRole.ts
-
 /**
  * @fileoverview Acting as a user who has no session here
  * @description {@link callerById}: an approved AI task's requester, an MCP agent's user, read

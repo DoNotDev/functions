@@ -1,8 +1,3 @@
-// packages/functions/src/shared/ai/builtins/__tests__/answer.test.ts
-// answer: the app's passages for this caller; no passage → contact without a model call; the
-// Jev check below the threshold → contact, the refused reply never shown; a passed reply comes
-// with the passages' links. Text replies: one rendered text each, small talk of the chat only.
-
 import { describe, expect, it, vi } from 'vitest';
 
 import { AI_ROUTE } from '@donotdev/core/server';
@@ -66,8 +61,8 @@ describe('answer built-in', () => {
 
   it('offered everywhere, or where the app says (a public MCP keeps paid calls out)', () => {
     const options = { retrieve: async () => [], llm: async () => ({ text: '' }), model: 'claude-test' };
-    expect(answer(options).spec.offeredOn).toEqual(['chat', 'button', 'api', 'mcp']);
-    expect(answer({ ...options, offeredOn: ['chat', 'button'] }).spec.offeredOn).toEqual(['chat', 'button']);
+    expect(answer(options).spec.startedBy).toEqual(['text', 'button', 'call']);
+    expect(answer({ ...options, startedBy: ['text', 'button'] }).spec.startedBy).toEqual(['text', 'button']);
   });
 
   it("is priced like route (a model and a Jev call), the app's limits win", () => {
@@ -93,13 +88,13 @@ describe('text replies', () => {
     const replies = [greeting(), goodbye(), thanks(), joke()];
     const h = harness(replies);
     const texts = await createTexts('en', 'en', { framework: frameworkTexts });
-    expect(describeTools(h.ai, null, texts, 'api')).toEqual([]);
-    expect(describeTools(h.ai, null, texts, 'mcp')).toEqual([]);
+    expect(describeTools(h.ai, null, texts)).toEqual([]);
+    expect(describeTools(h.ai, null, texts)).toEqual([]);
     const ctx = await h.open(user);
     for (const { name, spec } of replies) {
-      expect(spec.offeredOn).toEqual(['chat']);
+      expect(spec.startedBy).toEqual(['text']);
       expect((await h.run(user, ctx, name, {}, { channel: 'mcp' })).status).toBe(403);
-      expect(() => harness(replies, { scope: [{ name }] })).toThrow(/is not offered as a button/);
+      expect(() => harness(replies, { scope: [{ name }] })).toThrow(/is not started by a button/);
     }
   });
 });

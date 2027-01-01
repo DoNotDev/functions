@@ -1,12 +1,10 @@
-// packages/functions/src/shared/ai/capabilities/route.ts
-
 /**
  * @fileoverview `ai/route`: what a visitor's typed text means
  * @description ONE Jev `choice` question per typed text. The candidates are the capabilities the
- * caller may use now in the `chat` (`unitAllowed`: `offeredOn`, the editor's switch, `when`) that
+ * caller may start now by `text` (`unitAllowed`: `startedBy`, the editor's switch, `when`) that
  * have a description (none: typed text never reaches it), each meaning its
  * description in the request language; a capability over tables (the entity verbs `browse`,
- * `search`) is one candidate per table it is offered on in the chat and the caller may use, id
+ * `search`) is one candidate per table typed text starts it on and the caller may use, id
  * `"<verb>.<table>"`, meaning `capability.<verb>.<table>.description`; plus three internal
  * criteria: off-topic, gibberish, abuse. Jev only picks, it never writes. The router never runs
  * what it picks: the store decides (a browser capability is a button only), starting a table's
@@ -233,7 +231,6 @@ export async function routeText<P>(
   if (!parsed.success) return aiError(ERROR_CODES.INVALID_ARGUMENT, 'Malformed route request');
   const { contextId, language, text } = parsed.output;
   const { stores, platform, counters } = deps;
-  // only the bot's own HTTP entry routes (MCP has no router)
   const opened = await openTest(ai, parsed.output.test, identity, 'http', platform);
   if (testRefused(opened)) return opened;
   const test = opened;
@@ -243,7 +240,6 @@ export async function routeText<P>(
   const settings = await settingsFor(stores, ai.definition.bot, test?.draft ?? false);
   const facts = requestFacts(ai, identity, platform, test);
   const { typing, sessionCap } = ai.definition;
-  // the server is the only door: a typing bar closed by `typing` is closed here too
   if (typing && !evaluateWhen(typing, await facts.resolve(whenFacts(typing))))
     return aiError(ERROR_CODES.PERMISSION_DENIED, 'Not allowed');
   const routed = await stores.turns.countRoutes(contextId);
@@ -253,7 +249,6 @@ export async function routeText<P>(
       'This conversation reached its message limit',
       AI_ERROR.SESSION_CAP
     );
-  // this message counts: at the cap, typing closes for the context (and the result says why)
   const capped = sessionCap !== undefined && routed + 1 >= sessionCap;
   const limit = capped ? { limit: AI_ERROR.SESSION_CAP } : {};
   const texts = testTexts(await textsFor(ai, language, settings, deps.frameworkTexts), test);
@@ -291,7 +286,6 @@ export async function routeText<P>(
 
   const reply = async (outcome: RouterOutcome): Promise<AIResponse<RouteResult>> => {
     const said = texts.t(`capability.router.${outcome}`);
-    // allowedActions drops what the app lacks or the caller may not use (`when`)
     const actions = REPLY_BUTTONS[outcome](scriptOf(ai, settings).scope);
     const result: RouteResult = {
       outcome,
@@ -303,7 +297,6 @@ export async function routeText<P>(
     return answer(result, null, said);
   };
 
-  // a test never reads nor moves the tester's counters
   if (!test)
     for (const { operation } of Object.values(COUNTERS))
       if (await counters.blocked(operation)) return reply('blocked');
@@ -315,7 +308,7 @@ export async function routeText<P>(
     for (const unit of capabilityUnits(cap)) {
       const meaning =
         texts.find(`capability.${unit.name}.description`) ?? (unit.table === null ? cap.spec.description : undefined);
-      if (!meaning || !(await unitAllowed(unit, ['chat'], settings, facts))) continue;
+      if (!meaning || !(await unitAllowed(unit, ['text'], settings, facts))) continue;
       criteria[unit.name] = meaning;
       targets.set(unit.name, { name: cap.name, ...(unit.table !== null ? { arguments: { table: unit.table } } : {}) });
     }
@@ -334,8 +327,6 @@ export async function routeText<P>(
 
   // why: every other criterion is a candidate classify accepted
   const target = targets.get(pick.target)!;
-  // the typed text is logged once, by the turn that answers it: the picked capability's call
-  // when it takes the message (`message` fill), else this one
   const takesMessage = Object.values(ai.get(target.name)?.spec.fill ?? {}).includes('message');
   return answer(
     { outcome: 'capability', ...target, confidence: pick.confidence, ...limit },

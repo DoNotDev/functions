@@ -1,5 +1,3 @@
-// packages/functions/src/shared/billing/stripePinned.ts
-
 /**
  * @fileoverview Typed access to Stripe fields of the pinned API version
  * @description The Stripe SDK types follow the latest API version only, while

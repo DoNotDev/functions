@@ -1,5 +1,3 @@
-// packages/functions/src/shared/billing/__tests__/webhookCorrectness.test.ts
-
 /**
  * @fileoverview Webhook delivery correctness
  * @description Three-state reservation (processed / in_progress / reserved),

@@ -1,9 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/__tests__/aiFixture.ts
-// Shared fixture of the W2 endpoint tests: one shop AI (faq read-only with a description,
-// problem writing and gated by can:orders:view, orders without description, admin-only secret,
-// contact, a browser openCart; a parcelLabel kept out of the chat, out of the default list), the app's can() over a mutable grant list, framework texts, a
-// clock, a fake Jev and per-caller escalation counters.
-
 import * as v from 'valibot';
 import { vi } from 'vitest';
 
@@ -79,7 +73,7 @@ export const contact = defineCapability({
 export const openCart = defineBrowserCapability({ name: 'openCart' });
 
 /**
- * A write offered on api and mcp only (not in `shopAI` by default): a list and a nested object the chat
+ * A write started by a call only (not in `shopAI` by default): a list and a nested object the chat
  * cannot ask, a manual approval, gated by can:orders:view.
  */
 export const parcelLabel = defineCapability({
@@ -93,7 +87,7 @@ export const parcelLabel = defineCapability({
   annotations: { readOnlyHint: false, destructiveHint: false },
   when: { fact: 'can:orders:view', op: 'truthy' },
   approval: { ttlMs: 86_400_000, default: 'manual' },
-  offeredOn: ['api', 'mcp'],
+  startedBy: ['call'],
   handler: async () => ({ resultType: 'complete', structuredContent: { labelId: 'L1' } }),
 });
 

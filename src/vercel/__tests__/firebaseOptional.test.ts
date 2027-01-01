@@ -1,5 +1,3 @@
-// packages/functions/src/vercel/__tests__/firebaseOptional.test.ts
-
 /**
  * @fileoverview Regression test: the Vercel entry loads without Firebase
  * @description `firebase-admin` and `firebase-functions` are optional peers. A
@@ -48,8 +46,6 @@ describe('vercel entry without firebase', () => {
     expect(typeof entry.refreshSubscriptionStatus).toBe('function');
   });
 
-  // Route handlers are default exports of their modules; the barrels name them
-  // (scaffolded functions/src/api/** files import these names)
   it('exports every route handler by name', async () => {
     const entry = await import('../api/index.js');
     for (const name of [
@@ -57,12 +53,6 @@ describe('vercel entry without firebase', () => {
       'getUserAuthStatus',
       'removeCustomClaims',
       'createSetCustomClaimsHandler',
-      'bulk',
-      'createEntity',
-      'deleteEntity',
-      'getEntity',
-      'listEntities',
-      'updateEntity',
       'checkGitHubAccess',
       'exchangeToken',
       'grantGitHubAccess',

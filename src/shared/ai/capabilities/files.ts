@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/files.ts
-
 /**
  * @fileoverview File arguments of a capability: the MCP files extension on every channel
  * @description A capability takes files with {@link aiFile} in its input (one file, or an array
@@ -44,8 +42,8 @@ import type {
   PrivateFileAsset,
 } from '@donotdev/core/server';
 
-import type { HttpError } from '../../errorHandling.js';
 import type { FileStore } from './stores.js';
+import type { HttpError } from '../../errorHandling.js';
 
 /**
  * A file argument: the file's metadata as a call sends it ({@link AIFileRef}), its type among
@@ -60,7 +58,6 @@ export function aiFile(rule: AIFileRule) {
   return v.pipe(
     v.object({
       id: v.pipe(v.string(), v.minLength(1), v.maxLength(128)),
-      // shown in the console and the report mail: no control character (a new line forges a line)
       name: v.optional(v.pipe(v.string(), v.trim(), v.minLength(1), v.maxLength(255), v.regex(/^\P{Cc}+$/u))),
       mimeType: v.picklist(rule.accept),
       size: v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(rule.maxSize)),
@@ -112,6 +109,31 @@ export function fileRefsOf(
   });
 }
 
+/**
+ * A task's stored input as its schema reads it: each stored file as the reference it came from,
+ * and `restore`, which puts the stored files back into the parsed input.
+ *
+ * @param fields - The capability's file fields
+ * @param input - The stored input ({@link takeUploads})
+ * @returns The input to parse, and the way back
+ */
+export function storedInput(
+  fields: Readonly<Record<string, AIFileField>>,
+  input: Readonly<Record<string, unknown>>
+): { input: Record<string, unknown>; restore: (parsed: Record<string, unknown>) => Record<string, unknown> } {
+  const files = Object.keys(fields).filter((field) => input[field] !== undefined && input[field] !== null);
+  const refOf = ({ size, mimeType }: PrivateFileAsset, i: number) => ({ id: `${i}`, size, mimeType });
+  const refs = files.map((field) => {
+    // why: takeUploads stored it, a file field holds only its assets
+    const value = input[field] as PrivateFileAsset | PrivateFileAsset[];
+    return [field, Array.isArray(value) ? value.map(refOf) : refOf(value, 0)];
+  });
+  return {
+    input: { ...input, ...Object.fromEntries(refs) },
+    restore: (parsed) => ({ ...parsed, ...Object.fromEntries(files.map((field) => [field, input[field]])) }),
+  };
+}
+
 /** What {@link requestState} names: the capability, the caller, when, each file's path by id. */
 const RequestStateSchema = v.object({
   c: v.string(),
@@ -129,7 +151,6 @@ function base64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-// UTF-8 first: a file id is the client's string, any character
 const encodeState = (state: RequestState): string => base64Url(new TextEncoder().encode(JSON.stringify(state)));
 
 function decodeState(text: string): RequestState | null {

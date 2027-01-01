@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/billing/__tests__/secretDeclarations.test.ts
-
 /**
  * @fileoverview Billing functions declare the Stripe secrets they read
  * @description The deploy binds a secret to a function only when the function
@@ -14,11 +12,11 @@ vi.mock('@donotdev/firebase/server', () => ({
   FieldValue: {},
 }));
 
-import { billingHealth } from '../healthCheck';
 import { cancelSubscription } from '../cancelSubscription';
 import { changePlan } from '../changePlan';
 import { createCheckoutSession } from '../createCheckoutSession';
 import { createCustomerPortal } from '../createCustomerPortal';
+import { billingHealth } from '../healthCheck';
 import { refreshSubscriptionStatus } from '../refreshSubscriptionStatus';
 import { createStripeWebhook } from '../webhookHandler';
 

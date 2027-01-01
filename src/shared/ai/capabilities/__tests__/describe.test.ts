@@ -1,12 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/__tests__/describe.test.ts
-// The description: MCP tool fields in the request language, fact-filled fields hidden, enums as
-// titled oneOf, capabilities not offered on the place described (`offeredOn`: api or mcp)
-// and capabilities whose when is false (or disabled) absent, a capability over tables present
-// while one of its tables is on (its when, its switch "<verb>.<table>"),
-// those kept out of the chat present with their lists and nested objects, texts at every depth;
-// the OpenAPI mapping (path /ai/<name>, operationId, summary, Idempotency-Key on writes,
-// arguments = inputSchema, structuredContent = outputSchema).
-
 import * as v from 'valibot';
 import { describe, expect, it } from 'vitest';
 
@@ -67,7 +58,7 @@ const caller = (can: boolean): CapabilityCaller => ({
 
 describe('describeTools', () => {
   it('MCP fields in the request language; fact fills hidden; enums titled', () => {
-    const [tool] = describeTools(ai, caller(true), texts, 'mcp');
+    const [tool] = describeTools(ai, caller(true), texts);
     expect(tool).toMatchObject({
       name: 'problem',
       title: 'Signaler un problème',
@@ -90,20 +81,19 @@ describe('describeTools', () => {
   });
 
   it('browser capabilities, false whens and disabled capabilities are absent', () => {
-    expect(describeTools(ai, caller(true), texts, 'mcp').map((t) => t.name)).toEqual(['problem', 'faq']);
-    expect(describeTools(ai, caller(false), texts, 'mcp').map((t) => t.name)).toEqual(['faq']);
-    // a fact the adapter did not resolve denies
-    expect(describeTools(ai, { ...caller(true), facts: {} }, texts, 'mcp').map((t) => t.name)).toEqual(['faq']);
-    expect(describeTools(ai, caller(true), texts, 'mcp', ['faq']).map((t) => t.name)).toEqual(['problem']);
+    expect(describeTools(ai, caller(true), texts).map((t) => t.name)).toEqual(['problem', 'faq']);
+    expect(describeTools(ai, caller(false), texts).map((t) => t.name)).toEqual(['faq']);
+    expect(describeTools(ai, { ...caller(true), facts: {} }, texts).map((t) => t.name)).toEqual(['faq']);
+    expect(describeTools(ai, caller(true), texts, ['faq']).map((t) => t.name)).toEqual(['problem']);
   });
 
-  it("a capability offered in the chat only is absent; a capability over tables while one table is on", async () => {
+  it("a capability started in the chat only is absent; a capability over tables while one table is on", async () => {
     const pressed = defineCapability({
       name: 'pressed',
       inputSchema: v.object({}),
       outputSchema: v.object({}),
       annotations: { readOnlyHint: true },
-      offeredOn: ['button'],
+      startedBy: ['button'],
       handler: async () => ({ resultType: 'complete', structuredContent: {} }),
     });
     const rows = defineCapability({
@@ -113,7 +103,7 @@ describe('describeTools', () => {
       annotations: { readOnlyHint: true },
       tables: {
         orders: { when: { fact: 'can:orders:view', op: 'truthy' } },
-        stock: { offeredOn: ['api', 'mcp'], when: { fact: 'can:admin', op: 'truthy' } },
+        stock: { startedBy: ['call'], when: { fact: 'can:admin', op: 'truthy' } },
       },
       handler: async () => ({ resultType: 'complete', structuredContent: {} }),
     });
@@ -121,28 +111,26 @@ describe('describeTools', () => {
     const plain = await createTexts('fr', 'en', {
       framework: () => ({ 'capability.faq.title': 'Questions', 'capability.browse.title': 'Lister' }),
     });
-    expect(describeTools(both, caller(true), plain, 'mcp').map((t) => t.name)).toEqual(['faq', 'browse']);
-    // orders off by its when, stock by its when too: no table on
-    expect(describeTools(both, caller(false), plain, 'mcp').map((t) => t.name)).toEqual(['faq']);
-    // orders switched off by the editor
-    expect(describeTools(both, caller(true), plain, 'mcp', ['browse.orders']).map((t) => t.name)).toEqual(['faq']);
-    expect(describeTools(both, { sub: 'u1', facts: { 'can:admin': true } }, plain, 'mcp').map((t) => t.name)).toEqual([
+    expect(describeTools(both, caller(true), plain).map((t) => t.name)).toEqual(['faq', 'browse']);
+    expect(describeTools(both, caller(false), plain).map((t) => t.name)).toEqual(['faq']);
+    expect(describeTools(both, caller(true), plain, ['browse.orders']).map((t) => t.name)).toEqual(['faq']);
+    expect(describeTools(both, { sub: 'u1', facts: { 'can:admin': true } }, plain).map((t) => t.name)).toEqual([
       'faq',
       'browse',
     ]);
   });
 
   it('without a caller: the catalogue of server capabilities', () => {
-    expect(describeTools(ai, null, texts, 'api').map((t) => t.name)).toEqual(['problem', 'faq']);
+    expect(describeTools(ai, null, texts).map((t) => t.name)).toEqual(['problem', 'faq']);
   });
 
-  it('each place lists what is offered on it: not on mcp, an agent never sees it; the API does', async () => {
+  it('a capability no call starts is in no list, whoever asks', async () => {
     const settle = defineCapability({
       name: 'settle',
       inputSchema: v.object({}),
       outputSchema: v.object({}),
       annotations: { readOnlyHint: false },
-      offeredOn: ['chat', 'button', 'api'],
+      startedBy: ['text', 'button'],
       handler: async () => ({ resultType: 'complete', structuredContent: {} }),
     });
     const withSettle = defineAI({
@@ -151,13 +139,12 @@ describe('describeTools', () => {
       messages: { fr: { ...ai.definition.messages?.fr, 'capability.settle.title': 'Régler' } },
     });
     const settleTexts = await createTexts('fr', 'en', { framework: () => undefined, app: withSettle.definition.messages });
-    expect(describeTools(withSettle, caller(true), settleTexts, 'mcp').map((t) => t.name)).toEqual(['problem', 'faq']);
-    expect(describeTools(withSettle, caller(true), settleTexts, 'api').map((t) => t.name)).toEqual(['problem', 'faq', 'settle']);
-    expect(describeTools(withSettle, null, settleTexts, 'api').map((t) => t.name)).toEqual(['problem', 'faq', 'settle']);
+    expect(describeTools(withSettle, caller(true), settleTexts).map((t) => t.name)).toEqual(['problem', 'faq']);
+    expect(describeTools(withSettle, null, settleTexts).map((t) => t.name)).toEqual(['problem', 'faq']);
   });
 });
 
-describe('a capability offered on api and mcp only', () => {
+describe('a capability started by a call only', () => {
   it('is a tool and an OpenAPI operation like any server capability, nested fields titled', async () => {
     const label = defineCapability({
       name: 'parcelLabel',
@@ -167,7 +154,7 @@ describe('a capability offered on api and mcp only', () => {
       }),
       outputSchema: v.object({ labelId: v.string() }),
       annotations: { readOnlyHint: false, destructiveHint: false },
-      offeredOn: ['api', 'mcp'],
+      startedBy: ['call'],
       handler: async () => ({ resultType: 'complete', structuredContent: { labelId: 'L1' } }),
     });
     const withLabel = defineAI({ ...ai.definition, capabilities: [...ai.definition.capabilities, label] });
@@ -181,7 +168,7 @@ describe('a capability offered on api and mcp only', () => {
         },
       },
     });
-    const tool = describeTools(withLabel, caller(true), labelTexts, 'mcp').find((t) => t.name === 'parcelLabel');
+    const tool = describeTools(withLabel, caller(true), labelTexts).find((t) => t.name === 'parcelLabel');
     expect(tool?.inputSchema).toMatchObject({
       required: ['lineIds', 'box'],
       properties: {
@@ -229,7 +216,7 @@ describe('paging fields', () => {
       },
     });
     const en = await createTexts('en', 'en', { framework: () => undefined, app: paged.definition.messages });
-    const [tool] = describeTools(paged, null, en, 'api');
+    const [tool] = describeTools(paged, null, en);
     const input = tool!.inputSchema.properties as Record<string, { title?: string }>;
     const output = tool!.outputSchema!.properties as Record<string, Record<string, unknown>>;
     expect([input.limit?.title, input.startAfter?.title]).toEqual(['Rows', 'After']);
@@ -281,7 +268,7 @@ describe('toOpenApi', () => {
       requestBody: { content: { 'application/json': { schema: { properties: { arguments: unknown } } } } };
       responses: { '200': { content: { 'application/json': { schema: { oneOf: { properties: { structuredContent?: unknown } }[] } } } } };
     };
-    const [tool] = describeTools(ai, null, texts, 'api');
+    const [tool] = describeTools(ai, null, texts);
     expect(post.requestBody.content['application/json'].schema.properties.arguments).toEqual(tool!.inputSchema);
     expect(post.responses['200'].content['application/json'].schema.oneOf[0]!.properties.structuredContent).toEqual(
       tool!.outputSchema

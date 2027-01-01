@@ -1,5 +1,3 @@
-// packages/functions/src/shared/oauth/exchangeToken.ts
-
 /**
  * @fileoverview OAuth Token Exchange Algorithm
  * @description Platform-agnostic algorithm for exchanging OAuth codes for tokens
@@ -36,7 +34,6 @@ export async function exchangeTokenAlgorithm(
 ): Promise<TokenResponse> {
   const { code, redirectUri, codeVerifier } = request;
 
-  // Exchange code for token
   const tokenResponse = await oauthProvider.exchangeCodeForToken({
     code,
     redirectUri,

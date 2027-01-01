@@ -1,19 +1,18 @@
-// packages/functions/src/supabase/ai/createAIAdminFunction.ts
-
 /**
  * @fileoverview The admin function of the bot - Supabase Edge Function adapter (thin)
  * @description One deployed function `ai-admin` (`AI_ADMIN_FUNCTION`), one path per operation
  * (`POST ai-admin/<operation>`, `AI_ADMIN_OPERATIONS`: publish, restore, approve / refuse, report
- * reply, unanswered handled, stats, capabilities). Each path is a `createSupabaseHandler` with
- * the `admin` role, like an app's own admin functions: the session's CRUD role
+ * reply, unanswered handled, stats, capabilities, texts, script). Each path is a
+ * `createSupabaseHandler` with the role `admin` (a tenant's function: its operation's `task`,
+ * {@link serveAIAdmin}), like an app's own admin functions: the session's CRUD role
  * (`app_metadata.role`), checked on the server before anything runs; its own rate-limit counter
  * (`ai-admin-<operation>`) and body cap. The caller is named as on the `ai` function (the app's
  * `resolveCaller`, else the session's account), the run's dependencies are the `ai` function's
  * (`aiRunDeps`: Postgres stores, framework texts, Jev, the caller's counter: an approved task
- * runs its capability with them), and the provider-free `runAIAdmin` answers. Not the `ai`
+ * runs its capability with them, as its requester: `platformOfCaller`), and the provider-free `runAIAdmin` answers. Not the `ai`
  * function: nothing here is a capability, listed, routed or reachable through MCP. Reads and
- * edits of plain rows (reports, faq entries, the draft, versions, turns) are the generated CRUD of
- * the `ai_*` entities.
+ * edits of plain rows (reports, faq entries, the draft; versions and turns read only) are the
+ * generated CRUD of the `ai_*` entities.
  *
  * @version 0.1.0
  * @since 0.5.0
@@ -22,7 +21,18 @@
 
 import * as v from 'valibot';
 
-import { AI_ADMIN_FUNCTION, ERROR_CODES, IDEMPOTENCY_KEY_HEADER } from '@donotdev/core/server';
+import {
+  admitsAudience,
+  AI_ADMIN_FUNCTION,
+  AI_TENANT_ACCESS,
+  describeAudience,
+  ERROR_CODES,
+  IDEMPOTENCY_KEY_HEADER,
+  isAdminCaller,
+  normalizeAudience,
+  USER_ROLES,
+} from '@donotdev/core/server';
+import type { AIBotTask } from '@donotdev/core/server';
 
 import { aiAdminOperations } from '../../shared/ai/admin/operations.js';
 import type { AIAdminOptions } from '../../shared/ai/admin/operations.js';
@@ -32,10 +42,10 @@ import { aiSubpath } from '../../shared/ai/capabilities/dispatch.js';
 import type { ChatRouteJev } from '../../shared/ai/capabilities/route.js';
 import { DoNotDevError, httpError, httpErrorOf } from '../../shared/errorHandling.js';
 import { readIdempotencyKey } from '../../shared/idempotency/index.js';
-import { corsPreflight, createSupabaseHandler, jsonResponse, roleAllows } from '../baseFunction.js';
+import { corsPreflight, createSupabaseHandler, jsonResponse } from '../baseFunction.js';
 import type { SupabaseHandlerContext } from '../baseFunction.js';
 import { withMemberships } from '../caller.js';
-import { aiCaller, aiJev, aiRunDeps } from './createAIFunction.js';
+import { aiCaller, aiJev, aiRunDeps, platformOfCaller } from './createAIFunction.js';
 
 /** Options of {@link createAIAdminFunction}. */
 export interface AIAdminFunctionOptions extends AIAdminOptions<SupabaseHandlerContext> {
@@ -68,18 +78,24 @@ export function createAIAdminFunction(options: AIAdminFunctionOptions): (req: Re
   return serveAIAdmin(options, null);
 }
 
-/** Refuses a caller that is neither an admin of the app nor a member of the tenant. */
-async function requireTenantMember(ctx: SupabaseHandlerContext, tenantId: string): Promise<void> {
-  if (roleAllows(ctx.userRole, 'admin')) return;
-  const { caller } = await withMemberships(ctx.session, ctx.supabaseCaller());
-  if (!caller.memberships.some((membership) => membership.tenantId === tenantId))
-    throw new DoNotDevError('Not a member of this tenant', ERROR_CODES.PERMISSION_DENIED);
+/**
+ * Refuses a caller the operation's audience does not admit on this bot: the app's admins on its own
+ * bot, `AI_TENANT_ACCESS` on a tenant's (the bot's id is the tenant's). An admin's memberships
+ * decide nothing, so they are not read.
+ */
+async function requireTask(ctx: SupabaseHandlerContext, tenantId: string | null, task: AIBotTask): Promise<void> {
+  const { caller } = isAdminCaller(ctx.session.caller)
+    ? ctx.session
+    : await withMemberships(ctx.session, ctx.supabaseCaller());
+  const rules = normalizeAudience(tenantId === null ? USER_ROLES.ADMIN : AI_TENANT_ACCESS[task]);
+  if (!admitsAudience(rules, caller, { owners: [], scope: 'bot' }, { bot: tenantId }))
+    throw new DoNotDevError(`Not allowed: needs ${describeAudience(rules)}`, ERROR_CODES.PERMISSION_DENIED);
 }
 
 /**
- * The `ai-admin` function of one bot: the app's own ({@link createAIAdminFunction}: its admins),
- * or a tenant's (`createTenantAIAdminFunction`: the app's admins and the tenant's members). Not
- * exported by the package.
+ * The `ai-admin` function of one bot: the app's own ({@link createAIAdminFunction}: its admins, all
+ * of it), or a tenant's (`createTenantAIAdminFunction`: each operation for whom `AI_TENANT_ACCESS`
+ * names). Not exported by the package.
  *
  * @param options - The bot's options
  * @param tenantId - The tenant the bot belongs to, or null for the app's own
@@ -92,16 +108,15 @@ export function serveAIAdmin(
   const { ai } = options;
   const jev = aiJev(ai, options.call);
   const operations = aiAdminOperations<SupabaseHandlerContext>(options);
-  // one handler per operation: each its own rate-limit counter
   const handlers = new Map<string, (req: Request) => Promise<Response>>();
-  for (const name of operations.keys())
+  for (const [name, { task }] of operations)
     handlers.set(
       name,
       createSupabaseHandler(
         `${AI_ADMIN_FUNCTION}-${name}`,
         v.unknown(),
         async (body, ctx) => {
-          if (tenantId !== null) await requireTenantMember(ctx, tenantId);
+          await requireTask(ctx, tenantId, task);
           let idempotencyKey: string | null;
           try {
             idempotencyKey = readIdempotencyKey(ctx.headers.get(IDEMPOTENCY_KEY_HEADER), body);
@@ -116,7 +131,16 @@ export function serveAIAdmin(
             ai,
             operations,
             { name, body, idempotencyKey, identity: await aiCaller(ai, ctx), channel: 'http' },
-            aiRunDeps(ai, ctx, jev)
+            {
+              ...aiRunDeps(ai, ctx, jev),
+              platformOf: async (identity) =>
+                identity.sub === ctx.uid
+                  ? ctx
+                  : platformOfCaller(
+                      identity.sub === null ? null : { sub: identity.sub, clientId: identity.act?.sub ?? null },
+                      { tenantId, caller: ctx.caller, headers: ctx.headers }
+                    ),
+            }
           );
           return jsonResponse(response.body, response.status);
         },

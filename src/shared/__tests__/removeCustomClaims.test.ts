@@ -10,6 +10,7 @@ const { getUser, setCustomUserClaims, getUserById, updateUserById } = vi.hoisted
 vi.mock('@donotdev/firebase/server', () => ({
   getFirebaseAdminAuth: () => ({ getUser, setCustomUserClaims }),
 }));
+vi.mock('../utils/internal/auth.js', () => ({ verifyAuthToken: async () => 'user-1' }));
 vi.mock('../../firebase/baseFunction.js', () => ({
   createBaseFunction: (_config: unknown, _schema: unknown, _name: string, handler: unknown) => handler,
 }));
@@ -22,8 +23,8 @@ vi.mock('../../supabase/serviceClient.js', () => ({
 
 import { removeCustomClaims } from '../../firebase/auth/removeCustomClaims.js';
 import { createRemoveCustomClaims } from '../../supabase/auth/removeCustomClaims.js';
+import removeCustomClaimsRoute from '../../vercel/api/auth/remove-custom-claims.js';
 
-// Base wrappers are mocked to expose only the authenticated business logic.
 type Handler = (data: { claimsToRemove: string[] }, context: unknown) => Promise<unknown>;
 
 const subscription = {
@@ -43,7 +44,8 @@ const existingClaims = { subscription, role: 'user', locale: 'en', theme: 'dark'
 const protectedKeys = [
   'admin', 'isAdmin', 'isSuper', 'isSuperAdmin', 'role', 'roles',
   'permissions', 'superuser', 'moderator', 'staff', 'elevated',
-  'plan', 'tier', 'subscription', 'provider', 'providers', 'sub', 'iss', 'aud',
+  'plan', 'tier', 'subscription', 'features', 'tenant_id',
+  'provider', 'providers', 'sub', 'iss', 'aud',
 ];
 
 beforeEach(() => {
@@ -97,7 +99,6 @@ for (const provider of ['firebase', 'supabase'] as const) {
     it.runIf(provider === 'supabase')('actually deletes safe keys without replaying a stale subscription', async () => {
       const revoked = { ...subscription, tier: 'free', status: 'canceled' };
       const stored: Record<string, unknown> = { ...existingClaims, subscription: revoked };
-      // Mirror Supabase Auth UpdateAppMetaData: merge values, delete null keys.
       updateUserById.mockImplementation(async (_uid, { app_metadata }) => {
         for (const [key, value] of Object.entries(app_metadata)) {
           if (value === null) delete stored[key];
@@ -117,3 +118,35 @@ for (const provider of ['firebase', 'supabase'] as const) {
     });
   });
 }
+
+describe('vercel self-service claim removal', () => {
+  const call = async (claimsToRemove: unknown) => {
+    const json = vi.fn();
+    const res = { status: () => ({ json }) };
+    await removeCustomClaimsRoute(
+      { method: 'POST', headers: {}, body: { claimsToRemove } } as never,
+      res as never
+    );
+    return json.mock.calls[0]?.[0];
+  };
+
+  it.each(protectedKeys)('rejects protected %s removal', async (key) => {
+    await expect(call(['locale', key])).resolves.toEqual({
+      error: `Protected claims cannot be removed: ${key}`,
+    });
+    expect(setCustomUserClaims).not.toHaveBeenCalled();
+  });
+
+  it.each([[[['role']]], ['role'], [undefined]])('rejects %j, not an array of strings', async (value) => {
+    await expect(call(value)).resolves.toEqual({
+      error: 'claimsToRemove must be an array of strings',
+    });
+    expect(setCustomUserClaims).not.toHaveBeenCalled();
+  });
+
+  it('removes the other claims of the caller', async () => {
+    const updatedClaims = { subscription, role: 'user', theme: 'dark' };
+    await expect(call(['locale'])).resolves.toEqual({ success: true, customClaims: updatedClaims });
+    expect(setCustomUserClaims).toHaveBeenCalledExactlyOnceWith('user-1', updatedClaims);
+  });
+});

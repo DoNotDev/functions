@@ -116,7 +116,7 @@ The framework provides helpers for Vercel Functions via `@donotdev/functions/ver
 **Build:** `dndev build <app>:func` runs `functions/build.mjs`, which calls `buildVercelFunctions()` from `@donotdev/core/functions`: each file is bundled (dependencies inlined) into the [Build Output API](https://vercel.com/docs/build-output-api/primitives#functions) function `functions/.vercel/output/functions/api/<path>.func` (`index.mjs` + `.vc-config.json`, Node.js 22, Vercel's `req`/`res` helpers on).
 
 **Deploy:** `dndev deploy` uploads a prebuilt Build Output, so Vercel builds nothing: the root `api/` convention and the vercel.json `functions` key do not apply.
-- Vercel-hosted frontend: frontend and functions are **one deployment** (`--scope both`); `--scope frontend` or `functions` alone is refused, since a deployment replaces the whole site. Next.js: the functions join the local `vercel build` output; `--from-git` cannot carry them and fails.
+- Vercel-hosted frontend: frontend and functions are **one deployment** (`--scope frontend,functions`); `--scope frontend` or `functions` alone is refused, since a deployment replaces the whole site. Next.js: the functions join the local `vercel build` output; `--from-git` cannot carry them and fails.
 - Frontend elsewhere (or none): `--scope functions` deploys them alone to the app's Vercel project (`VERCEL_PROJECT_ID` in the app `.env`).
 
 ### Custom Functions
@@ -160,34 +160,32 @@ import { billingConfig } from '../../config/billing';
 export default createCheckoutSession(billingConfig, { backend: 'firebase' });
 ```
 
-Available: auth (`getCustomClaims`, `getUserAuthStatus`, `removeCustomClaims`, `createSetCustomClaimsHandler`), CRUD (`createEntity`, `getEntity`, `listEntities`, `updateEntity`, `deleteEntity`, `bulk`), billing (`createCheckoutSession`, `createStripeWebhook`, `refreshSubscriptionStatus()`, `cancelSubscription`, `changePlan`, `createCustomerPortal`), OAuth (`exchangeToken()`, `checkGitHubAccess()`, `grantGitHubAccess()`, `revokeGitHubAccess`). Names written with `()` are factories (optional Valibot request schema).
+Available: auth (`getCustomClaims`, `getUserAuthStatus`, `removeCustomClaims`, `createSetCustomClaimsHandler`), billing (`createCheckoutSession`, `createStripeWebhook`, `refreshSubscriptionStatus()`, `cancelSubscription`, `changePlan`, `createCustomerPortal`), OAuth (`exchangeToken()`; for admins of the app only: `checkGitHubAccess()`, `grantGitHubAccess()`, `revokeGitHubAccess`). Names written with `()` are factories (optional Valibot request schema). Claims that decide access (`role`, `subscription`, `tenant_id`, …) can be neither set nor removed by a user.
 
-### Bulk CRUD (`POST /api/crud/:collection/bulk`)
+### Entity CRUD (`POST /api/crud`)
 
-Transactional bulk endpoint for the `@donotdev/restcrud` adapter. One HTTP round-trip, one Firestore transaction, atomic across `inserts` / `updates` / `deletes`.
+One route serves every CRUD operation of the app's entities, over Firestore, with the entities' own access rules:
 
 ```ts
-// pages/api/crud/[collection]/bulk.ts (Next.js Pages Router: the collection is the dynamic segment)
-export { bulk as default } from '@donotdev/functions/vercel';
+// functions/src/api/crud.ts (or a Next.js app's pages/api/crud.ts)
+import * as entities from 'entities';
+import { createVercelCrudFunctions } from '@donotdev/functions/vercel/crud';
+
+export default createVercelCrudFunctions(entities);
 ```
 
-`functions/src/api/` has no dynamic segments (`[param]` file names fail the build): mount `bulk` in a Next.js app's `pages/api`, as above.
-
-Wire contract (shared with the adapter):
+It runs the Firebase CRUD functions (`createCrudFunctions`): same access checks, validation, field visibility, idempotency, rate limits. It needs `firebase-functions` in the functions' dependencies. Supabase apps use the Supabase `crud` function instead.
 
 | | |
 |---|---|
 | **Method** | `POST` |
-| **Request** | `BulkRequestSchema` — `{ inserts?, updates?, deletes? }` from `@donotdev/schemas` |
-| **Response** | `BulkResponseSchema` — `{ insertedIds, updatedIds, deletedIds }`, each preserves input order |
+| **Caller** | Firebase ID token in `Authorization: Bearer <token>`; a guest without the header; `401` for an invalid token |
+| **Body** | `{ _functionName, ...data }`. Names: `get_`, `list_`, `listCard_`, `create_`, `update_`, `delete_`, `bulk_<collection>` |
+| **Data** | get, delete `{ id }`; create `{ payload }`; update `{ id, payload }`; list `{ where, orderBy, limit, startAfterId, search }`; bulk `{ inserts, updates, deletes }` |
+| **Idempotency** | `Idempotency-Key` header, else `idempotencyKey` in the body (create, update) |
+| **Response** | `200` with the result; else `{ error, code, details }` with the matching status (`403` refused by an access rule, `404` unknown operation or row) |
 
-Semantics (non-negotiable — see `BULK_CRUD_TODO.md`):
-
-- **Atomic.** Server wraps every write in a single `db.runTransaction`. Any failure rolls back all ops.
-- **Collision rejection.** Same id in `updates` + `deletes`, or `inserts` + `updates`, returns `400 BulkCollisionError` before any read or write.
-- **Empty is no-op.** Body `{}` short-circuits to `{ insertedIds: [], updatedIds: [], deletedIds: [] }` without touching the DB.
-- **Order preserved.** Output arrays mirror the input order of their bucket.
-- **Single audit / rate-limit debit.** One `crud.bulk.${collection}` audit entry, one write rate-limit hit — not N.
+Entities, schemas and access rules come from the server only; the request never carries them. A bulk is one Firestore transaction: any refused or invalid row rejects the whole request.
 
 ### When to use Vercel Functions vs Firebase/Supabase functions
 
@@ -225,7 +223,7 @@ The app runs locally, talking to your backend (Firebase or Supabase) directly.
 For local function emulation:
 
 ```bash
-dndev emu start
+dndev emu
 ```
 
 ---
@@ -287,7 +285,7 @@ After deploying, configure Supabase so OAuth (Google, GitHub, etc.) redirects ba
 
 **"CORS error"**
 - Vercel handles CORS for same-origin requests automatically
-- For cross-origin browser calls: the CSP `connect-src` allows your backend (from its provider package); add other origins in `appConfig.headers.csp`. API routes set their CORS headers in code (`vercel/api/utils/cors.ts`)
+- For cross-origin browser calls: the CSP `connect-src` allows your backend (from its provider package); add other origins in `appConfig.headers.csp`. The framework's API routes set no CORS headers: call them from the same origin, or set the headers in your own route
 
 **".env values not loading"**
 - Vercel only reads env vars from its Dashboard, not from `.env` files

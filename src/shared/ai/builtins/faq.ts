@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/builtins/faq.ts
-
 /**
  * @fileoverview The `faq` built-in: fixed entries, by button or matched from a typed question
  * @description The entries are the app's live ones (`entries`, called on every faq call and checked
@@ -30,13 +28,13 @@ import * as v from 'valibot';
 import { AI_FAQ, AI_LIMITS, AI_ROUTE, FAQ_CAPABILITY } from '@donotdev/core/server';
 import type { Action, JevRequest, When } from '@donotdev/core/server';
 
+import { offerContact, READ_ONLY } from './common.js';
+import { FaqEntryInputSchema } from './faqSync.js';
+import type { FaqEntryInput } from './faqSync.js';
 import { defineCapability } from '../capabilities/define.js';
 import type { AIView, Capability, CapabilityContext } from '../capabilities/define.js';
 import { faqReadable } from '../capabilities/stores.js';
 import type { FaqEntry } from '../capabilities/stores.js';
-import { offerContact, READ_ONLY } from './common.js';
-import { FaqEntryInputSchema } from './faqSync.js';
-import type { FaqEntryInput } from './faqSync.js';
 
 /** The app's live entries, all of them (`faq({ entries })`). */
 export type FaqEntriesFeeder<P> = (platform: P) => Promise<readonly FaqEntryInput[]>;

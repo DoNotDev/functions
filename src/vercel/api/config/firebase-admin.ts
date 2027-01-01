@@ -1,5 +1,3 @@
-// packages/functions/src/vercel/api/config/firebase-admin.ts
-
 /**
  * @fileoverview Firebase Admin SDK initialization for Vercel functions
  * @description Re-exports provider functions for Vercel-specific access

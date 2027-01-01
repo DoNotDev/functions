@@ -115,8 +115,6 @@ export async function verifyOrderCheckoutAlgorithm(
       session.metadata?.[ORDER_ID_METADATA_KEY] !== binding.orderId
     ) throw new Error();
 
-    // Do not map the webhook snapshot: it includes buyer details and arbitrary
-    // metadata and has no session status. Only these allowlisted fields leave here.
     category = 'invalid';
     const result = validateVerifyOrderCheckoutResult({
       sessionId: session.id,
@@ -129,14 +127,9 @@ export async function verifyOrderCheckoutAlgorithm(
     return result.output;
   } catch {
     try {
-      // Only code-owned labels: never log the caught error, IDs or metadata.
-      // Await also contains a rejected promise if the logging backend changes.
       await logger.warn('[Checkout verification] Failed', { stage, category });
     } catch {
-      // Diagnostics must never change the fail-closed public contract.
     }
-    // Same message/status through existing handler error mapping; no IDs, cause,
-    // provider details or distinctions between missing and foreign bindings.
     throw new Error('Checkout verification denied');
   }
 }

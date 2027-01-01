@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/auth/removeCustomClaims.ts
-
 /**
  * @fileoverview Remove Custom Claims Supabase Edge Function
  * @description Removes specific keys from the user's app_metadata.
@@ -12,12 +10,9 @@
 
 import * as v from 'valibot';
 
+import { assertNoProtectedClaims } from '../../shared/utils/internal/claims.js';
 import { createSupabaseHandler } from '../baseFunction.js';
 import { createAdminClient } from '../serviceClient.js';
-
-// =============================================================================
-// Schema
-// =============================================================================
 
 const removeCustomClaimsSchema = v.object({
   claimsToRemove: v.pipe(
@@ -25,36 +20,6 @@ const removeCustomClaimsSchema = v.object({
     v.minLength(1, 'At least one claim key is required')
   ),
 });
-
-/**
- * Claim keys that must NEVER be removed by users - privilege/integrity vectors.
- * Matches BLOCKED_CLAIM_KEYS in setCustomClaims.ts.
- */
-const BLOCKED_CLAIM_KEYS = new Set([
-  'admin',
-  'isAdmin',
-  'isSuper',
-  'isSuperAdmin',
-  'role',
-  'roles',
-  'permissions',
-  'superuser',
-  'moderator',
-  'staff',
-  'elevated',
-  'plan',
-  'tier',
-  'subscription',
-  'provider',
-  'providers',
-  'sub',
-  'iss',
-  'aud',
-]);
-
-// =============================================================================
-// Handler
-// =============================================================================
 
 /**
  * Create a Supabase Edge Function handler for removing custom claims from app_metadata.
@@ -76,17 +41,8 @@ export function createRemoveCustomClaims() {
     'remove-custom-claims',
     removeCustomClaimsSchema,
     async (data, ctx) => {
-      // Block removal of security-critical claims
-      const blocked = data.claimsToRemove.filter((k) =>
-        BLOCKED_CLAIM_KEYS.has(k)
-      );
-      if (blocked.length > 0) {
-        throw new Error(
-          `Protected claims cannot be removed: ${blocked.join(', ')}`
-        );
-      }
+      assertNoProtectedClaims(data.claimsToRemove, 'removed');
 
-      // Get current app_metadata
       const supabaseAdmin = createAdminClient();
       const {
         data: { user },
@@ -96,7 +52,6 @@ export function createRemoveCustomClaims() {
         throw new Error('User not found');
       }
 
-      // Remove specified keys
       const existingClaims = { ...(user.app_metadata ?? {}) } as Record<
         string,
         unknown
@@ -105,8 +60,6 @@ export function createRemoveCustomClaims() {
         delete existingClaims[key];
       }
 
-      // Supabase merges app_metadata; omitted keys survive. Null deletes a key.
-      // Patch only requested keys, never replay stale subscription/role metadata.
       const removals = Object.fromEntries(
         data.claimsToRemove.map((key) => [key, null])
       );

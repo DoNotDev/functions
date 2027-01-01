@@ -41,7 +41,6 @@ vi.mock('../ai/postgresStores.js', async () => {
   };
 });
 
-// Import after the mocks so the adapters pick them up.
 import { defineAI, defineCapability } from '../../shared/ai/capabilities/define.js';
 import type { SupabaseHandlerContext } from '../baseFunction.js';
 import { sessionOfClaims } from '../caller.js';
@@ -128,7 +127,6 @@ describe('createTenantAIFunction', () => {
       expect(Object.keys(doc.paths).length).toBeGreaterThan(0);
       for (const path of Object.keys(doc.paths)) expect(path.startsWith(`/ai/${bot}/`), path).toBe(true);
     }
-    // each on its own rows
     expect(new Set(db.stores)).toEqual(new Set(['tenant-a', 'tenant-b']));
   });
 
@@ -145,7 +143,6 @@ describe('createTenantAIFunction', () => {
     for (const path of ['ai/tenant-c/openapi.json', 'ai/openapi.json', 'ai', 'ai/', 'ai/tenant%2Da/openapi.json', `ai/${'a'.repeat(65)}/x`])
       expect((await serve(at(path))).status, path).toBe(404);
     expect(db.stores).toEqual([]);
-    // a malformed one is not even looked up
     expect(resolve.mock.calls.flat()).toEqual(['tenant-c', 'openapi.json'].filter((id) => /^[\w-]+$/.test(id)));
   });
 
@@ -187,18 +184,58 @@ describe('createTenantAIFunction', () => {
 describe('createTenantAIAdminFunction', () => {
   const serve = createTenantAIAdminFunction(resolve);
   const signedInAs = (role: string) => db.verify.mockResolvedValue(sessionOfClaims({ sub: 'u1', app_metadata: { role } }));
-  const capabilities = (tenant: string, headers: Record<string, string> = bearer) =>
+  const run = (tenant: string, operation: string, args: object, headers: Record<string, string> = bearer) =>
     serve(
-      at(`ai-admin/${tenant}/botCapabilities`, {
+      at(`ai-admin/${tenant}/${operation}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', ...headers },
-        body: JSON.stringify({ language: 'en', arguments: { days: 1 } }),
+        body: JSON.stringify({ language: 'en', arguments: args }),
       })
     );
+  const capabilities = (tenant: string, headers?: Record<string, string>) =>
+    run(tenant, 'botCapabilities', { days: 1 }, headers);
 
-  it("a tenant's member manages its own bot, never another's", async () => {
+  it("a member's role in the tenant: `user` reviews the bot, `admin` also changes its words", async () => {
     signedInAs('user');
-    db.memberships = [{ tenant_id: 'tenant-a', role: 'member' }];
+    for (const [role, words] of [
+      ['user', 403],
+      ['admin', 200],
+    ] as const) {
+      db.memberships = [{ tenant_id: 'tenant-a', role }];
+      const reviewed = await capabilities('tenant-a');
+      expect(reviewed.status, role).toBe(200);
+      expect((await run('tenant-a', 'botScript', {})).status, role).toBe(words);
+      expect((await run('tenant-a', 'botTexts', {})).status, role).toBe(words);
+      expect((await run('tenant-a', 'botSettingsPublish', { note: 'x' })).status, role).toBe(403);
+    }
+  });
+
+  it("a tenant's `admin` saves and publishes its words; a `user` does neither", async () => {
+    signedInAs('user');
+    for (const [role, status] of [
+      ['user', 403],
+      ['admin', 200],
+    ] as const) {
+      db.memberships = [{ tenant_id: 'tenant-a', role }];
+      const keyed = () => ({ ...bearer, 'idempotency-key': crypto.randomUUID() });
+      expect((await run('tenant-a', 'botTextsSave', { textEdits: [] }, keyed())).status, role).toBe(status);
+      expect((await run('tenant-a', 'botTextsPublish', { note: 'x' }, keyed())).status, role).toBe(status);
+      expect((await run('tenant-a', 'botSettingsPublish', { note: 'x' }, keyed())).status, role).toBe(403);
+    }
+  });
+
+  it('the role `admin` in one tenant gives nothing in another', async () => {
+    signedInAs('user');
+    db.memberships = [
+      { tenant_id: 'tenant-a', role: 'admin' },
+      { tenant_id: 'tenant-b', role: 'user' },
+    ];
+    expect((await run('tenant-b', 'botScript', {})).status).toBe(403);
+  });
+
+  it("a tenant's member opens its own bot, never another's", async () => {
+    signedInAs('user');
+    db.memberships = [{ tenant_id: 'tenant-a', role: 'user' }];
     expect((await capabilities('tenant-a')).status).toBe(200);
     db.stores = [];
     expect((await capabilities('tenant-b')).status).toBe(403);
@@ -214,7 +251,22 @@ describe('createTenantAIAdminFunction', () => {
 
   it("an admin of the app manages every tenant's bot", async () => {
     signedInAs('admin');
-    for (const tenant of ['tenant-a', 'tenant-b']) expect((await capabilities(tenant)).status).toBe(200);
+    for (const tenant of ['tenant-a', 'tenant-b']) {
+      expect((await capabilities(tenant)).status).toBe(200);
+      expect((await run(tenant, 'botScript', {})).status).toBe(200);
+    }
+  });
+
+  it("only the super role sets a tenant's bot up: its member and the app's admin are refused", async () => {
+    db.memberships = [{ tenant_id: 'tenant-a', role: 'admin' }];
+    for (const role of ['user', 'admin']) {
+      signedInAs(role);
+      expect((await run('tenant-a', 'botSettingsPublish', { note: 'x' })).status, role).toBe(403);
+    }
+    expect(db.stores).toEqual([]);
+    signedInAs('super');
+    const keyed = { ...bearer, 'idempotency-key': crypto.randomUUID() };
+    expect((await run('tenant-a', 'botSettingsPublish', { note: 'x' }, keyed)).status).toBe(200);
   });
 
   it('an unknown tenant is 404, as a path without one', async () => {

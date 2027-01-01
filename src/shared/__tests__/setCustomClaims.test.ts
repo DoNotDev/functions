@@ -23,8 +23,9 @@ vi.mock('../../supabase/serviceClient.js', () => ({
 
 import { setCustomClaims } from '../../firebase/auth/setCustomClaims.js';
 import { createSetCustomClaims } from '../../supabase/auth/setCustomClaims.js';
+import { createSetCustomClaimsHandler } from '../../vercel/api/auth/set-custom-claims.js';
+import { PROTECTED_CLAIM_KEYS } from '../utils/internal/claims.js';
 
-// Base wrappers are mocked above to expose only the authenticated business logic.
 type Handler = (data: { customClaims: Record<string, unknown> }, context: unknown) => Promise<unknown>;
 
 const subscription = {
@@ -41,6 +42,15 @@ beforeEach(() => {
   setCustomUserClaims.mockResolvedValue(undefined);
   getUserById.mockResolvedValue({ data: { user: { app_metadata: existingClaims } }, error: null });
   updateUserById.mockResolvedValue({ error: null });
+});
+
+it.each([
+  ['firebase', setCustomClaims],
+  ['supabase', createSetCustomClaims],
+  ['vercel', createSetCustomClaimsHandler],
+] as const)('%s refuses every protected claim in its list', (_platform, factory) => {
+  for (const key of PROTECTED_CLAIM_KEYS)
+    expect(() => factory({ allowedClaimKeys: [key] })).toThrow(`Claim key "${key}" is blocked`);
 });
 
 for (const provider of ['firebase', 'supabase'] as const) {
@@ -82,7 +92,6 @@ for (const provider of ['firebase', 'supabase'] as const) {
       const handler = create(['locale']) as unknown as Handler;
       const revoked = { ...subscription, tier: 'free', status: 'canceled' };
       const stored = { ...existingClaims, subscription: revoked };
-      // getUserById returns the earlier snapshot; the server has since revoked access.
       updateUserById.mockImplementation(async (_uid, { app_metadata }) => {
         Object.assign(stored, app_metadata);
         return { error: null };

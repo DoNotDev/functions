@@ -1,5 +1,3 @@
-// packages/functions/src/vercel/api/billing/create-checkout-session.ts
-
 /**
  * @fileoverview Create checkout session API handler
  * @description Vercel API route for creating Stripe checkout sessions.
@@ -20,9 +18,11 @@ import type {
 
 import { resolveBillingBackend } from './backend.js';
 import type { VercelBillingOptions } from './backend.js';
+import { assertCheckoutRedirects } from '../../../shared/billing/checkoutValidation.js';
 import { createCheckoutAlgorithm } from '../../../shared/billing/createCheckout.js';
-import type { StripeSessionProvider } from '../../../shared/billing/createCheckout.js';
-import { initStripe, stripe, validateStripeEnvironment } from '../../../shared/billing/stripeClient.js';
+import { initStripe } from '../../../shared/billing/stripeClient.js';
+import { stripeSessionProvider } from '../../../shared/billing/stripeSessionProvider.js';
+import { requireEnv } from '../../../shared/env.js';
 import { createVercelBaseFunction } from '../../baseFunction.js';
 
 /**
@@ -36,27 +36,15 @@ async function createCheckoutSessionLogic(
   billingConfig: StripeBackConfig,
   options: VercelBillingOptions
 ) {
-  initStripe(process.env.STRIPE_SECRET_KEY || '');
-  validateStripeEnvironment();
-
-  const stripeProvider: StripeSessionProvider = {
-    async createStripeSession(params) {
-      const session = await stripe.checkout.sessions.create(params);
-      return { id: session.id, url: session.url };
-    },
-    async retrieveTaxRate(id) {
-      const rate = await stripe.taxRates.retrieve(id);
-      return { id: rate.id, inclusive: rate.inclusive };
-    },
-  };
+  assertCheckoutRedirects(data);
+  initStripe(requireEnv('STRIPE_SECRET_KEY'));
 
   const { authProvider } = await resolveBillingBackend(options.backend);
 
-  // userId comes from the verified token, never from the client
   const result = await createCheckoutAlgorithm(
     data,
     context.uid,
-    stripeProvider,
+    stripeSessionProvider,
     authProvider,
     billingConfig
   );

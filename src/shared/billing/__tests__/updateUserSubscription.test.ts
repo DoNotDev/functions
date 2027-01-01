@@ -1,11 +1,11 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as v from 'valibot';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { SubscriptionUpdate } from '@donotdev/core/server';
+
 import { SubscriptionClaimsSchema } from '../../../../../core/types/src/auth/schemas';
 import { updateUserSubscription } from '../helpers/updateUserSubscription';
 
-// Keep the real canonical schema while isolating unrelated server integrations.
 vi.mock('@donotdev/core/server', async () => {
   const { SubscriptionClaimsSchema } = await import('../../../../../core/types/src/auth/schemas');
   return { SubscriptionClaimsSchema };
@@ -130,7 +130,6 @@ describe('updateUserSubscription', () => {
   ])('rejects invalid %s before persisting claims', async (field, value) => {
     const auth = provider();
     const update = paidUpdate();
-    // Exercise untrusted runtime input without changing the typed producer API.
     Reflect.set(update, field, value);
     await expect(updateUserSubscription('user-a', update, auth)).rejects.toThrow();
     expect(auth.setCustomUserClaims).not.toHaveBeenCalled();

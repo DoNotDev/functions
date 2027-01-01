@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/oauth/disconnect.ts
-
 /**
  * @fileoverview OAuth disconnect Firebase function
  * @description Firebase callable function for disconnecting OAuth providers
@@ -10,31 +8,32 @@
  */
 
 import { onCall, HttpsError } from 'firebase-functions/v2/https';
+import type { CallableFunction } from 'firebase-functions/v2/https';
 
-import { OAUTH_PARTNERS } from '@donotdev/core/server';
 import type { OAuthPartnerId, OAuthPurpose } from '@donotdev/core/server';
 import { getFirebaseAdminFirestore } from '@donotdev/firebase/server';
 
+import { callableError } from './callableError.js';
+import { defineOAuthProviderSecrets } from './providerSecrets.js';
+import { revokeProviderTokens } from '../../shared/oauth/revokeToken.js';
 import { assertAuthenticated } from '../../shared/utils/internal/auth.js';
 
-/**
- * Disconnect a provider
- *
- * @version 0.1.0
- * @since 0.0.1
- * @author AMBROISE PARK Consulting
- */
-export const disconnect = onCall<{
+interface DisconnectRequest {
   provider: OAuthPartnerId;
   purpose: OAuthPurpose;
-}>(async (request) => {
-  // Verify authentication
-  const uid = assertAuthenticated(request.auth?.uid);
+}
 
-  const { provider, purpose } = request.data;
+/**
+ * Disconnect a provider: revoke the token at the provider, then delete the
+ * stored connection, also when the revocation fails (`revocationFailed`).
+ */
+async function disconnectHandler(
+  authUid: string | undefined,
+  { provider, purpose }: DisconnectRequest
+): Promise<{ success: boolean; revocationFailed?: boolean }> {
+  const uid = assertAuthenticated(authUid);
 
   try {
-    // Find the connection to disconnect
     const connectionRef = getFirebaseAdminFirestore()
       .collection('oauth_connections')
       .where('userId', '==', uid)
@@ -51,59 +50,57 @@ export const disconnect = onCall<{
     if (!connectionDoc) {
       throw new HttpsError('not-found', 'Connection not found');
     }
-    const connectionData = connectionDoc.data();
 
-    // Revoke the token if possible
-    if (connectionData?.credentials?.accessToken) {
-      try {
-        await revokeToken(provider, connectionData.credentials.accessToken);
-      } catch (revokeError) {
-        console.warn(`Failed to revoke token for ${provider}:`, revokeError);
-        // Continue with disconnection even if revoke fails
-      }
-    }
+    const revocationFailed = await revokeProviderTokens(
+      provider,
+      connectionDoc.data()?.credentials ?? {}
+    );
 
-    // Delete the connection
     await connectionDoc.ref.delete();
 
-    return { success: true };
+    return revocationFailed
+      ? { success: true, revocationFailed }
+      : { success: true };
   } catch (error) {
     console.error(`Error disconnecting ${provider}:`, error);
-    throw new HttpsError(
-      'internal',
-      error instanceof Error ? error.message : 'Failed to disconnect'
-    );
+    throw callableError(error, 'Failed to disconnect');
   }
-});
+}
 
 /**
- * Revoke OAuth token
+ * Disconnect a provider, with no client secret bound: only providers that
+ * revoke without one are revoked. Use `createDisconnect` for the others.
+ *
+ * @version 0.2.0
+ * @since 0.0.1
+ * @author AMBROISE PARK Consulting
  */
-async function revokeToken(
-  provider: string,
-  accessToken: string
-): Promise<void> {
-  try {
-    const endpoints = OAUTH_PARTNERS[provider as OAuthPartnerId];
-    const revokeUrl = 'revokeUrl' in endpoints ? endpoints.revokeUrl : null;
-    if (!revokeUrl) {
-      return;
-    }
+export const disconnect = onCall<DisconnectRequest>((request) =>
+  disconnectHandler(request.auth?.uid, request.data)
+);
 
-    const response = await fetch(revokeUrl.toString(), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/x-www-form-urlencoded',
-      },
-      body: new URLSearchParams({
-        token: accessToken,
-      }).toString(),
-    });
-
-    if (!response.ok) {
-      console.warn(`Failed to revoke token for ${provider}:`, response.status);
-    }
-  } catch (error) {
-    console.error(`Error revoking token for ${provider}:`, error);
-  }
+/**
+ * Create the disconnect callable that can revoke at providers asking for a
+ * client secret: it declares `${PROVIDER}_CLIENT_SECRET` for each listed one
+ * (bound at deploy). `${PROVIDER}_CLIENT_ID` stays plain config in functions/.env.
+ *
+ * @param providers - OAuth partner ids from `OAUTH_PARTNERS` (at least one)
+ * @returns The `disconnect` callable
+ * @throws Error when `providers` is empty or lists an unknown provider
+ *
+ * @example
+ * ```typescript
+ * export const disconnect = createDisconnect(['github']);
+ * ```
+ *
+ * @version 0.1.0
+ * @since 0.5.3
+ */
+export function createDisconnect(
+  providers: readonly OAuthPartnerId[]
+): CallableFunction<DisconnectRequest, ReturnType<typeof disconnectHandler>> {
+  const { secrets } = defineOAuthProviderSecrets(providers, 'createDisconnect');
+  return onCall<DisconnectRequest>({ secrets }, (request) =>
+    disconnectHandler(request.auth?.uid, request.data)
+  );
 }

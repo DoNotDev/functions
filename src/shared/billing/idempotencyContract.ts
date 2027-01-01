@@ -1,5 +1,3 @@
-// packages/functions/src/shared/billing/idempotencyContract.ts
-
 /**
  * @fileoverview Webhook idempotency contract
  * @description Store interface, reservation result, lease and retention shared

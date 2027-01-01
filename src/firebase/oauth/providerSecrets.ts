@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/oauth/providerSecrets.ts
-
 /**
  * @fileoverview OAuth provider secrets for the token callables
  * @description Validates the providers an app enables and declares one

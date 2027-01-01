@@ -1,5 +1,3 @@
-// packages/functions/src/shared/idempotency/index.ts
-
 /**
  * @fileoverview Idempotency of writes through server functions (provider-free rules)
  * @description One rule set for every write a server function makes on a client's key: writing
@@ -196,10 +194,8 @@ export async function idempotent<T>(
     await keys.release(scope, begun.owner);
     return result;
   }
-  // a stored response is JSON: replays return the same JSON as this first answer
   const response: unknown = JSON.parse(JSON.stringify(result));
   if (!(await keys.finish(scope, begun.owner, response)))
-    // the run outlived its lease and another request took the key: this result stays unsaved
     console.error(
       `[idempotency] ${scope.operation}: key lost before its result was saved`
     );

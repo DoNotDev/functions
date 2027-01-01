@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/auth/index.ts
-
 /**
  * @fileoverview Firebase auth functions barrel exports
  * @description Centralized exports for Firebase authentication functions

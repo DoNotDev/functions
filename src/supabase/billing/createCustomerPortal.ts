@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/billing/createCustomerPortal.ts
-
 /**
  * @fileoverview Create Customer Portal — Supabase Edge Function
  * @description Wraps the shared `createCustomerPortalSession` for Supabase.
@@ -9,29 +7,18 @@
  * @author AMBROISE PARK Consulting
  */
 
-import * as v from 'valibot';
-
+import { subscriptionOwner } from './subscriptionOwner.js';
 import { createCustomerPortalSession } from '../../shared/billing/helpers/subscriptionManagement.js';
 import { initStripe } from '../../shared/billing/stripeClient.js';
+import { customerPortalRequestSchema } from '../../shared/billing/subscriptionRequests.js';
+import { requireEnv } from '../../shared/env.js';
 import { createSupabaseHandler } from '../baseFunction.js';
-import { createAdminClient } from '../serviceClient.js';
 import { createSupabaseAuthProvider } from '../helpers/authProvider.js';
-
-// =============================================================================
-// Schema
-// =============================================================================
-
-const customerPortalSchema = v.object({
-  userId: v.pipe(v.string(), v.minLength(1, 'User ID is required')),
-  returnUrl: v.optional(v.pipe(v.string(), v.url())),
-});
-
-// =============================================================================
-// Factory
-// =============================================================================
+import { createAdminClient } from '../serviceClient.js';
 
 /**
  * Create a Supabase Edge Function handler for Stripe Customer Portal.
+ * Opens the caller's portal; an admin may name another user with `userId`.
  *
  * @returns `(req: Request) => Promise<Response>` handler
  *
@@ -41,29 +28,12 @@ const customerPortalSchema = v.object({
 export function createCustomerPortal() {
   return createSupabaseHandler(
     'create-customer-portal',
-    customerPortalSchema,
+    customerPortalRequestSchema,
     async (data, ctx) => {
-      initStripe(getStripeKey());
+      const userId = subscriptionOwner(data.userId, ctx);
+      initStripe(requireEnv('STRIPE_SECRET_KEY'));
       const authProvider = createSupabaseAuthProvider(createAdminClient());
-      return createCustomerPortalSession(
-        data.userId,
-        authProvider,
-        data.returnUrl
-      );
+      return createCustomerPortalSession(userId, authProvider, data.returnUrl);
     }
   );
 }
-
-function getStripeKey(): string {
-  const key = (
-    typeof Deno !== 'undefined'
-      ? Deno.env.get('STRIPE_SECRET_KEY')
-      : process.env.STRIPE_SECRET_KEY
-  ) as string | undefined;
-  if (!key) throw new Error('Missing STRIPE_SECRET_KEY environment variable');
-  return key;
-}
-
-declare const Deno:
-  | { env: { get(key: string): string | undefined } }
-  | undefined;

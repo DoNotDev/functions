@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/resolveModelTier.ts
-
 /**
  * @fileoverview AI Model Tier Resolver
  * @description Resolves the model ID for a given tier from the app's tier map, with optional env overrides.
@@ -12,22 +10,8 @@
  */
 
 import type { AITierId, AITierModels } from '@donotdev/core/server';
-import { getDenoEnv } from '../denoEnv.js';
 
-// =============================================================================
-// Env helper (Deno + Node cross-runtime)
-// =============================================================================
-
-function getEnv(name: string): string | undefined {
-  if (typeof globalThis !== 'undefined' && 'Deno' in globalThis) {
-    return getDenoEnv()?.get(name);
-  }
-  return typeof process !== 'undefined' ? process.env[name] : undefined;
-}
-
-// =============================================================================
-// Resolver
-// =============================================================================
+import { readEnv } from '../env.js';
 
 /**
  * Resolve the AI model ID for a given tier.
@@ -54,21 +38,17 @@ export function resolveModelForTier(
   tier: AITierId,
   functionName?: string
 ): string {
-  // 1. Per-function env override: AI_MODEL_BRAINSTORM, AI_MODEL_SPEC_CHAT, etc.
   if (functionName) {
-    const perFn = getEnv(`AI_MODEL_${functionName.toUpperCase()}`);
+    const perFn = readEnv(`AI_MODEL_${functionName.toUpperCase()}`);
     if (perFn) return perFn;
   }
 
-  // 2. Per-tier env override: AI_TIER_FAST, AI_TIER_STANDARD, AI_TIER_PREMIUM
-  const perTier = getEnv(`AI_TIER_${tier.toUpperCase()}`);
+  const perTier = readEnv(`AI_TIER_${tier.toUpperCase()}`);
   if (perTier) return perTier;
 
-  // 3. The app's tier map
   const mapped = models[tier];
   if (mapped) return mapped;
 
-  // 4. No default: fail loud
   throw new Error(
     `No AI model configured for tier '${tier}'. Add '${tier}' to the app's tier model map (AITierModels).`
   );

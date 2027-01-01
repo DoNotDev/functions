@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/stores.ts
-
 /**
  * @fileoverview Durable state of the AI capabilities: store interfaces and in-memory stores
  * @description Capability handlers hold no session: every piece of durable state lives behind an
@@ -44,7 +42,6 @@ import type { IdempotencyKeys } from '../../idempotency/index.js';
 import { sha256Base64Url } from './files.js';
 import { pageOf } from './paging.js';
 import type { PageRequest } from './paging.js';
-import type { MessagesByLanguage } from './translate.js';
 
 /** One logged exchange (server-written; the owner reads it): a capability call or a routed typed text. */
 export interface AITurn {
@@ -248,8 +245,6 @@ export interface FileStore {
   remove(paths: readonly string[]): Promise<void>;
 }
 
-// A bot's settings, the draft edits and the approval vocabulary are the admin wire types
-// (`@donotdev/core`, `types/src/ai/admin.ts`), re-exported for the package's public API.
 export type { ApprovalMode, ApprovalSource, BotDraftEdits, BotSettings } from '@donotdev/core/server';
 
 /** A bot's settings as the editor sees them, the draft it edits and the published ones: `botSettings`' output (`BotSettingsRead`, `@donotdev/core`). */
@@ -472,7 +467,6 @@ export function createMemoryAIStores(options?: {
       async open(identity, requested) {
         const found = requested ? contexts.get(requested) : undefined;
         if (requested && found && alive(found)) {
-          // adoption: a signed-in caller presenting a guest context takes it over
           if (found.sub === identity.sub || (found.sub === null && identity.sub !== null)) {
             found.sub = identity.sub;
             found.seenAt = now().getTime();
@@ -537,7 +531,6 @@ export function createMemoryAIStores(options?: {
           lastAt,
           messages: log
             .filter((t) => t.contextId === contextId)
-            // a test turn is never History; seq counts every turn of the context
             .flatMap(({ at, text, reply, test }, i) =>
               test || (text === null && reply === null)
                 ? []
@@ -640,7 +633,6 @@ export function createMemoryAIStores(options?: {
       async sync(feeder, rows) {
         const id = (r: { language: string; key: string }) => `${r.language}\u0000${r.key}`;
         const incoming = new Map(rows.map((row) => [id(row), row]));
-        // a deleted entry is gone (the partial unique index): its key is free
         const kept = (row: (typeof faqRows)[number]) => row.status !== REMOVED;
         if (faqRows.some((row) => kept(row) && row.feeder !== feeder && incoming.has(id(row))))
           throw new Error('faq sync: an entry key belongs to another feeder');
@@ -724,7 +716,6 @@ export function createMemoryAIStores(options?: {
         bot.draft = draft;
       },
       async publish({ settings, note, author, at }) {
-        // one step, as `ai_bot_publish`: the checked settings, the version, the cap
         bot.published = settings;
         bot.publishedAt = at;
         const versionId = uuid();

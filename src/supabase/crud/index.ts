@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/crud/index.ts
-
 /**
  * @fileoverview Supabase CRUD handlers barrel export
  * @description The CRUD function factories (each runs as its caller), the write pipeline and
@@ -37,6 +35,7 @@ export type {
   EntityStore,
   EntityStoreCondition,
   EntityStoreOperator,
+  EntityStoreOptions,
   EntityStoreQuery,
   EntityStoreValues,
 } from './entityStore.js';

@@ -1,5 +1,3 @@
-// packages/functions/src/shared/billing/stripeClient.ts
-
 /**
  * @fileoverview Stripe client for billing functions
  * @description Lazily initialized Stripe SDK instance shared by the Firebase,
@@ -15,7 +13,6 @@ import Stripe from 'stripe';
 
 import { STRIPE_API_VERSION_PIN } from './apiVersion.js';
 
-// Lazy initialization of Stripe
 let _stripe: Stripe | null = null;
 
 /**
@@ -30,7 +27,6 @@ let _stripe: Stripe | null = null;
 export function initStripe(apiKey: string) {
   if (!apiKey) throw new Error('Stripe API key is required');
 
-  // Unset: the framework pin (pre-basil fields are still read by subscription handlers)
   const apiVersion = process.env.STRIPE_API_VERSION || STRIPE_API_VERSION_PIN;
 
   _stripe = new Stripe(apiKey, {
@@ -49,7 +45,6 @@ export function initStripe(apiKey: string) {
  */
 export function getStripe(): Stripe {
   if (!_stripe) {
-    // Legacy/Vercel fallback: Try process.env
     const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY;
     if (STRIPE_SECRET_KEY) {
       initStripe(STRIPE_SECRET_KEY);
@@ -59,7 +54,6 @@ export function getStripe(): Stripe {
       );
     }
   }
-  // We know _stripe is set here or we threw
   return _stripe!;
 }
 
@@ -84,7 +78,6 @@ export const stripe = new Proxy({} as Stripe, {
  * @author AMBROISE PARK Consulting
  */
 export function validateStripeEnvironment(): void {
-  // Functions v2 automatically injects secrets as process.env when declared in config
   const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY;
   if (!STRIPE_SECRET_KEY) {
     throw new Error('Missing STRIPE_SECRET_KEY environment variable');

@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/utils/rateLimitSql.ts
-
 /**
  * @fileoverview Rate limit SQL (Supabase)
  * @description The SQL of `checkRateLimitWithPostgres` (`rateLimiter.ts`), alone in a module that imports nothing, so Node tooling loads it (`@donotdev/functions/supabase/sql`).
@@ -63,6 +61,11 @@ BEGIN
   VALUES (p_key, 1, v_now, NULL, v_now)
   ON CONFLICT (key) DO UPDATE SET
     window_start = CASE
+      -- Currently blocked: the window stays, so the block lasts as long as it says
+      WHEN rate_limits.block_until IS NOT NULL AND v_now < rate_limits.block_until
+        THEN rate_limits.window_start
+      -- Block over: a fresh window, else the next call would be blocked again
+      WHEN rate_limits.block_until IS NOT NULL THEN v_now
       WHEN rate_limits.window_start + v_window_interval <= v_now THEN v_now
       ELSE rate_limits.window_start
     END,
@@ -70,8 +73,8 @@ BEGIN
       -- Currently blocked: do not increment (the request is rejected below)
       WHEN rate_limits.block_until IS NOT NULL AND v_now < rate_limits.block_until
         THEN rate_limits.attempts
-      -- Window expired: reset the counter
-      WHEN rate_limits.window_start + v_window_interval <= v_now
+      -- Block over or window expired: reset the counter
+      WHEN rate_limits.block_until IS NOT NULL OR rate_limits.window_start + v_window_interval <= v_now
         THEN 1
       -- Within the window: increment
       ELSE rate_limits.attempts + 1
@@ -81,7 +84,7 @@ BEGIN
       WHEN rate_limits.block_until IS NOT NULL AND v_now < rate_limits.block_until
         THEN rate_limits.block_until
       -- Window just reset: no block
-      WHEN rate_limits.window_start + v_window_interval <= v_now
+      WHEN rate_limits.block_until IS NOT NULL OR rate_limits.window_start + v_window_interval <= v_now
         THEN NULL
       -- Threshold just exceeded: block
       WHEN rate_limits.attempts + 1 > p_max_attempts

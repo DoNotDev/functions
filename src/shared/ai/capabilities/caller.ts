@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/caller.ts
-
 /**
  * @fileoverview The facts the server resolves for one caller
  * @description The capabilities are not linked to the framework's auth system: the app says who
@@ -17,10 +15,10 @@
 
 import type { CapabilityCaller, CallerIdentity, FactValue } from '@donotdev/core/server';
 
-import { logger } from '../../logger.js';
 import type { AIChannel, AIPersona, AIRegistry } from './define.js';
 import { UNRESOLVED } from './when.js';
 import type { FactMap } from './when.js';
+import { logger } from '../../logger.js';
 
 /** Lazily resolved facts of one caller for one call. */
 export interface FactResolver {

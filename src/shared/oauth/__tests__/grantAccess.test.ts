@@ -1,10 +1,6 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 
 import { grantAccessAlgorithm, type OAuthGrantProvider } from '../grantAccess';
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 function makeProvider(result: {
   success: boolean;
@@ -17,19 +13,11 @@ function makeRejectingProvider(error: Error): OAuthGrantProvider {
   return { grantAccess: vi.fn().mockRejectedValue(error) };
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 describe('grantAccessAlgorithm', () => {
   const userId = 'user-123';
   const provider = 'github';
   const accessToken = 'access-token-abc';
   const refreshToken = 'refresh-token-xyz';
-
-  // -------------------------------------------------------------------------
-  // Successful grant
-  // -------------------------------------------------------------------------
 
   describe('successful grant', () => {
     it('returns success result from provider', async () => {
@@ -87,10 +75,6 @@ describe('grantAccessAlgorithm', () => {
     });
   });
 
-  // -------------------------------------------------------------------------
-  // Invalid / missing user
-  // -------------------------------------------------------------------------
-
   describe('invalid / missing user', () => {
     it('passes empty userId to provider (provider owns validation)', async () => {
       const oauthProvider = makeProvider({
@@ -116,10 +100,6 @@ describe('grantAccessAlgorithm', () => {
       });
     });
   });
-
-  // -------------------------------------------------------------------------
-  // Permission checks (provider denies access)
-  // -------------------------------------------------------------------------
 
   describe('permission checks', () => {
     it('returns provider failure when access is denied', async () => {
@@ -159,10 +139,6 @@ describe('grantAccessAlgorithm', () => {
     });
   });
 
-  // -------------------------------------------------------------------------
-  // Provider-specific grant logic
-  // -------------------------------------------------------------------------
-
   describe('provider-specific grant logic', () => {
     it.each([
       ['github', 'gh-token'],
@@ -193,10 +169,6 @@ describe('grantAccessAlgorithm', () => {
       }
     );
   });
-
-  // -------------------------------------------------------------------------
-  // Error scenarios
-  // -------------------------------------------------------------------------
 
   describe('error scenarios', () => {
     it('re-throws synchronous errors from provider', async () => {

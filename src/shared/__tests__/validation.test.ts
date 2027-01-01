@@ -1,6 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
 
-// Mock firebase-functions/v2 logger
 vi.mock('firebase-functions/v2', () => ({
   logger: {
     warn: vi.fn(),
@@ -130,28 +129,11 @@ describe('validateMetadata', () => {
     );
   });
 
-  it('sanitizes script tags', () => {
-    const result = validateMetadata({
-      xss: '<script>alert("xss")</script>',
-    });
-
-    expect(result.xss).not.toContain('<script');
-  });
-
-  it('sanitizes javascript: protocol', () => {
-    const result = validateMetadata({
-      link: 'javascript:alert(1)',
-    });
-
-    expect(result.link).not.toContain('javascript:');
-  });
-
-  it('sanitizes inline event handlers', () => {
-    const result = validateMetadata({
-      html: 'onclick=alert(1)',
-    });
-
-    expect(result.html).not.toContain('onclick=');
+  it('REGRESSION: refuses HTML instead of silently changing the value, as @donotdev/core does', () => {
+    expect(() =>
+      validateMetadata({ xss: '<script>alert("xss")</script>' })
+    ).toThrow('must not contain HTML');
+    expect(validateMetadata({ note: 'only = 3' })).toEqual({ note: 'only = 3' });
   });
 
   it('rejects values exceeding 1000 characters', () => {

@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/scheduled/index.ts
-
 /**
  * @fileoverview Firebase scheduled functions barrel exports
  * @description Centralized exports for Firebase scheduled functions

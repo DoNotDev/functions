@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/utils/operationMetricsSql.ts
-
 /**
  * @fileoverview Operation metrics SQL (Supabase)
  * @description The table of `recordOperationMetrics` (`monitoring.ts`), alone in a module that imports nothing, so Node tooling loads it (`@donotdev/functions/supabase/sql`).

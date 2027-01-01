@@ -1,9 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/__tests__/script.test.ts
-// scriptOf: the one merge of the editor's script over the code's. A variant's buttons are
-// replaced by its id (never by position), a variant the override does not name keeps the code's,
-// an override naming no variant is never applied, the scope is replaced when set (null or absent:
-// the code's), and the code's `when` and text keys always stay.
-
 import { describe, expect, it } from 'vitest';
 
 import { DEFAULT_BOT_SETTINGS } from '@donotdev/core/server';

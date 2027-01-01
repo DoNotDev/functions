@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/__tests__/firebaseBoundary.test.ts
-
 /**
  * @fileoverview Regression test: the Supabase entry never references Firebase
  * @description A Supabase app does not install `@donotdev/firebase`,
@@ -37,7 +35,6 @@ describe('supabase entry without firebase', () => {
         {
           name: 'record-firebase',
           setup(pluginBuild) {
-            // Follow the package's own (relative) modules; record Firebase, keep other packages out
             pluginBuild.onResolve({ filter: /^[^./]/ }, (args) => {
               if (FIREBASE.test(args.path)) {
                 hits.push(`${args.path} (${args.kind}) from ${args.importer}`);

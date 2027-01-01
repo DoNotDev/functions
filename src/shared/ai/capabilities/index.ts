@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/index.ts
-
 export {
   capabilityUnits,
   defineAI,

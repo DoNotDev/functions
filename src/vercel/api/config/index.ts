@@ -1,5 +1,3 @@
-// packages/functions/src/vercel/api/config/index.ts
-
 /**
  * @fileoverview Vercel API config barrel exports
  * @description Centralized exports for Vercel API configuration functions

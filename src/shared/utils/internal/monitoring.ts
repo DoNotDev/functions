@@ -1,5 +1,3 @@
-// packages/functions/src/shared/utils/internal/monitoring.ts
-
 /**
  * @fileoverview Monitoring and alerting utilities for functions
  * @description Provides metrics collection and alerting for payment operations
@@ -8,6 +6,8 @@
  * @since 0.0.1
  * @author AMBROISE PARK Consulting
  */
+
+import { getErrorMessage } from '@donotdev/core/server';
 
 import { logger } from '../../logger.js';
 
@@ -35,8 +35,7 @@ export interface PaymentMetrics {
   currency?: string;
   status: 'success' | 'failed' | 'pending';
   timestamp: string;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-  metadata?: Record<string, any>;
+  metadata?: Record<string, unknown>;
 }
 
 /**
@@ -47,9 +46,9 @@ export interface PaymentMetrics {
  * @author AMBROISE PARK Consulting
  */
 export interface AlertThresholds {
-  paymentFailureRate: number; // Percentage (0-100)
-  paymentVolumeThreshold: number; // Daily volume threshold
-  errorRateThreshold: number; // Percentage (0-100)
+  paymentFailureRate: number;
+  paymentVolumeThreshold: number;
+  errorRateThreshold: number;
 }
 
 /**
@@ -77,10 +76,9 @@ export async function recordPaymentMetrics(
     });
   } catch (error) {
     logger.error('Failed to record payment metrics', {
-      error: error instanceof Error ? error.message : String(error),
+      error: getErrorMessage(error),
       metrics,
     });
-    // Don't throw - metrics failure shouldn't break the operation
   }
 }
 
@@ -114,7 +112,7 @@ export async function checkPaymentFailureRate(
     ).length;
 
     const failureRate = (failedPayments / totalPayments) * 100;
-    const shouldAlert = failureRate > 10; // Alert if failure rate > 10%
+    const shouldAlert = failureRate > 10;
 
     if (shouldAlert) {
       await triggerPaymentFailureAlert(
@@ -127,7 +125,7 @@ export async function checkPaymentFailureRate(
     return { failureRate, shouldAlert };
   } catch (error) {
     logger.error('Failed to check payment failure rate', {
-      error: error instanceof Error ? error.message : String(error),
+      error: getErrorMessage(error),
     });
     return { failureRate: 0, shouldAlert: false };
   }
@@ -141,7 +139,7 @@ export async function checkPaymentFailureRate(
  * @author AMBROISE PARK Consulting
  */
 export async function checkPaymentVolume(
-  volumeThreshold: number = 10000 // $10,000 default threshold
+  volumeThreshold: number = 10000
 ): Promise<{ totalVolume: number; shouldAlert: boolean }> {
   try {
     const db = await getFirestore();
@@ -161,7 +159,7 @@ export async function checkPaymentVolume(
     todayMetrics.docs.forEach((doc) => {
       const data = doc.data();
       if (data.amount && data.currency === 'usd') {
-        totalVolume += data.amount / 100; // Convert cents to dollars
+        totalVolume += data.amount / 100;
       }
     });
 
@@ -174,7 +172,7 @@ export async function checkPaymentVolume(
     return { totalVolume, shouldAlert };
   } catch (error) {
     logger.error('Failed to check payment volume', {
-      error: error instanceof Error ? error.message : String(error),
+      error: getErrorMessage(error),
     });
     return { totalVolume: 0, shouldAlert: false };
   }
@@ -209,15 +207,9 @@ async function triggerPaymentFailureAlert(
       totalPayments,
       failedPayments,
     });
-
-    // Here you could integrate with external alerting services like:
-    // - Slack webhook
-    // - Email service
-    // - PagerDuty
-    // - Custom notification system
   } catch (error) {
     logger.error('Failed to trigger payment failure alert', {
-      error: error instanceof Error ? error.message : String(error),
+      error: getErrorMessage(error),
     });
   }
 }
@@ -250,7 +242,7 @@ async function triggerHighVolumeAlert(
     });
   } catch (error) {
     logger.error('Failed to trigger high volume alert', {
-      error: error instanceof Error ? error.message : String(error),
+      error: getErrorMessage(error),
     });
   }
 }
@@ -292,7 +284,7 @@ export async function getPaymentMetricsSummary(
       if (data.status === 'success') {
         successfulPayments++;
         if (data.amount && data.currency === 'usd') {
-          totalVolume += data.amount / 100; // Convert cents to dollars
+          totalVolume += data.amount / 100;
         }
       } else if (data.status === 'failed') {
         failedPayments++;
@@ -311,7 +303,7 @@ export async function getPaymentMetricsSummary(
     };
   } catch (error) {
     logger.error('Failed to get payment metrics summary', {
-      error: error instanceof Error ? error.message : String(error),
+      error: getErrorMessage(error),
     });
     return {
       totalPayments: 0,
@@ -338,7 +330,6 @@ export async function cleanupOldMetrics(
     const db = await getFirestore();
     const now = new Date();
 
-    // Clean up old metrics
     const metricsCutoff = new Date(now);
     metricsCutoff.setDate(metricsCutoff.getDate() - metricsRetentionDays);
 
@@ -354,7 +345,6 @@ export async function cleanupOldMetrics(
       await batch.commit();
     }
 
-    // Clean up old alerts
     const alertsCutoff = new Date(now);
     alertsCutoff.setDate(alertsCutoff.getDate() - alertsRetentionDays);
 
@@ -376,7 +366,7 @@ export async function cleanupOldMetrics(
     });
   } catch (error) {
     logger.error('Payment metrics cleanup failed', {
-      error: error instanceof Error ? error.message : String(error),
+      error: getErrorMessage(error),
     });
   }
 }

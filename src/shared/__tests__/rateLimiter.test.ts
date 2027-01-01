@@ -1,6 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// Mock the framework logger (in-memory path logs on block/reset)
 vi.mock('../logger.js', () => ({
   logger: {
     warn: vi.fn(),
@@ -24,7 +23,6 @@ const TEST_CONFIG = {
 
 describe('checkRateLimit (in-memory)', () => {
   beforeEach(() => {
-    // Reset rate limit store between tests
     resetRateLimit('test-key');
     resetRateLimit('other-key');
   });
@@ -33,7 +31,7 @@ describe('checkRateLimit (in-memory)', () => {
     const result = await checkRateLimit('test-key', TEST_CONFIG);
 
     expect(result.allowed).toBe(true);
-    expect(result.remaining).toBe(2); // 3 max - 1 used
+    expect(result.remaining).toBe(2);
     expect(result.blockRemainingSeconds).toBeNull();
   });
 
@@ -42,16 +40,14 @@ describe('checkRateLimit (in-memory)', () => {
     const result = await checkRateLimit('test-key', TEST_CONFIG);
 
     expect(result.allowed).toBe(true);
-    expect(result.remaining).toBe(1); // 3 max - 2 used
+    expect(result.remaining).toBe(1);
   });
 
   it('blocks after max attempts exceeded', async () => {
-    // Use all 3 attempts
     await checkRateLimit('test-key', TEST_CONFIG);
     await checkRateLimit('test-key', TEST_CONFIG);
     await checkRateLimit('test-key', TEST_CONFIG);
 
-    // 4th request should be blocked
     const result = await checkRateLimit('test-key', TEST_CONFIG);
 
     expect(result.allowed).toBe(false);
@@ -65,7 +61,6 @@ describe('checkRateLimit (in-memory)', () => {
     await checkRateLimit('test-key', TEST_CONFIG);
     await checkRateLimit('test-key', TEST_CONFIG);
 
-    // Different key should still be allowed
     const result = await checkRateLimit('other-key', TEST_CONFIG);
     expect(result.allowed).toBe(true);
     expect(result.remaining).toBe(2);
@@ -74,15 +69,12 @@ describe('checkRateLimit (in-memory)', () => {
 
 describe('resetRateLimit', () => {
   it('clears rate limit allowing new requests', async () => {
-    // Exhaust attempts
     await checkRateLimit('test-key', TEST_CONFIG);
     await checkRateLimit('test-key', TEST_CONFIG);
     await checkRateLimit('test-key', TEST_CONFIG);
 
-    // Reset
     resetRateLimit('test-key');
 
-    // Should be allowed again
     const result = await checkRateLimit('test-key', TEST_CONFIG);
     expect(result.allowed).toBe(true);
     expect(result.remaining).toBe(2);
@@ -110,7 +102,6 @@ describe('getRateLimitStatus', () => {
     const status = getRateLimitStatus('test-key', TEST_CONFIG);
     expect(status.remaining).toBe(1);
 
-    // Check again — should be same (no attempt consumed)
     const status2 = getRateLimitStatus('test-key', TEST_CONFIG);
     expect(status2.remaining).toBe(1);
   });

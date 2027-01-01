@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 
 import { isFirestoreConfigured } from '../utils/detectFirestore';
 
@@ -6,7 +6,6 @@ describe('isFirestoreConfigured', () => {
   const originalEnv = { ...process.env };
 
   beforeEach(() => {
-    // Clear all relevant env vars
     delete process.env.FUNCTION_NAME;
     delete process.env.FIREBASE_CONFIG;
     delete process.env.FIREBASE_PROJECT_ID;
@@ -15,7 +14,6 @@ describe('isFirestoreConfigured', () => {
   });
 
   afterEach(() => {
-    // Restore original env
     process.env = { ...originalEnv };
   });
 
@@ -41,7 +39,6 @@ describe('isFirestoreConfigured', () => {
 
   it('returns false when only partial credentials are set', () => {
     process.env.FIREBASE_PROJECT_ID = 'my-project';
-    // Missing CLIENT_EMAIL and PRIVATE_KEY
 
     expect(isFirestoreConfigured()).toBe(false);
   });

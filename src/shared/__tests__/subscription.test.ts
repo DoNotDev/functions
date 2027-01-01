@@ -1,6 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
 
-// Mock Firebase deps (only getTierFromPriceId is pure)
 vi.mock('@donotdev/firebase/server', () => ({
   getFirebaseAdminAuth: vi.fn(),
   getFirebaseAdminFirestore: vi.fn(),

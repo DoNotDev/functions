@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/visitor.ts
-
 /**
  * @fileoverview Site visitors as callers (C2-B)
  * @description A widget visitor (a chat on one of many sites) is no user: the widget sends its
@@ -14,7 +12,7 @@
  * @author AMBROISE PARK Consulting
  */
 
-import { DEFAULT_SUBSCRIPTION } from '@donotdev/core/server';
+import { DEFAULT_SUBSCRIPTION, USER_ROLES } from '@donotdev/core/server';
 import type { RequestHeaderReader } from '@donotdev/core/server';
 
 import type { CallerSession } from './caller.js';
@@ -60,7 +58,7 @@ export interface VisitorOptions {
  */
 export function visitorSession(tenantId: string, visitorId: string): CallerSession {
   return {
-    caller: { uid: null, role: 'guest', tier: DEFAULT_SUBSCRIPTION.tier, memberships: [], visitor: { tenantId, visitorId } },
+    caller: { uid: null, role: USER_ROLES.GUEST, tier: DEFAULT_SUBSCRIPTION.tier, memberships: [], visitor: { tenantId, visitorId } },
     appMetadata: { tenant_id: tenantId },
   };
 }

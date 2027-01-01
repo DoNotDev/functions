@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/index.d.ts
-
 /**
  * @fileoverview Firebase Functions
  * @description Barrel exports for Firebase Cloud Functions. Provides centralized access to all Firebase function modules.

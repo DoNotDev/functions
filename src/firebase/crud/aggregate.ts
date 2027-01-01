@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/crud/aggregate.ts
-
 /**
  * @fileoverview Generic function to aggregate entities with metrics and grouping.
  * @description Provides a reusable implementation for computing aggregations on Firestore collections.
@@ -10,6 +8,7 @@
  * @author AMBROISE PARK Consulting
  */
 
+import { logger } from 'firebase-functions/v2';
 import type { CallableRequest } from 'firebase-functions/v2/https';
 import * as v from 'valibot';
 
@@ -31,8 +30,8 @@ import {
 } from '../../shared/crud/access.js';
 import { DoNotDevError } from '../../shared/utils.js';
 import { createBaseFunction } from '../baseFunction.js';
-import { CRUD_CONFIG } from '../config/constants.js';
 import { firestoreWhereOp } from './whereOperator.js';
+import { CRUD_CONFIG } from '../config/constants.js';
 
 /** Supported aggregation operations */
 export type AggregateOperation = 'count' | 'sum' | 'avg' | 'min' | 'max';
@@ -49,8 +48,7 @@ export interface MetricDefinition {
   filter?: {
     field: string;
     operator: '==' | '!=' | '>' | '<' | '>=' | '<=';
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-    value: any;
+    value: unknown;
   };
 }
 
@@ -69,15 +67,13 @@ export interface AggregateConfig {
   /** Group by configurations */
   groupBy?: GroupByDefinition[];
   /** Optional global filters */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported request type; consumers reading where values would get unknown (breaking)
-  where?: Array<[string, any, any]>;
+  where?: Array<[string, unknown, unknown]>;
 }
 
 /** Request schema for aggregate function */
 interface AggregateRequest {
   /** Optional runtime filters (merged with config filters) */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported request type; consumers reading where values would get unknown (breaking)
-  where?: Array<[string, any, any]>;
+  where?: Array<[string, unknown, unknown]>;
   /** Optional date range filter */
   dateRange?: {
     field: string;
@@ -119,11 +115,9 @@ function canAggregateField(
   schema: unknown,
   caller: Caller
 ): boolean {
-  // '*' is always allowed (count all)
   if (fieldName === '*') return true;
 
   const visibility = getFieldVisibilityFromSchema(schema, fieldName);
-  // Unknown visibility levels are denied
   if (visibility !== undefined && !isFieldVisibility(visibility)) return false;
   return isFieldVisible(visibility, caller);
 }
@@ -136,8 +130,24 @@ function getPriceOrNumberValue(raw: unknown): number {
   if (raw != null && typeof raw === 'object' && 'amount' in raw) {
     return effectivePrice(raw) ?? NaN;
   }
+  if (raw == null || raw === '') return NaN;
   const n = Number(raw);
   return Number.isFinite(n) ? n : NaN;
+}
+
+/**
+ * A `dateRange` bound as the field stores it: the framework stores dates as text (an ISO instant
+ * for a timestamp, a day or an instant of that day for a `date` field), and Firestore never
+ * matches a `Date` with text. The end of a `date` range covers its whole day.
+ */
+function dateBound(bound: string, side: 'start' | 'end', field: string, kind: string | undefined): string {
+  if (kind !== 'date' && kind !== 'timestamp') return bound;
+  const at = new Date(bound);
+  if (Number.isNaN(at.getTime()))
+    throw new DoNotDevError(`dateRange of '${field}': '${bound}' is not a date`, 'invalid-argument');
+  if (kind === 'timestamp') return at.toISOString();
+  const day = at.toISOString().slice(0, 10);
+  return side === 'start' ? day : `${day}T23:59:59.999Z`;
 }
 
 /**
@@ -150,34 +160,50 @@ function getNumericValue(doc: Record<string, unknown>, field: string): number {
 }
 
 /**
+ * The lowest or highest value of a field: a number, or the text as stored when no value is a
+ * number (dates are stored as ISO text, which sorts by time); `null` when there is none.
+ */
+function extremum(
+  docs: Record<string, unknown>[],
+  field: string,
+  wins: (a: number | string, b: number | string) => boolean
+): number | string | null {
+  const best = <T extends number | string>(values: T[]): T | null =>
+    values.reduce<T | null>((kept, value) => (kept === null || wins(value, kept) ? value : kept), null);
+  const texts = docs.map((doc) => doc[field]).filter((value) => typeof value === 'string' && value !== '');
+  return best(docs.map((doc) => getNumericValue(doc, field)).filter(Number.isFinite)) ?? best(texts as string[]);
+}
+
+/**
  * Computes a single metric on a dataset
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: filter comparisons rely on JS relational coercion over mixed DB values (null/number/string), which TS rejects on unknown
-function computeMetric(docs: any[], metric: MetricDefinition): number | null {
-  // Apply metric-level filter if specified
+function computeMetric(
+  docs: Record<string, unknown>[],
+  metric: MetricDefinition
+): number | string | null {
   let filtered = docs;
-  if (metric.filter) {
+  const { filter } = metric;
+  if (filter) {
+    const target = Number(filter.value);
     filtered = docs.filter((doc) => {
-      const value = doc[metric.filter!.field];
+      const value = doc[filter.field];
       const comparable =
         value != null && typeof value === 'object' && 'amount' in value
           ? getPriceOrNumberValue(value)
-          : typeof value === 'number' || value == null
-            ? value
-            : Number(value);
-      switch (metric.filter!.operator) {
+          : Number(value);
+      switch (filter.operator) {
         case '==':
-          return value === metric.filter!.value;
+          return value === filter.value;
         case '!=':
-          return value !== metric.filter!.value;
+          return value !== filter.value;
         case '>':
-          return comparable > metric.filter!.value;
+          return comparable > target;
         case '<':
-          return comparable < metric.filter!.value;
+          return comparable < target;
         case '>=':
-          return comparable >= metric.filter!.value;
+          return comparable >= target;
         case '<=':
-          return comparable <= metric.filter!.value;
+          return comparable <= target;
         default:
           return true;
       }
@@ -196,37 +222,15 @@ function computeMetric(docs: any[], metric: MetricDefinition): number | null {
     }
 
     case 'avg': {
-      if (filtered.length === 0) return null;
-      const sum = filtered.reduce((s, doc) => {
-        const val = getNumericValue(doc, metric.field);
-        return s + (Number.isFinite(val) ? val : 0);
-      }, 0);
-      return sum / filtered.length;
+      const values = filtered.map((doc) => getNumericValue(doc, metric.field)).filter(Number.isFinite);
+      return values.length === 0 ? null : values.reduce((sum, val) => sum + val, 0) / values.length;
     }
 
-    case 'min': {
-      if (filtered.length === 0) return null;
-      return filtered.reduce(
-        (min, doc) => {
-          const val = getNumericValue(doc, metric.field);
-          if (!Number.isFinite(val)) return min;
-          return min === null ? val : Math.min(min, val);
-        },
-        null as number | null
-      );
-    }
+    case 'min':
+      return extremum(filtered, metric.field, (a, b) => a < b);
 
-    case 'max': {
-      if (filtered.length === 0) return null;
-      return filtered.reduce(
-        (max, doc) => {
-          const val = getNumericValue(doc, metric.field);
-          if (!Number.isFinite(val)) return max;
-          return max === null ? val : Math.max(max, val);
-        },
-        null as number | null
-      );
-    }
+    case 'max':
+      return extremum(filtered, metric.field, (a, b) => a > b);
 
     default:
       return null;
@@ -275,7 +279,6 @@ export function aggregateEntitiesLogicFactory(
     const { caller } = context;
     assertReadAudience(descriptor, caller);
 
-    // Validate that user can access the fields being aggregated
     const allFields = new Set<string>();
 
     config.metrics?.forEach((m) => allFields.add(m.field));
@@ -293,8 +296,6 @@ export function aggregateEntitiesLogicFactory(
       }
     }
 
-    // The request's own filters (a `where`, the `dateRange` field) are the caller's: a field
-    // its role does not see is refused, or a filter could bisect a hidden value
     assertFieldsReadable(
       descriptor,
       [
@@ -304,75 +305,59 @@ export function aggregateEntitiesLogicFactory(
       caller
     );
 
-    // Build query with filters
     let query: FirebaseFirestore.Query = db.collection(collection);
 
-    // The read rule (core/schemas crud/read): below admin, the rows a list would return
-    // (no hidden status); the admin SDK skips the database rules, so this is the only check
     for (const clause of readFilterOf(descriptor, caller, new Date())) {
       query = query.where(clause.field, firestoreWhereOp(clause.field, clause.operator), clause.value);
     }
 
-    // Below admin, the caller's own rows (an entity with owners)
     for (const clause of ownershipFilterOf(ownership, caller, false)) {
       query = query.where(clause.field, '==', clause.value);
     }
 
-    // Apply config-level filters
     const whereFilters = [...(config.where || []), ...(data.where || [])];
     for (const [field, operator, value] of whereFilters) {
       query = query.where(field, firestoreWhereOp(field, operator), value);
     }
 
-    // Apply date range filter if specified
     if (data.dateRange) {
       const { field, start, end } = data.dateRange;
+      const kind = descriptor.fields[field]?.value.kind;
       if (start) {
-        query = query.where(field, '>=', new Date(start));
+        query = query.where(field, '>=', dateBound(start, 'start', field, kind));
       }
       if (end) {
-        query = query.where(field, '<=', new Date(end));
+        query = query.where(field, '<=', dateBound(end, 'end', field, kind));
       }
     }
 
-    // W14: Cap document fetch to avoid OOM on large collections.
-    // Aggregations on more than MAX_AGGREGATE_DOCS documents require server-side
-    // Firestore COUNT/SUM queries (not yet used here) or pre-computed summaries.
-    //
-    // Architecture decision — full collection fetch for aggregations:
-    // Firestore's free tier has no server-side aggregation beyond count().
-    // Operations like sum, avg, min, and max require reading documents
-    // client-side. This full-fetch approach is the only option without
-    // paid extensions. For large collections (>10k docs), consumers should
-    // use Firestore Extensions, BigQuery export, or pre-computed summary
-    // documents updated via Cloud Functions triggers.
-    // MAX_AGGREGATE_DOCS provides a safety limit to prevent OOM in Cloud
-    // Functions (default 256MB memory).
     const MAX_AGGREGATE_DOCS = 10_000;
-    const snapshot = await query.limit(MAX_AGGREGATE_DOCS).get();
-    const docs: Record<string, unknown>[] = snapshot.docs.map((doc) => ({
+    const snapshot = await query.limit(MAX_AGGREGATE_DOCS + 1).get();
+    const truncated = snapshot.docs.length > MAX_AGGREGATE_DOCS;
+    if (truncated)
+      logger.warn(`[aggregate_entities] More than ${MAX_AGGREGATE_DOCS} documents: the totals cover the first ones only`, {
+        collection,
+      });
+    const docs: Record<string, unknown>[] = snapshot.docs.slice(0, MAX_AGGREGATE_DOCS).map((doc) => ({
       id: doc.id,
       ...doc.data(),
     }));
 
-    // Compute top-level metrics
-    const metrics: Record<string, number | null> = {};
+    const metrics: Record<string, number | string | null> = {};
     if (config.metrics) {
       for (const metric of config.metrics) {
         metrics[metric.as] = computeMetric(docs, metric);
       }
     }
 
-    // Compute grouped metrics
     const groups: Record<
       string,
-      Record<string, Record<string, number | null>>
+      Record<string, Record<string, number | string | null>>
     > = {};
     if (config.groupBy) {
       for (const groupConfig of config.groupBy) {
         const groupedDocs = new Map<string, Record<string, unknown>[]>();
 
-        // Group documents by field value
         for (const doc of docs) {
           const groupValue = String(doc[groupConfig.field] ?? 'null');
           if (!groupedDocs.has(groupValue)) {
@@ -381,8 +366,7 @@ export function aggregateEntitiesLogicFactory(
           groupedDocs.get(groupValue)!.push(doc);
         }
 
-        // Compute metrics for each group
-        const groupResults: Record<string, Record<string, number | null>> = {};
+        const groupResults: Record<string, Record<string, number | string | null>> = {};
         for (const [groupValue, groupDocs] of groupedDocs) {
           groupResults[groupValue] = {};
           for (const metric of groupConfig.metrics) {
@@ -403,6 +387,7 @@ export function aggregateEntitiesLogicFactory(
       meta: {
         collection,
         totalDocs: docs.length,
+        truncated,
         computedAt: new Date().toISOString(),
       },
     };
@@ -450,7 +435,7 @@ export function aggregateEntitiesLogicFactory(
  * //       Sold: { count: 50, value: 1500000 },
  * //     }
  * //   },
- * //   meta: { collection: 'cars', totalDocs: 150, computedAt: '...' }
+ * //   meta: { collection: 'cars', totalDocs: 150, computedAt: '...', truncated: false }
  * // }
  * ```
  *
@@ -460,8 +445,7 @@ export function aggregateEntitiesLogicFactory(
  */
 export const aggregateEntities = (
   collection: string,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  documentSchema: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>,
+  documentSchema: v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>>,
   config: AggregateConfig,
   entity?: Entity
 ) => {

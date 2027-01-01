@@ -1,5 +1,3 @@
-// packages/functions/src/shared/utils/internal/index.ts
-
 /**
  * @fileoverview Internal utilities barrel exports
  * @description Centralized exports for internal utility functions

@@ -1,5 +1,3 @@
-// packages/functions/src/shared/billing/firestoreIdempotency.ts
-
 /**
  * @fileoverview Firestore webhook idempotency store
  * @description `webhook_idempotency` collection, transactional reservations.

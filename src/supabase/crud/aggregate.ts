@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/crud/aggregate.ts
-
 /**
  * @fileoverview Supabase function aggregating entity rows as their caller, in the database
  * @description COUNT, SUM, AVG, MIN, MAX, grouped or not, computed by Postgres through the data
@@ -36,6 +34,9 @@ export type AggregateEntityRequest = {
   groupBy?: string[];
 };
 
+/** An aggregate's answer: a number; for a `min` or `max`, the value as stored, `null` when there is none. */
+export type AggregateValue = number | string | null;
+
 /** Alias of the aggregate in the select. */
 const VALUE = 'value';
 
@@ -53,8 +54,8 @@ function columnOf(target: CrudTarget, field: string): string {
  * @param target - The entity's target
  * @param actor - The caller and its client
  * @param data - Filters, the operation and its field, the group fields
- * @returns `{ value }`: a number, or a number per group key (`|`-joined group values)
- * @throws {DoNotDevError} `invalid-argument` (a field the entity lacks), `permission-denied` (a column the caller may not read), `internal`
+ * @returns `{ value }`, or one value per group key (`|`-joined group values): a number, and for a `min` or `max` the value as stored (a date, a text), `null` when there is none
+ * @throws {DoNotDevError} `invalid-argument` (a field the entity lacks, a `min` or `max` of an encrypted field), `permission-denied` (a column the caller may not read), `internal`
  *
  * @version 0.3.0
  * @since 0.5.0
@@ -63,10 +64,14 @@ export async function aggregateEntities(
   target: CrudTarget,
   actor: WriteActor,
   data: AggregateEntityRequest
-): Promise<{ value: number | Record<string, number> }> {
+): Promise<{ value: AggregateValue | Record<string, AggregateValue> }> {
   const { where = [], aggregate, groupBy = [] } = data;
   const groups = groupBy.map((field) => columnOf(target, field));
   const counted = aggregate.operation === 'count';
+  const extremum = aggregate.operation === 'min' || aggregate.operation === 'max';
+  if (extremum && target.piiFields.includes(aggregate.field)) {
+    throw new DoNotDevError(`${aggregate.operation} of '${aggregate.field}': the field is encrypted`, 'invalid-argument');
+  }
   const table = actor.db.from(target.collection);
 
   const total = counted ? `${VALUE}:count()` : `${VALUE}:${columnOf(target, aggregate.field)}.${aggregate.operation}()`;
@@ -76,10 +81,14 @@ export async function aggregateEntities(
   if (error) throw databaseError(error, target, 'aggregate');
   // why: a runtime select string types rows as a parser-error type; they are plain objects
   const results = (rows ?? []) as unknown as Record<string, unknown>[];
-  const numberOf = (row: Record<string, unknown> | undefined): number => Number(row?.[VALUE] ?? 0) || 0;
-  if (groups.length === 0) return { value: numberOf(results[0]) };
+  const valueOf = (row: Record<string, unknown> | undefined): AggregateValue => {
+    const value = row?.[VALUE] ?? null;
+    if (extremum) return typeof value === 'number' || value === null ? value : String(value);
+    return Number(value) || 0;
+  };
+  if (groups.length === 0) return { value: valueOf(results[0]) };
   return {
-    value: Object.fromEntries(results.map((row) => [groups.map((column) => String(row[column])).join('|'), numberOf(row)])),
+    value: Object.fromEntries(results.map((row) => [groups.map((column) => String(row[column])).join('|'), valueOf(row)])),
   };
 }
 

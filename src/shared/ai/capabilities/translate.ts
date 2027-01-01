@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/translate.ts
-
 /**
  * @fileoverview Server-side texts of the AI capabilities, in the request language
  * @description Every text a capability shows (titles, prompts, replies, router outcomes) is

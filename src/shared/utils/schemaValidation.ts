@@ -1,5 +1,3 @@
-// packages/functions/src/shared/utils/schemaValidation.ts
-
 /**
  * @fileoverview DRY utilities for schema validation across all functions
  * @description Provides reusable patterns for Firebase and Vercel functions
@@ -21,8 +19,7 @@ import * as v from 'valibot';
  * @author AMBROISE PARK Consulting
  */
 export function validateRequestData<T>(
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-  data: any,
+  data: unknown,
   defaultSchema: v.BaseSchema<unknown, T, v.BaseIssue<unknown>>,
   customSchema?: v.BaseSchema<unknown, T, v.BaseIssue<unknown>>
 ): { success: true; data: T } | { success: false; error: string } {
@@ -127,10 +124,8 @@ export function createFirebaseFunction<TRequest, TResponse>(
   const internalHandler = withSchemaValidation(defaultSchema, handler);
 
   return {
-    // Standard function (no custom schema)
     standard: (request: CallableRequest<TRequest>) => internalHandler(request),
 
-    // Custom schema function
     withSchema: (
       request: CallableRequest<TRequest>,
       customSchema: v.BaseSchema<unknown, TRequest, v.BaseIssue<unknown>>

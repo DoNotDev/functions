@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/crud/get.ts
-
 /**
  * @fileoverview Supabase function reading one entity row as its caller
  * @description The row is read with the caller's client (`asCaller`): the database's policies

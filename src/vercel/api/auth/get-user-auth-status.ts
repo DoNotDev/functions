@@ -1,5 +1,3 @@
-// packages/functions/src/vercel/api/auth/get-user-auth-status.ts
-
 /**
  * @fileoverview Get user authentication status API handler
  * @description Vercel API route for retrieving user authentication status
@@ -11,8 +9,8 @@
 
 import type { NextApiRequest, NextApiResponse } from 'next';
 
-import { handleError } from '../../../shared/errorHandling.js';
 import { verifyAuthToken } from '../../../shared/utils/internal/auth.js';
+import { answerError } from '../../errorResponse.js';
 
 export default async function handler(
   req: NextApiRequest,
@@ -23,7 +21,6 @@ export default async function handler(
   }
 
   try {
-    // C1: verify JWT — previously only checked header presence.
     const uid = await verifyAuthToken(req);
     const { getFirebaseAdminAuth } = await import('@donotdev/firebase/server');
     const user = await getFirebaseAdminAuth().getUser(uid);
@@ -36,6 +33,6 @@ export default async function handler(
       disabled: user.disabled,
     });
   } catch (error) {
-    throw handleError(error);
+    return answerError(res, error);
   }
 }

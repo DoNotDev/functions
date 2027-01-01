@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/oauth/disconnect.ts
-
 /**
  * @fileoverview OAuth disconnect Supabase Edge Function
  * @description Supabase Edge Function for disconnecting OAuth providers
@@ -11,15 +9,13 @@
 
 import * as v from 'valibot';
 
-import {
-  OAUTH_PARTNERS,
-  type OAuthPartnerId,
-  type OAuthPurpose,
-} from '@donotdev/core/server';
+import type { OAuthPartnerId, OAuthPurpose } from '@donotdev/core/server';
 
+import { DoNotDevError } from '../../shared/errorHandling.js';
+import { revokeProviderTokens } from '../../shared/oauth/revokeToken.js';
 import { createSupabaseHandler } from '../baseFunction.js';
-import { createAdminClient } from '../serviceClient.js';
 import type { SupabaseHandlerContext } from '../baseFunction.js';
+import { createAdminClient } from '../serviceClient.js';
 
 const disconnectSchema = v.object({
   provider: v.string() as v.BaseSchema<
@@ -56,38 +52,25 @@ export function createDisconnect() {
     ) => {
       const { provider, purpose } = data;
 
-      // Get existing connection to revoke token
       const supabaseAdmin = createAdminClient();
-      const { data: connection } = await supabaseAdmin
+      const { data: connection, error: readError } = await supabaseAdmin
         .from('oauth_connections')
         .select('credentials')
         .eq('user_id', ctx.uid)
         .eq('provider', provider)
         .eq('purpose', purpose)
-        .single();
+        .maybeSingle();
 
-      // Revoke token if possible
-      if (connection?.credentials?.accessToken) {
-        const endpoints = OAUTH_PARTNERS[provider];
-        const revokeUrl = 'revokeUrl' in endpoints ? endpoints.revokeUrl : null;
-        if (revokeUrl) {
-          try {
-            await fetch(revokeUrl.toString(), {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/x-www-form-urlencoded',
-              },
-              body: new URLSearchParams({
-                token: connection.credentials.accessToken,
-              }).toString(),
-            });
-          } catch (e) {
-            console.warn(`Failed to revoke token for ${provider}:`, e);
-          }
-        }
+      if (readError) {
+        console.warn(
+          `Failed to read the ${provider} connection to revoke it:`,
+          readError.message
+        );
       }
+      const revocationFailed = readError
+        ? true
+        : await revokeProviderTokens(provider, connection?.credentials ?? {});
 
-      // Delete connection
       const { error } = await supabaseAdmin
         .from('oauth_connections')
         .delete()
@@ -96,10 +79,15 @@ export function createDisconnect() {
         .eq('purpose', purpose);
 
       if (error) {
-        throw new Error(`Failed to disconnect: ${error.message}`);
+        throw new DoNotDevError(
+          `Failed to disconnect: ${error.message}`,
+          'internal'
+        );
       }
 
-      return { success: true };
+      return revocationFailed
+        ? { success: true, revocationFailed }
+        : { success: true };
     }
   );
 }

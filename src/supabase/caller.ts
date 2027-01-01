@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/caller.ts
-
 /**
  * @fileoverview Who calls, and the database acting as them (S1, A1-A, A2-B, C1-A, C2-B)
  * @description Every request a user, a guest, a visitor or an AI task makes runs as its caller,
@@ -27,17 +25,18 @@
 import { createClient } from '@supabase/supabase-js';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { createRemoteJWKSet, importJWK, jwtVerify, SignJWT } from 'jose';
-import type { JWK, JWTPayload, JWTVerifyGetKey } from 'jose';
+import type { JWK, JWTVerifyGetKey } from 'jose';
 
 import {
   DEFAULT_SUBSCRIPTION,
   DoNotDevError,
+  USER_ROLES,
   membershipEntity,
 } from '@donotdev/core/server';
 import type { Caller, UserRole } from '@donotdev/core/server';
 import { defaultFieldMapper } from '@donotdev/supabase/server';
 
-import { getDenoEnv } from '../shared/denoEnv.js';
+import { readEnv } from '../shared/env.js';
 import { effectiveTier } from '../shared/utils.js';
 
 /** Secret holding the private signing JWK (JSON, with `kid`) the project trusts. */
@@ -71,16 +70,21 @@ export interface CallerSession {
    * agent acted. Absent for the user's own session.
    */
   readonly clientId?: string;
+  /**
+   * The client address of a guest's request, copied into the minted token: the database counts
+   * a guest's creates by it (`Entity.rateLimit.create`).
+   */
+  readonly clientIp?: string;
 }
 
 /** The caller with no session: a guest (`anon`). */
-export const GUEST_CALLER: Caller = Object.freeze({ uid: null, role: 'guest', tier: DEFAULT_SUBSCRIPTION.tier, memberships: [] });
+export const GUEST_CALLER: Caller = Object.freeze({ uid: null, get role() { return USER_ROLES.GUEST; }, tier: DEFAULT_SUBSCRIPTION.tier, memberships: [] });
 
 /** The guest's session. */
 export const GUEST_SESSION: CallerSession = Object.freeze({ caller: GUEST_CALLER, appMetadata: {} });
 
 function env(key: string): string {
-  return ('Deno' in globalThis ? getDenoEnv()?.get(key) : process.env[key]) || '';
+  return readEnv(key) || '';
 }
 
 function envOrThrow(key: string): string {
@@ -122,7 +126,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  */
 export function userRoleOf(appMetadata: Readonly<Record<string, unknown>> | null | undefined): UserRole {
   const role = (appMetadata ?? {}).role;
-  return typeof role === 'string' && role ? (role as UserRole) : 'user';
+  return typeof role === 'string' && role ? (role as UserRole) : USER_ROLES.USER;
 }
 
 /**
@@ -146,7 +150,7 @@ export function sessionOfClaims(
   const aal = claims.aal === 'aal1' || claims.aal === 'aal2' ? claims.aal : undefined;
   const caller: Caller = {
     uid: claims.sub,
-    role: anonymous ? 'guest' : userRoleOf(appMetadata),
+    role: anonymous ? USER_ROLES.GUEST : userRoleOf(appMetadata),
     tier: anonymous ? DEFAULT_SUBSCRIPTION.tier : effectiveTier(appMetadata.subscription, now),
     memberships: [],
     ...(aal ? { aal } : {}),
@@ -210,9 +214,9 @@ const TIER_ROLE_PREFIX = 'dndev_user_';
 export function databaseRoleOf(caller: Caller): string {
   if (caller.visitor) return 'dndev_visitor';
   if (caller.uid === null) return 'anon';
-  if (caller.role === 'super') return 'dndev_super';
-  if (caller.role === 'admin') return 'dndev_admin';
-  if (caller.role !== 'user') return 'authenticated';
+  if (caller.role === USER_ROLES.SUPER) return 'dndev_super';
+  if (caller.role === USER_ROLES.ADMIN) return 'dndev_admin';
+  if (caller.role !== USER_ROLES.USER) return 'authenticated';
   const given = caller.databaseRole;
   return given?.startsWith(TIER_ROLE_PREFIX) && caller.tier !== DEFAULT_SUBSCRIPTION.tier ? given : 'dndev_user';
 }
@@ -235,7 +239,7 @@ async function signingKey(): Promise<{ key: CryptoKey | Uint8Array; kid: string 
  * `aud` `authenticated`, `sub` (the user; a visitor's id; none for a guest), `role` (its
  * database role), `iat`, `exp` ({@link CALLER_TOKEN_TTL_SECONDS}), `app_metadata` (a visitor's:
  * `tenant_id`), `is_anonymous`, `aal` (copied), `client_id` (an agent's, copied: MCP audit and
- * attribution), `dndev_via: 'service'`.
+ * attribution), `client_ip` (a guest's), `dndev_via: 'service'`.
  *
  * @param session - The caller and its `app_metadata`
  * @param now - Epoch milliseconds of the mint
@@ -253,10 +257,11 @@ export async function mintCallerToken(session: CallerSession, now: number = Date
   const jwt = new SignJWT({
     role: databaseRoleOf(caller),
     app_metadata: caller.visitor ? { tenant_id: caller.visitor.tenantId } : session.appMetadata,
-    is_anonymous: !caller.visitor && caller.uid !== null && caller.role === 'guest',
+    is_anonymous: !caller.visitor && caller.uid !== null && caller.role === USER_ROLES.GUEST,
     dndev_via: SERVICE_VIA,
     ...(caller.aal ? { aal: caller.aal } : {}),
     ...(session.clientId ? { client_id: session.clientId } : {}),
+    ...(session.clientIp ? { client_ip: session.clientIp } : {}),
   })
     .setProtectedHeader({ alg: 'ES256', kid, typ: 'JWT' })
     .setIssuer(authIssuer())

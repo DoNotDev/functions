@@ -1,16 +1,8 @@
-// packages/functions/src/shared/ai/capabilities/__tests__/list.test.ts
-// ai/list: the first welcome whose when holds, typing (condition + session cap), capabilities
-// disabled or when-false hidden, the client's fills only, scope filtered, and the context rule:
-// resume your own, a signed-in caller adopts a live guest context, another caller's or an expired
-// guest's gets a new one. Signed in, `resume` continues the conversation they acted in, with its
-// last turns as sent; « New » (`restart`) is acted at once; a guest never reads turns back. An
-// agent (`act`) never gets a capability not offered on mcp. One kept out of the chat is never a
-// card, nor a button, for anyone.
+import * as v from 'valibot';
+import { beforeEach, describe, expect, it } from 'vitest';
 
 import { AI_LIMITS } from '@donotdev/core/server';
 import type { CallerIdentity, ListRequest, ListResult } from '@donotdev/core/server';
-import * as v from 'valibot';
-import { beforeEach, describe, expect, it } from 'vitest';
 
 import { defineCapability } from '../define';
 import { listFor } from '../list';
@@ -126,7 +118,6 @@ describe('listFor', () => {
 
   it('signed-in: first welcome whose when holds, its actions filtered by when, typing open', async () => {
     const result = await list(user);
-    // secret needs can:admin, which the app does not grant
     expect(result.welcome).toEqual({ text: 'Welcome back', actions: [{ name: 'orders', title: 'orders title' }] });
     expect(result.typing).toBe(true);
     expect(names(result)).toEqual(['faq', 'problem', 'orders', 'contact', 'openCart']);
@@ -144,7 +135,6 @@ describe('listFor', () => {
       text: 'Welcome back',
       actions: [{ name: 'contact', title: 'contact title' }, { name: 'faq', title: 'Ask us' }],
     });
-    // a variant the override does not name keeps the code's buttons
     expect((await list(guest)).welcome).toEqual({ text: 'Hello', actions: [{ name: 'faq', title: 'Ask us' }] });
   });
 
@@ -158,7 +148,6 @@ describe('listFor', () => {
   });
 
   it('cards: output schemas only when asked (the screens), never for a browser capability', async () => {
-    // the chat's list (every widget open) carries none
     expect((await list(user)).capabilities.every((c) => c.outputSchema === undefined)).toBe(true);
     const result = await list(user, null, shopAI(), true);
     const problemCard = result.capabilities.find((c) => c.name === 'problem')!;
@@ -166,13 +155,13 @@ describe('listFor', () => {
     expect(result.capabilities.find((c) => c.name === 'openCart')!.outputSchema).toBeUndefined();
   });
 
-  it('a capability not offered on mcp: listed to a person, never to an agent (act)', async () => {
+  it('a capability no call starts: listed to a person, never to an agent (act)', async () => {
     const settle = defineCapability({
       name: 'settle',
       inputSchema: v.object({}),
       outputSchema: v.object({}),
       annotations: { readOnlyHint: true },
-      offeredOn: ['chat', 'button', 'api'],
+      startedBy: ['text', 'button'],
       handler: async () => ({ resultType: 'complete', structuredContent: {} }),
     });
     const ai = shopAI({
@@ -183,10 +172,9 @@ describe('listFor', () => {
     expect(names(await list({ ...user, act: { sub: 'agent-1' } }, null, ai))).not.toContain('settle');
   });
 
-  it('a capability offered on api and mcp only: never a card (chat or screens), nor a button, even to its allowed caller or an agent', async () => {
+  it('a capability started by a call only: never a card (chat or screens), nor a button, even to its allowed caller or an agent', async () => {
     stores = freshStores({ disabled: [], approval: {}, texts: {}, retentionDays: null, welcome: { member: [{ name: 'parcelLabel' }, { name: 'orders' }] } });
     const ai = shopAI({ capabilities: [faq, problem, orders, secret, contact, openCart, parcelLabel] });
-    // u1 holds orders:view: parcelLabel's when holds for them
     const result = await list(user, null, ai, true);
     expect(names(result)).not.toContain('parcelLabel');
     expect(result.welcome.actions.map((a) => a.name)).toEqual(['orders']);
@@ -211,7 +199,6 @@ describe('listFor', () => {
         language: 'en', status: 200, resultType: null, code: null,
       });
     expect(await list(user, contextId, ai)).toMatchObject({ typing: false, limit: 'session-cap-reached' });
-    // a new conversation types again
     expect(await list(user, null, ai)).toMatchObject({ typing: true });
     expect((await list(user, null, ai)).limit).toBeUndefined();
   });
@@ -219,11 +206,9 @@ describe('listFor', () => {
   it('a requested context: own resumed, guest adopted on sign-in, another caller\'s replaced', async () => {
     const { contextId: guestContext } = await list(guest);
     expect((await list(guest, guestContext)).contextId).toBe(guestContext);
-    // sign-in: the live guest context becomes the account's
     expect((await list(user, guestContext)).contextId).toBe(guestContext);
     expect(await stores.contexts.check(guestContext, user)).toBe(true);
     expect(await stores.contexts.check(guestContext, guest)).toBe(false);
-    // another account presenting it gets a new context
     const theirs = await list(other, guestContext);
     expect(theirs.contextId).not.toBe(guestContext);
   });
@@ -240,14 +225,12 @@ describe('listFor', () => {
     for (let i = 1; i <= AI_LIMITS.CONVERSATION_RESUME_MAX + 2; i++)
       await stores.turns.append(typed(acted, `said ${i}`));
     await stores.turns.rate(acted, AI_LIMITS.CONVERSATION_RESUME_MAX + 2, 'up');
-    // opened since, with only the widget's own call (History): no act
     const { contextId: opened } = await list(user);
     await stores.turns.append(widget(opened));
     const result = await listWith(user, { contextId: opened, resume: true });
     expect(result.contextId).toBe(acted);
     const turns = result.turns!;
     expect(turns).toHaveLength(AI_LIMITS.CONVERSATION_RESUME_MAX);
-    // the latest ones, oldest first
     expect(turns[0]).toMatchObject({ seq: 3, text: 'said 3' });
     expect(turns.at(-1)).toEqual({
       seq: AI_LIMITS.CONVERSATION_RESUME_MAX + 2,
@@ -257,7 +240,6 @@ describe('listFor', () => {
       message: { outcome: 'offtopic', text: 'Not my topic', actions: [], typing: true },
       rating: 'up',
     });
-    // without resume: the requested context as before, no turns
     const plain = await list(user, opened);
     expect(plain.contextId).toBe(opened);
     expect(plain.turns).toBeUndefined();
@@ -273,7 +255,6 @@ describe('listFor', () => {
     const result = await listWith(user, { contextId: older, resume: true });
     expect(result.contextId).toBe(older);
     expect(result.turns!.map((t) => t.text)).toEqual(['older']);
-    // nothing requested: the latest
     expect((await listWith(user, { resume: true })).contextId).toBe(newer);
   });
 

@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/utils/rateLimiter.ts
-
 /**
  * @fileoverview Rate limiting utilities for Supabase Edge Functions
  * @description Postgres-based rate limiting via an atomic PostgreSQL function (RPC).
@@ -30,18 +28,20 @@ import type {
   ServerRateLimitResult as RateLimitResult,
 } from '@donotdev/core';
 
+import { DoNotDevError } from '../../shared/errorHandling.js';
+
 export type { RateLimitConfig, RateLimitResult };
 
 export { RATE_LIMIT_CHECK_SQL } from './rateLimitSql.js';
 
 /**
- * Default rate limits (same as Firebase equivalent).
+ * Default rate limits, one per CRUD operation (Firebase and Vercel have their own, by kind of function).
  */
 export const DEFAULT_RATE_LIMITS: Record<string, RateLimitConfig> = {
   api: {
     maxAttempts: 100,
-    windowMs: 60 * 1000, // 1 minute
-    blockDurationMs: 5 * 60 * 1000, // 5 minutes
+    windowMs: 60 * 1000,
+    blockDurationMs: 5 * 60 * 1000,
   },
   create: {
     maxAttempts: 20,
@@ -108,7 +108,6 @@ export async function checkRateLimitWithPostgres(
     });
 
     if (error) {
-      // G70: Distinguish missing function from network/other errors for clearer diagnostics
       const isNotFound =
         error.code === '42883' ||
         (error.message?.includes('function') &&
@@ -171,7 +170,7 @@ export async function isRateLimitBlocked(
     .eq('key', key)
     .maybeSingle();
   if (error) {
-    throw new Error(`[rateLimit] reading the block of "${key}" failed: ${error.message}`);
+    throw new DoNotDevError(`[rateLimit] reading the block of "${key}" failed: ${error.message}`, 'internal');
   }
   const until = (data as { block_until: string | null } | null)?.block_until;
   return typeof until === 'string' && Date.parse(until) > Date.now();

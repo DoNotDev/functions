@@ -1,7 +1,6 @@
 import * as v from 'valibot';
 import { describe, it, expect, vi } from 'vitest';
 
-// Mock external deps
 vi.mock('@donotdev/core/server', () => {
   class DoNotDevError extends Error {
     code: string;
@@ -20,13 +19,8 @@ import { DoNotDevError } from '@donotdev/core/server';
 
 import {
   safeJsonParse,
-  validateCollectionName,
   validateDocument,
 } from '../utils/internal/validation';
-
-// ---------------------------------------------------------------------------
-// safeJsonParse
-// ---------------------------------------------------------------------------
 
 describe('safeJsonParse', () => {
   it('parses valid JSON', () => {
@@ -53,54 +47,6 @@ describe('safeJsonParse', () => {
     expect(safeJsonParse('')).toBe(null);
   });
 });
-
-// ---------------------------------------------------------------------------
-// validateCollectionName (internal version)
-// ---------------------------------------------------------------------------
-
-describe('validateCollectionName (internal)', () => {
-  it('accepts valid names', () => {
-    expect(() => validateCollectionName('users')).not.toThrow();
-    expect(() => validateCollectionName('my-collection')).not.toThrow();
-  });
-
-  it('rejects empty string', () => {
-    expect(() => validateCollectionName('')).toThrow(
-      'Collection name is required'
-    );
-  });
-
-  it('rejects non-string', () => {
-    expect(() => validateCollectionName(null as any)).toThrow(
-      'Collection name is required'
-    );
-    expect(() => validateCollectionName(undefined as any)).toThrow(
-      'Collection name is required'
-    );
-  });
-
-  it('rejects path traversal with slash', () => {
-    expect(() => validateCollectionName('a/b')).toThrow(
-      'Invalid collection name'
-    );
-  });
-
-  it('rejects path traversal with double dots', () => {
-    expect(() => validateCollectionName('a..b')).toThrow(
-      'Invalid collection name'
-    );
-  });
-
-  it('rejects internal collections starting with underscore', () => {
-    expect(() => validateCollectionName('_system')).toThrow(
-      'Invalid collection name'
-    );
-  });
-});
-
-// ---------------------------------------------------------------------------
-// validateDocument (internal version - throws DoNotDevError)
-// ---------------------------------------------------------------------------
 
 describe('validateDocument (internal)', () => {
   it('accepts valid object', () => {

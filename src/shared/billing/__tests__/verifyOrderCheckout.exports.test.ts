@@ -1,19 +1,21 @@
-import { describe, expect, expectTypeOf, it } from 'vitest';
 import type Stripe from 'stripe';
+import { describe, expect, expectTypeOf, it } from 'vitest';
 
-import * as shared from '../../index.js';
-import * as supabase from '../../../supabase/index.js';
-import type { StripeSessionProvider } from '../createCheckout.js';
-import type { VerifyOrderCheckoutDependencies } from '../verifyOrderCheckout.js';
-import { verifyOrderCheckoutAlgorithm } from '../verifyOrderCheckout.js';
-import { createCheckoutAlgorithm } from '../createCheckout.js';
-import { handleOrderSessionEvent } from '../orderWebhook.js';
-import { createCheckoutSession } from '../../../supabase/billing/createCheckoutSession.js';
-import { createStripeWebhook } from '../../../supabase/billing/stripeWebhook.js';
 import type {
   ProcessPaymentSuccessRequest,
   ProcessPaymentSuccessResponse,
 } from '@donotdev/core/server';
+
+import { createCheckoutSession } from '../../../supabase/billing/createCheckoutSession.js';
+import { createStripeWebhook } from '../../../supabase/billing/stripeWebhook.js';
+import * as supabase from '../../../supabase/index.js';
+import * as shared from '../../index.js';
+import type { StripeSessionProvider } from '../createCheckout.js';
+import { createCheckoutAlgorithm } from '../createCheckout.js';
+import { handleOrderSessionEvent } from '../orderWebhook.js';
+import type { VerifyOrderCheckoutDependencies } from '../verifyOrderCheckout.js';
+import { verifyOrderCheckoutAlgorithm } from '../verifyOrderCheckout.js';
+
 
 describe('checkout verification additive public exports', () => {
   it('exposes the same algorithm through shared and Supabase entry points', () => {

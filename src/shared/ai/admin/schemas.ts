@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/admin/schemas.ts
-
 /**
  * @fileoverview The Valibot pieces the bot's management shares
  * @description The fields and records the admin function's operations (`./operations.ts`) and

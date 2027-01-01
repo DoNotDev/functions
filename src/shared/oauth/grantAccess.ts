@@ -1,5 +1,3 @@
-// packages/functions/src/shared/oauth/grantAccess.ts
-
 /**
  * @fileoverview Grant OAuth Access Algorithm
  * @description Platform-agnostic algorithm for granting OAuth access

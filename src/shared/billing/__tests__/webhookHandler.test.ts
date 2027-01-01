@@ -1,5 +1,3 @@
-// packages/functions/src/shared/billing/__tests__/webhookHandler.test.ts
-
 /**
  * @fileoverview Tests for Stripe webhook handler
  * @description Comprehensive tests for processWebhook, event routing, error handling,
@@ -12,12 +10,10 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
-// Deprecated auto-detected store (0.1.x call path) must resolve to in-memory
 vi.mock('../../utils/detectFirestore.js', () => ({
   isFirestoreConfigured: vi.fn(() => false),
 }));
 
-// Mock firebase-functions (required by errorHandling.ts)
 vi.mock('firebase-functions/v2/https', () => ({
   HttpsError: class HttpsError extends Error {
     code: string;
@@ -31,7 +27,6 @@ vi.mock('firebase-functions/v2/https', () => ({
   },
 }));
 
-// Mock @donotdev/core/server — provides validateStripeBackConfig, SUBSCRIPTION_STATUS, SUBSCRIPTION_TIERS
 vi.mock('@donotdev/core/server', () => ({
   validateStripeBackConfig: vi.fn((config: unknown) => config),
   SUBSCRIPTION_STATUS: {
@@ -61,7 +56,6 @@ vi.mock('@donotdev/core/server', () => ({
       this.name = 'DoNotDevError';
     }
   },
-  // Fixed ISO string for deterministic assertions
   calculateSubscriptionEndDate: vi.fn(() => '2026-03-18T00:00:00.000Z'),
   EntityHookError: class EntityHookError extends Error {
     type: string;
@@ -73,12 +67,10 @@ vi.mock('@donotdev/core/server', () => ({
   },
 }));
 
-// Mock @donotdev/firebase/server (dynamic-imported by idempotency in Firestore mode)
 vi.mock('@donotdev/firebase/server', () => ({
   getFirebaseAdminFirestore: vi.fn(),
 }));
 
-// Mock logger to silence output in tests
 vi.mock('../../logger.js', () => ({
   logger: {
     info: vi.fn(),
@@ -88,14 +80,12 @@ vi.mock('../../logger.js', () => ({
   },
 }));
 
+import type { BillingAuthProvider, UpdateSubscriptionFn } from '@donotdev/core/server';
+
 import { createInMemoryIdempotencyStore } from '../idempotency.js';
 import type { IdempotencyStore } from '../idempotency.js';
 import { processWebhook } from '../webhookHandler.js';
-import type { BillingAuthProvider, UpdateSubscriptionFn } from '@donotdev/core/server';
 
-// ---------------------------------------------------------------------------
-// Shared test fixtures
-// ---------------------------------------------------------------------------
 
 /** Minimal StripeBackConfig with one StripePayment and one StripeSubscription item */
 const makeConfig = (overrides: Record<string, any> = {}) => ({
@@ -165,7 +155,6 @@ function makeUpdateSubscription(): UpdateSubscriptionFn {
   return vi.fn(async () => {});
 }
 
-// Fresh store per test (beforeEach) so events are never pre-marked
 let idempotencyStore: IdempotencyStore = createInMemoryIdempotencyStore();
 function resetIdempotencyStore() {
   idempotencyStore = createInMemoryIdempotencyStore();
@@ -175,9 +164,6 @@ const RAW_BODY = 'raw-body-bytes';
 const SIGNATURE = 'stripe-sig-header';
 const WEBHOOK_SECRET = 'whsec_test_secret';
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 async function callProcessWebhook({
   stripe,
@@ -202,9 +188,6 @@ async function callProcessWebhook({
   );
 }
 
-// ===========================================================================
-// Test suites
-// ===========================================================================
 
 describe('processWebhook — signature verification', () => {
   beforeEach(() => {
@@ -250,7 +233,6 @@ describe('processWebhook — signature verification', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
 
 describe('processWebhook — idempotency', () => {
   beforeEach(() => {
@@ -269,10 +251,8 @@ describe('processWebhook — idempotency', () => {
     const stripe = makeStripe(event);
     const updateSubscription = makeUpdateSubscription();
 
-    // First call — processes normally
     await callProcessWebhook({ stripe, updateSubscription });
 
-    // Reconstruct stripe mock returning the same event id (same event object)
     const stripe2 = makeStripe(event);
     const updateSubscription2 = makeUpdateSubscription();
 
@@ -297,7 +277,6 @@ describe('processWebhook — idempotency', () => {
     };
     const event1 = makeEvent('checkout.session.completed', sessionPayload);
     const event2 = makeEvent('checkout.session.completed', sessionPayload);
-    // Ensure distinct ids
     event2.id = event1.id + '_b';
 
     const updateSubscription1 = makeUpdateSubscription();
@@ -319,7 +298,6 @@ describe('processWebhook — idempotency', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
 
 describe('processWebhook — config validation', () => {
   beforeEach(() => {
@@ -346,7 +324,6 @@ describe('processWebhook — config validation', () => {
 
   it('routes with the original config so hooks survive validation (valibot strips unknown keys)', async () => {
     const { validateStripeBackConfig } = await import('@donotdev/core/server');
-    // Mimic valibot output: functions (hooks) are dropped from the parse result
     (validateStripeBackConfig as any).mockImplementationOnce((c: unknown) =>
       JSON.parse(JSON.stringify(c))
     );
@@ -383,7 +360,6 @@ describe('processWebhook — config validation', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
 
 describe('event routing — checkout.session.completed (StripeSubscription)', () => {
   beforeEach(() => {
@@ -508,7 +484,6 @@ describe('event routing — checkout.session.completed (StripeSubscription)', ()
   });
 });
 
-// ---------------------------------------------------------------------------
 
 describe('event routing — checkout.session.completed (StripePayment)', () => {
   beforeEach(() => {
@@ -539,7 +514,6 @@ describe('event routing — checkout.session.completed (StripePayment)', () => {
     expect(data.tier).toBe('premium');
     expect(data.status).toBe('active');
     expect(data.customerId).toBe('cus_pay');
-    // StripePayment does not pass subscriptionId
     expect(data.subscriptionId).toBeUndefined();
   });
 
@@ -597,7 +571,6 @@ describe('event routing — checkout.session.completed (StripePayment)', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
 
 describe('event routing — invoice.payment_succeeded', () => {
   beforeEach(() => {
@@ -773,7 +746,6 @@ describe('event routing — invoice.payment_succeeded', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
 
 describe('event routing — customer.subscription.deleted', () => {
   beforeEach(() => {
@@ -803,8 +775,57 @@ describe('event routing — customer.subscription.deleted', () => {
     expect(data.tier).toBe('free');
     expect(data.subscriptionId).toBe('sub_del');
     expect(data.customerId).toBe('cus_del');
-    // subscriptionEnd is derived from current_period_end timestamp
     expect(typeof data.subscriptionEnd).toBe('string');
+  });
+
+  it.each([
+    ['another subscription', { tier: 'pro', subscriptionId: 'sub_new' }],
+    ['a lifetime purchase', { tier: 'pro', subscriptionId: null }],
+  ])('REGRESSION: the end of a subscription replaced by %s changes nothing', async (_l, claim) => {
+    const onSubscriptionCancelled = vi.fn(async () => {});
+    const updateSubscription = makeUpdateSubscription();
+    const event = makeEvent('customer.subscription.deleted', {
+      id: 'sub_old',
+      customer: 'cus_1',
+      metadata: { userId: 'u_1', billingConfigKey: 'pro_monthly' },
+      current_period_end: 1_900_000_000,
+    });
+    await callProcessWebhook({
+      stripe: makeStripe(event),
+      config: makeConfig({ onSubscriptionCancelled }),
+      updateSubscription,
+      authProvider: {
+        ...makeAuthProvider(),
+        getUser: vi.fn(async () => ({ customClaims: { subscription: claim } })),
+      },
+    });
+    expect(updateSubscription).not.toHaveBeenCalled();
+    expect(onSubscriptionCancelled).not.toHaveBeenCalled();
+  });
+
+  it('the end of the current subscription goes back to free', async () => {
+    const updateSubscription = makeUpdateSubscription();
+    const event = makeEvent('customer.subscription.deleted', {
+      id: 'sub_1',
+      customer: 'cus_1',
+      metadata: { userId: 'u_1', billingConfigKey: 'pro_monthly' },
+      current_period_end: 1_900_000_000,
+    });
+    await callProcessWebhook({
+      stripe: makeStripe(event),
+      updateSubscription,
+      authProvider: {
+        ...makeAuthProvider(),
+        getUser: vi.fn(async () => ({
+          customClaims: { subscription: { tier: 'pro', subscriptionId: 'sub_1' } },
+        })),
+      },
+    });
+    expect(updateSubscription).toHaveBeenCalledWith(
+      'u_1',
+      expect.objectContaining({ tier: 'free' }),
+      expect.anything()
+    );
   });
 
   it('calls onSubscriptionCancelled hook on successful cancellation', async () => {
@@ -908,7 +929,6 @@ describe('event routing — customer.subscription.deleted', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
 
 describe('event routing — invoice.payment_failed', () => {
   beforeEach(() => {
@@ -958,6 +978,31 @@ describe('event routing — invoice.payment_failed', () => {
       'u_fail_sub',
       expect.any(Object)
     );
+  });
+
+  it('reads the user and the plan from the subscription when the invoice names none', async () => {
+    const onPaymentFailed = vi.fn(async () => {});
+    const config = makeConfig({ onPaymentFailed });
+    const metadata = { userId: 'u_renewal', billingConfigKey: 'pro_monthly' };
+    const stripe = makeStripe(
+      makeEvent('invoice.payment_failed', {
+        id: 'in_fail_renewal',
+        customer: 'cus_fail_renewal',
+        subscription: 'sub_fail_renewal',
+        metadata: {},
+      })
+    );
+    stripe.subscriptions.retrieve.mockResolvedValue({
+      id: 'sub_fail_renewal',
+      metadata,
+    });
+
+    await callProcessWebhook({ stripe, config });
+
+    expect(stripe.subscriptions.retrieve).toHaveBeenCalledWith(
+      'sub_fail_renewal'
+    );
+    expect(onPaymentFailed).toHaveBeenCalledWith('u_renewal', metadata);
   });
 
   it('does NOT throw when onPurchaseFailure hook throws (non-critical)', async () => {
@@ -1050,7 +1095,6 @@ describe('event routing — invoice.payment_failed', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
 
 describe('event routing — charge.dispute.*', () => {
   beforeEach(() => {
@@ -1322,7 +1366,6 @@ describe('event routing — unknown event types', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
 
 describe('state machine transitions', () => {
   beforeEach(() => {
@@ -1402,13 +1445,11 @@ describe('state machine transitions', () => {
     const [, data] = (updateSubscription as any).mock.calls[0];
     expect(data.status).toBe('canceled');
     expect(data.tier).toBe('free');
-    // subscriptionEnd set to current_period_end
     const expectedEnd = new Date(periodEnd * 1000).toISOString();
     expect(data.subscriptionEnd).toBe(expectedEnd);
   });
 });
 
-// ---------------------------------------------------------------------------
 
 describe('processWebhook — return value', () => {
   beforeEach(() => {
@@ -1447,7 +1488,6 @@ describe('processWebhook — return value', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
 
 describe('processWebhook — idempotency lifecycle', () => {
   beforeEach(() => {
@@ -1498,7 +1538,6 @@ describe('processWebhook — idempotency lifecycle', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
 
 describe('event routing — StripeOrder', () => {
   const PAID_LINES = [

@@ -1,5 +1,3 @@
-// packages/functions/src/shared/billing/idempotency.ts
-
 /**
  * @fileoverview Webhook idempotency stores
  * @description Durable, atomic event reservation for Stripe webhooks. Every
@@ -38,10 +36,6 @@ export type {
   ReservationResult,
 } from './idempotencyContract.js';
 export { createFirestoreIdempotencyStore } from './firestoreIdempotency.js';
-
-// =============================================================================
-// In-memory (tests only)
-// =============================================================================
 
 /**
  * In-memory store. Single process only: for tests, never for a deployed webhook.

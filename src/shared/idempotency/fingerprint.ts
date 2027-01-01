@@ -1,5 +1,3 @@
-// packages/functions/src/shared/idempotency/fingerprint.ts
-
 /**
  * @fileoverview Server hashes: SHA-256 and the idempotency fingerprint of an input
  * @description An idempotency key is stored with a fingerprint of the input it was first used

@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/crud/__tests__/create.test.ts
-
 /**
  * @fileoverview Unit tests for the Firestore create logic: status rule
  * (`DEFAULT_STATUS_VALUE`, `writeSchemaFor`) and parse-output writes.
@@ -23,10 +21,10 @@ vi.mock('@donotdev/firebase/server', () => ({
   getFirebaseAdminFirestore: () => mockDb,
 }));
 
-// Import AFTER mocks are in place.
 import { createSchemas, defineEntity } from '@donotdev/core/server';
 
 import { createEntityLogicFactory } from '../create';
+
 import { contactEntity } from '@dndev/test-entities';
 
 const schemas = createSchemas(contactEntity);
@@ -57,21 +55,17 @@ describe('createEntity status rule and writes', () => {
     expect(added).not.toHaveProperty('secret');
     expect(added).not.toHaveProperty('role');
     expect(added).not.toHaveProperty('id');
-    // createdById comes from the server metadata only
     expect(added.createdById).toBe('u1');
     expect(added.name).toBe('Ana');
   });
 });
 
-// CRUD rule 9: a required field is demanded only from a caller who supplies it. Firestore has
-// no database `required` CHECK, so the row about to be stored is checked (`assertStoredRow`).
 const text = (name: string) => ({ name, label: name, type: 'text', visibility: 'user' }) as const;
 const required = { validation: { required: true } } as const;
 /** `priority` is for admins; `reference` is filled by program code (locked). */
 const ticketEntity = defineEntity({
   name: 'RuleNineTicket',
   collection: 'rule_nine_tickets',
-  // Create tests: only admins update
   access: { create: 'user', read: 'user', update: 'admin', delete: 'admin' },
   fields: {
     subject: { ...text('subject'), ...required },
@@ -82,7 +76,6 @@ const ticketEntity = defineEntity({
 const lockedEntity = defineEntity({
   name: 'RuleNineLocked',
   collection: 'rule_nine_locked',
-  // Create tests: only admins update
   access: { create: 'user', read: 'user', update: 'admin', delete: 'admin' },
   fields: {
     subject: { ...text('subject'), ...required },

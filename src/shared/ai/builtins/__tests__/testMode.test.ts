@@ -1,17 +1,3 @@
-// packages/functions/src/shared/ai/builtins/__tests__/testMode.test.ts
-// The admin's test mode (decision 2026-12-13-ai-admin-console D7) on list, route and a call:
-// - refused (403) to a non-tester, through MCP, with `act`, and when the app names no testers;
-//   an unknown persona is a 400;
-// - a persona's facts drive every `when` (a fact it leaves unset denies), the identity staying the
-//   tester's; without a persona, the tester's own facts;
-// - `draft` serves the draft settings (switches, texts);
-// - a write never runs: no handler, task, mail, report or idempotency record; it says what it
-//   would have done, and the debug carries its input;
-// - the debug line (persona, settings, gates, texts, welcome, route candidates and pick);
-// - test turns are logged flagged, out of stats, unanswered and History (the inbox: the
-//   conversations view's SQL, the entities' test), never acted;
-//   the abuse and gibberish counters are not touched.
-
 import * as v from 'valibot';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -186,7 +172,6 @@ describe("a persona's facts", () => {
     expect(asGuest.typing).toBe(false);
 
     const asMember = await listed(h, staff, AS_MEMBER);
-    // bigOrders names orderCount, which the persona leaves unset: denied, never guessed
     expect(asMember.capabilities.map((c) => c.name)).toEqual(['orders', 'refund']);
     expect(asMember.welcome).toEqual({ text: 'Welcome back', actions: [{ name: 'orders', title: 'Orders' }] });
 
@@ -195,7 +180,6 @@ describe("a persona's facts", () => {
     expect(debug.capabilities).toContainEqual({ name: 'secret', when: 'can:admin', disabled: false, allowed: false });
     expect(debug.capabilities).toContainEqual({ name: 'bigOrders', when: 'orderCount > 0', disabled: false, allowed: false });
     expect(debug.texts).toEqual(expect.arrayContaining(['shop.member', 'capability.orders.title']));
-    // outside test: no debug
     expect((await listed(h, staff)) as { _meta?: unknown }).not.toHaveProperty('_meta');
   });
 
@@ -213,7 +197,6 @@ describe("a persona's facts", () => {
     }])[1];
     expect(handlerCtx.caller.sub).toBe('a1');
     expect(handlerCtx.caller.facts['can:signed-in']).toBe(true);
-    // the persona's permissions, not the tester's admin
     expect(await handlerCtx.permissions()).toEqual(['signed-in']);
     expect(debugOf(res.body)).toMatchObject({
       persona: 'member',
@@ -262,9 +245,7 @@ describe('writes in test', () => {
     });
     expect(refundHandler).not.toHaveBeenCalled();
     expect(h.stores.taskRows.size).toBe(0);
-    // no key taken: the same key with another input is not a reuse
     expect((await h.run(staff, ctx, 'refund', { amount: 99 }, { test: AS_MEMBER, key: 'k-same' })).status).toBe(200);
-    // the key is still free for a live call (code default: manual, so a task)
     expect((await h.run(staff, ctx, 'refund', { amount: 12 }, { key: 'k-same' })).body).toMatchObject({ resultType: 'task' });
   });
 
@@ -303,7 +284,6 @@ describe('route in test', () => {
     expect(debug.route?.pick).toEqual({ target: '@abuse', confidence: 0.9 });
     expect(h.stores.log.at(-1)).toMatchObject({ kind: 'route', test: true });
 
-    // a persona whose typing is closed: refused like a real guest
     const closed = await routeText(h.ai, { contextId: ctx, language: 'en', text: 'hi', test: AS_GUEST }, staff, {
       stores: h.stores,
       platform: null,
@@ -348,7 +328,6 @@ describe('test turns', () => {
     expect(await h.stores.turns.unanswered(since, until, 10)).toEqual([]);
     const past = await h.stores.turns.history('a1', 10);
     expect(past.map((c) => c.contextId)).toEqual([live]);
-    // the tested conversation is never the one continued
     expect(await h.stores.contexts.continued('a1', tested)).toBe(live);
   });
 });

@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/billing/healthCheck.ts
-
 /**
  * @fileoverview Billing Health Check
  * @description Comprehensive health check for billing system
@@ -11,8 +9,8 @@
 
 import { onRequest } from 'firebase-functions/v2/https';
 
-import { isFirestoreConfigured } from '../../shared/utils/detectFirestore.js';
 import { stripe } from '../../shared/billing/stripeClient.js';
+import { isFirestoreConfigured } from '../../shared/utils/detectFirestore.js';
 import { STRIPE_CONFIG } from '../config/constants.js';
 import { stripeSecretKey, stripeWebhookSecret } from '../config/secrets.js';
 
@@ -34,24 +32,17 @@ const HEALTH_CONFIG = {
 export const billingHealth = onRequest(HEALTH_CONFIG, async (req, res) => {
   let overallStatus: 'healthy' | 'degraded' | 'unhealthy' = 'healthy';
 
-  // Check Stripe connection
   try {
     await stripe.products.list({ limit: 1 });
   } catch {
     overallStatus = 'unhealthy';
   }
 
-  // Check idempotency storage
   if (!isFirestoreConfigured()) {
     overallStatus = overallStatus === 'healthy' ? 'degraded' : overallStatus;
   }
 
-  // Check environment variables (don't expose which ones)
-  const requiredEnvVars = [
-    'STRIPE_SECRET_KEY',
-    'STRIPE_WEBHOOK_SECRET',
-    'STRIPE_API_VERSION',
-  ];
+  const requiredEnvVars = ['STRIPE_SECRET_KEY', 'STRIPE_WEBHOOK_SECRET'];
   if (requiredEnvVars.some((v) => !process.env[v])) {
     overallStatus = 'unhealthy';
   }

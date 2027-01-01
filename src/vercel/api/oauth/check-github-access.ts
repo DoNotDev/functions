@@ -1,15 +1,13 @@
-// packages/functions/src/vercel/api/oauth/check-github-access.ts
-
 /**
  * @fileoverview Check GitHub access API handler
- * @description Vercel API route for checking GitHub access status
+ * @description Vercel API route that checks access to a GitHub repository. Admin only: it acts with the app's GitHub token,
+ * on the user the admin names.
  *
- * @version 0.1.0
+ * @version 0.2.0
  * @since 0.0.1
  * @author AMBROISE PARK Consulting
  */
 
-import type { NextApiRequest, NextApiResponse } from 'next';
 import type * as v from 'valibot';
 
 import {
@@ -17,92 +15,40 @@ import {
   type CheckGitHubAccessRequest,
 } from '@donotdev/core/server';
 
-import { GitHubApiService } from '../../../shared/github.js';
+import { firebaseAuthProvider } from '../../../firebase/helpers/authProvider.js';
+import { requireEnv } from '../../../shared/env.js';
+import { checkRepositoryAccess } from '../../../shared/oauth/githubAccess.js';
+import { assertAdmin } from '../../../shared/utils/internal/auth.js';
 import { createVercelBaseFunction } from '../../baseFunction.js';
 
 /**
- * Business logic for checking GitHub access
- * Base function handles: validation, auth, rate limiting, monitoring
+ * Creates the route. Admin only.
  *
- * @version 0.1.0
- * @since 0.0.1
- * @author AMBROISE PARK Consulting
- */
-async function checkGitHubAccessLogic(
-  req: NextApiRequest,
-  res: NextApiResponse,
-  data: CheckGitHubAccessRequest,
-  context: { uid: string }
-) {
-  const { githubUsername, repoConfig } = data;
-  const userId = context.uid;
-
-  if (!githubUsername) {
-    throw new Error('GitHub username is required');
-  }
-
-  if (!repoConfig?.owner || !repoConfig?.repo) {
-    throw new Error('Repository owner and name are required');
-  }
-
-  // Get GitHub token
-  const githubToken = process.env.GITHUB_PERSONAL_ACCESS_TOKEN;
-  if (!githubToken) {
-    throw new Error('GitHub Personal Access Token not configured');
-  }
-
-  // Initialize GitHub API service
-  const githubApi = new GitHubApiService({ accessToken: githubToken });
-
-  // Check if user is collaborator
-  const hasAccess = await githubApi.isCollaborator(
-    repoConfig.owner,
-    repoConfig.repo,
-    githubUsername
-  );
-
-  // Also check custom claims for access record
-  const { getFirebaseAdminAuth } = await import('@donotdev/firebase/server');
-  const user = await getFirebaseAdminAuth().getUser(userId);
-  const customClaims = user.customClaims || {};
-  const githubAccess =
-    customClaims.githubAccess?.[repoConfig.owner]?.[repoConfig.repo];
-
-  const result = {
-    success: true,
-    userId,
-    githubUsername,
-    repoConfig,
-    hasAccess,
-    customClaimsAccess: !!githubAccess,
-    accessDetails: githubAccess || null,
-    message: hasAccess
-      ? `${githubUsername} has access to ${repoConfig.owner}/${repoConfig.repo}`
-      : `${githubUsername} does not have access to ${repoConfig.owner}/${repoConfig.repo}`,
-  };
-
-  return res.status(200).json(result);
-}
-
-/**
- * Vercel API handler for checking GitHub access
- * Base function handles all common concerns automatically
+ * @param customSchema - Request schema that replaces the framework's
+ * @returns The Vercel handler
  *
- * @version 0.1.0
+ * @version 0.2.0
  * @since 0.0.1
- * @author AMBROISE PARK Consulting
  */
 const checkGitHubAccess = (
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: accepts schemas of any output type; v.GenericSchema would make InferOutput unknown for callers (breaking)
-  customSchema?: v.BaseSchema<unknown, any, v.BaseIssue<unknown>>
-) => {
-  const schema = customSchema || checkGitHubAccessSchema;
-  return createVercelBaseFunction(
+  customSchema?: v.BaseSchema<unknown, CheckGitHubAccessRequest, v.BaseIssue<unknown>>
+) =>
+  createVercelBaseFunction(
     'POST',
-    schema,
+    customSchema || checkGitHubAccessSchema,
     'check_github_access',
-    checkGitHubAccessLogic
+    async (_req, res, data, { uid }) => {
+      await assertAdmin(uid);
+      return res
+        .status(200)
+        .json(
+          await checkRepositoryAccess(
+            data,
+            requireEnv('GITHUB_PERSONAL_ACCESS_TOKEN'),
+            firebaseAuthProvider
+          )
+        );
+    }
   );
-};
 
 export default checkGitHubAccess;

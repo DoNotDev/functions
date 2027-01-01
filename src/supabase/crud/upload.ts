@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/crud/upload.ts
-
 /**
  * @fileoverview The Supabase upload functions of the entities' buckets, as their caller
  * @description Uploads and deletes of entity files go through the CRUD service, as every write
@@ -36,9 +34,9 @@ import type { AnyEntity, Caller, UploadPathOperation, UploadStorageRule } from '
 
 import { uploadFieldsOf } from '../../shared/crud/rowFiles.js';
 import { createSupabaseHandler } from '../baseFunction.js';
-import { DEFAULT_RATE_LIMITS } from '../utils/rateLimiter.js';
 import { actorOf } from './handler.js';
 import type { CrudFunctionOptions } from './handler.js';
+import { DEFAULT_RATE_LIMITS } from '../utils/rateLimiter.js';
 
 /** Most files one `removeUpload_` call removes. */
 const REMOVE_MAX = 100;

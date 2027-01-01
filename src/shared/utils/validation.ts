@@ -1,5 +1,3 @@
-// packages/functions/src/shared/utils/validation.ts
-
 /**
  * @fileoverview Enhanced validation utilities
  * @description Comprehensive validation functions for Stripe operations
@@ -11,6 +9,8 @@
 
 import { logger } from 'firebase-functions/v2';
 import * as v from 'valibot';
+
+export { validateMetadata, validateUrl } from '@donotdev/core/server';
 
 /**
  * Validation schemas for Stripe operations
@@ -57,8 +57,7 @@ export const StripeValidationSchemas = {
 export interface ValidationResult {
   isValid: boolean;
   errors: string[];
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-  data?: any;
+  data?: unknown;
 }
 
 /**
@@ -68,8 +67,7 @@ export interface ValidationResult {
  * @since 0.0.1
  * @author AMBROISE PARK Consulting
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-export function validateWebhookEvent(data: any): ValidationResult {
+export function validateWebhookEvent(data: unknown): ValidationResult {
   try {
     const validatedData = v.parse(StripeValidationSchemas.webhookEvent, data);
     return {
@@ -103,8 +101,7 @@ export function validateWebhookEvent(data: any): ValidationResult {
  * @since 0.0.1
  * @author AMBROISE PARK Consulting
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-export function validatePurchaseRequest(data: any): ValidationResult {
+export function validatePurchaseRequest(data: unknown): ValidationResult {
   try {
     const validatedData = v.parse(
       StripeValidationSchemas.purchaseRequest,
@@ -179,68 +176,4 @@ export function validateStripePriceId(priceId: string): boolean {
  */
 export function validateStripeSessionId(sessionId: string): boolean {
   return sessionId.startsWith('cs_') && sessionId.length > 3;
-}
-
-/**
- * Validate URL format
- *
- * @version 0.1.0
- * @since 0.0.1
- * @author AMBROISE PARK Consulting
- */
-export function validateUrl(url: string, name: string = 'URL'): string {
-  try {
-    const parsedUrl = new URL(url);
-
-    if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
-      throw new Error(`Invalid protocol: ${parsedUrl.protocol}`);
-    }
-
-    return url;
-  } catch (error) {
-    throw new Error(
-      `Invalid ${name}: ${url}. ${error instanceof Error ? error.message : 'Invalid URL format'}`
-    );
-  }
-}
-
-/**
- * Validate and sanitize metadata object
- *
- * @version 0.1.0
- * @since 0.0.1
- * @author AMBROISE PARK Consulting
- */
-export function validateMetadata(
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-  metadata: Record<string, any>
-): Record<string, string> {
-  const sanitized: Record<string, string> = {};
-
-  for (const [key, value] of Object.entries(metadata)) {
-    if (typeof value !== 'string') {
-      throw new Error(
-        `Metadata value for key '${key}' must be a string, got ${typeof value}`
-      );
-    }
-
-    const sanitizedValue = value
-      .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-      .replace(/javascript:/gi, '')
-      .replace(/on\w+\s*=/gi, '');
-
-    if (sanitizedValue.length > 1000) {
-      throw new Error(
-        `Metadata value for key '${key}' is too long (max 1000 characters)`
-      );
-    }
-
-    if (key.length > 100) {
-      throw new Error(`Metadata key '${key}' is too long (max 100 characters)`);
-    }
-
-    sanitized[key] = sanitizedValue;
-  }
-
-  return sanitized;
 }

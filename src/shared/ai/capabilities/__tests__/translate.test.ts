@@ -1,8 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/__tests__/translate.test.ts
-// Server texts: framework < app < editor overrides within a language; the visitor's language
-// (then its base) before the fallback; `{{name}}` interpolation; a missing text throws.
-// Fingerprint: canonical JSON ignores key order.
-
 import { describe, expect, it } from 'vitest';
 
 import { canonicalJson, inputFingerprint, sha256Hex } from '../../../idempotency/fingerprint';

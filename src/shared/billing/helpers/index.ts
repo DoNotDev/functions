@@ -1,5 +1,3 @@
-// packages/functions/src/shared/billing/helpers/index.ts
-
 /**
  * @fileoverview Billing helpers barrel exports
  * @description Centralized exports for billing helper functions

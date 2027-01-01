@@ -1,27 +1,3 @@
-// packages/functions/src/shared/ai/builtins/__tests__/adminBot.test.ts
-// The admin function's views of the bot as the code and the settings make it (botTexts,
-// botScript, botCapabilities) and its botSettingsPublish and botSettingsRestore; the draft is
-// written whole, as the admin's CRUD writes the row:
-// - botTexts: one row per key of any layer (framework, app, code description, draft, published),
-//   per language its default and overrides; filters (one key exactly, search, capability,
-//   overridden, missing in a language, one language); keyset paging by key; an override no
-//   default layer defines is an orphan (a plural form of a known key is known);
-// - botSettingsPublish: refuses unknown text keys, unknown welcome ids and buttons leading nowhere
-//   (an unknown capability, a faq entry neither live nor stored, a faq button without an entry)
-//   or to a capability not offered as one (`offeredOn`), which botScript reports too;
-// - botScript: personas, welcome variants (who gets them; code, draft and published buttons),
-//   scope, the faq entries (answer, permission, feeder, editable; a crawled one only when a button reaches it),
-//   broken buttons (an entry deleted after a publish included), overrides of a variant the code no
-//   longer has;
-// - botCapabilities: the personas with their labels; every capability in definition order with
-//   hints, audiences over the personas (a fact a persona leaves out: undecided, never guessed),
-//   draft and published switches, approval modes, runs and errors over the period, its schemas,
-//   where it is offered (`offeredOn`); `canTest`: the caller's own facts pass `testers` (false
-//   without testers, for a non-tester, and for an agent: act);
-// - approval (D9, D14): the effective mode is the editor's setting, else the code's default, with
-//   its source; an agent (act) can never lower an approval through botSettingsPublish or
-//   botSettingsRestore, a person can.
-
 import * as v from 'valibot';
 import { describe, expect, it } from 'vitest';
 
@@ -62,14 +38,14 @@ const myOrders = defineCapability({
   handler: done,
 });
 
-/** A write offered on api and mcp only: a list and a nested object the chat cannot ask. */
+/** A write started by a call only: a list and a nested object the chat cannot ask. */
 const parcelLabel = defineCapability({
   name: 'parcelLabel',
   inputSchema: v.object({ lineIds: v.array(v.string()), box: v.object({ length: v.number() }) }),
   outputSchema: v.object({ ok: v.literal(true) }),
   annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   approval: { ttlMs: 60_000, default: 'manual' },
-  offeredOn: ['api', 'mcp'],
+  startedBy: ['call'],
   handler: done,
 });
 
@@ -133,7 +109,6 @@ function app(over: Partial<AIDefinition<unknown>> = {}) {
           label: 'shop.persona.guest',
           facts: { 'can:signed-in': false, 'can:admin': false, 'can:pro': false, orderCount: 0 },
         },
-        // the pro's order count depends on the caller: left out
         { id: 'pro', label: 'shop.persona.pro', facts: { 'can:signed-in': true, 'can:admin': false, 'can:pro': true } },
       ],
       ...over,
@@ -186,7 +161,6 @@ describe('botTexts', () => {
         ],
       },
     ]);
-    // a framework key, used by an app capability; a code description no layer has
     const framework = content(await admin('botTexts', { search: 'capability.faq.title', language: 'fr' }));
     expect((framework.texts as Row[])[0]).toMatchObject({
       capability: 'faq',
@@ -205,7 +179,6 @@ describe('botTexts', () => {
     expect(faqKeys.length).toBeGreaterThan(0);
     expect(faqKeys.every((key) => key.startsWith('capability.faq.'))).toBe(true);
     expect(await keys({ overridden: true })).toEqual(['shop.welcome.guest']);
-    // the framework's keys (English only here) are missing too: narrowed to the welcome texts
     const missingFr = await keys({ missing: 'fr', search: 'shop.welcome' });
     expect(missingFr).toContain('shop.welcome.pro');
     expect(missingFr).not.toContain('shop.welcome.guest');
@@ -281,7 +254,7 @@ describe('botSettingsPublish checks', () => {
     expect(issues?.[2]?.message).toContain('missing');
   });
 
-  it('refuses a button naming a capability not offered as one; botScript reports it', async () => {
+  it('refuses a button naming a capability no button starts; botScript reports it', async () => {
     const { save, admin } = await session({ capabilities: [...app().ai.capabilities, parcelLabel] });
     await save({ welcome: { guest: [{ name: 'parcelLabel' }] }, scope: [{ name: 'parcelLabel' }] });
     const issues = issuesOf(await admin('botSettingsPublish', NOTE));
@@ -349,14 +322,11 @@ describe('botScript', () => {
     });
     expect(script.scope).toMatchObject({ code: [{ name: 'contact', broken: null }], draft: null, published: null });
     const entries = (script.entries as Row[]).map((e) => [e.key, e.feeder, e.editable]);
-    // the crawled entry no button reaches is left out; `lonely`, an app entry no button reaches,
-    // is listed and no problem (typed questions reach every entry)
     expect(entries).toEqual([
       ['beautyYes', 'app', false],
       ['lonely', 'app', false],
       ['hours', 'editor', true],
     ]);
-    // each entry as stored: what the outline shows and saves back through the faq entries' CRUD
     expect((script.entries as Row[]).find((e) => e.key === 'hours')).toMatchObject({
       language: 'en',
       question: 'Hours?',
@@ -419,7 +389,6 @@ describe('botScript', () => {
     const { h, save, admin } = await session();
     await save({ welcome: { guest: [{ name: 'faq', arguments: { entry: 'hours' } }] } });
     expect(content(await admin('botSettingsPublish', NOTE))).toEqual({ publishedAt: expect.any(String), versionId: expect.any(String) });
-    // the admin's CRUD delete: the row's status
     h.stores.faqRows.find((row) => row.key === 'hours')!.status = 'deleted';
     const script = content(await admin('botScript'));
     expect((script.checks as Row).brokenButtons).toEqual(
@@ -439,7 +408,6 @@ describe('botCapabilities', () => {
     await h.run(user, ctx, 'greeting');
     await h.run(user, ctx, 'greeting');
     await save({ disabled: ['greeting'], approval: { refund: 'manual' } });
-    // the period is [since, now): read a minute after the turns were logged
     clock.at += 60_000;
     const page = content(await admin('botCapabilities', { days: 7 }));
     const rows = page.capabilities as Row[];
@@ -463,22 +431,20 @@ describe('botCapabilities', () => {
       approval: { draft: 'manual', published: 'auto', manual: true },
     });
     expect(row('greeting')).toMatchObject({ approval: { draft: 'auto', published: 'auto', manual: false } });
-    // the guest's preset decides it; the pro's order count depends on the caller
     expect(row('myOrders')).toMatchObject({
       when: 'can:pro and orderCount > 0',
       audiences: [],
       undecided: ['pro'],
       dependsOn: ['orderCount'],
       conditions: ['if they have already ordered'],
-      offeredOn: ['chat', 'button', 'api', 'mcp'],
+      startedBy: ['text', 'button', 'call'],
     });
-    expect(row('openSignup')).toMatchObject({ browser: true, offeredOn: ['chat', 'button'], audiences: ['guest'], title: 'Sign up', dependsOn: [], conditions: [] });
+    expect(row('openSignup')).toMatchObject({ browser: true, startedBy: ['text', 'button'], audiences: ['guest'], title: 'Sign up', dependsOn: [], conditions: [] });
   });
 
   it('a persona whose set facts already make the `when` false is settled, never undecided (a guest without an order count)', async () => {
     const { admin } = await session({
       personas: [
-        // no orderCount: `can:pro` false settles `can:pro and orderCount > 0`
         { id: 'guest', label: 'shop.persona.guest', facts: { 'can:signed-in': false, 'can:admin': false, 'can:pro': false } },
         { id: 'pro', label: 'shop.persona.pro', facts: { 'can:signed-in': true, 'can:admin': false, 'can:pro': true } },
       ],
@@ -515,16 +481,16 @@ describe('botCapabilities', () => {
     expect(names).toEqual(h.ai.capabilities.slice(0, 8).map((cap) => cap.name));
   });
 
-  it('tells where each capability is offered (`offeredOn`)', async () => {
+  it('tells what starts each capability (`startedBy`)', async () => {
     const { ai } = app();
     const { admin } = await session({
       capabilities: [...ai.capabilities, parcelLabel],
       messages: { ...ai.definition.messages, en: { ...ai.definition.messages?.en, 'capability.parcelLabel.title': 'Parcel label' } },
     });
     const rows = content(await admin('botCapabilities', { days: 7 })).capabilities as Row[];
-    expect(rows.find((row) => row.name === 'greeting')?.offeredOn).toEqual(['chat']);
+    expect(rows.find((row) => row.name === 'greeting')?.startedBy).toEqual(['text']);
     expect(rows.find((row) => row.name === 'parcelLabel')).toMatchObject({
-      offeredOn: ['api', 'mcp'],
+      startedBy: ['call'],
       browser: false,
       approval: { code: 'manual', manual: true },
       inputSchema: { properties: { lineIds: { type: 'array' }, box: { type: 'object' } } },
@@ -536,7 +502,7 @@ describe('botCapabilities', () => {
     const rowsOf = defineCapability({
       name: 'update',
       framework: true,
-      offeredOn: ['api', 'mcp'],
+      startedBy: ['call'],
       inputSchema: v.object({ table: v.picklist(['accounts', 'notes']), id: v.string() }),
       outputSchema: v.object({}),
       annotations: { readOnlyHint: false, destructiveHint: true },
@@ -575,7 +541,7 @@ describe('botCapabilities', () => {
       tableTitle: 'Accounts',
       title: 'Account: edit',
       description: 'Account: change some fields',
-      offeredOn: ['api', 'mcp'],
+      startedBy: ['call'],
       when: 'can:pro',
       enabled: { draft: true, published: true },
       approval: { draft: 'manual', code: 'manual', manual: true },
@@ -597,17 +563,14 @@ describe('botCapabilities', () => {
     const canTest = async (h: Harness, who: CallerIdentity = staff) =>
       content(await h.admin(who, 'botCapabilities', { days: 7 })).canTest;
 
-    // the app names no testers
     const untested = (await session()).h;
     expect(untested.ai.definition.testers).toBeUndefined();
     expect(await canTest(untested)).toBe(false);
 
     const { h } = await session({ testers: ADMIN });
     expect(await canTest(h)).toBe(true);
-    // an agent acting for the same admin
     expect(await canTest(h, { sub: 'a1', act: { sub: 'agent-1' } })).toBe(false);
 
-    // an admin outside the testers (not a pro): false, fail-closed
     const pros = await session({ testers: PRO });
     expect(await canTest(pros.h)).toBe(false);
   });

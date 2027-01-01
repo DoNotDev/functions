@@ -1,5 +1,3 @@
-// packages/functions/src/shared/billing/__tests__/checkoutValidation.test.ts
-
 /**
  * @fileoverview Tests for checkout validation (Stripe limits, inclusive tax rates)
  *
@@ -9,7 +7,7 @@
  */
 
 import * as v from 'valibot';
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 
 import { StripeOrderShippingSchema } from '@donotdev/core/server';
 import type {
@@ -17,11 +15,13 @@ import type {
   StripeBackConfig,
   StripeOrderBackItem,
 } from '@donotdev/core/server';
-
-import { assertCheckoutSessionMetadata } from '../checkoutValidation.js';
-import { createCheckoutAlgorithm } from '../createCheckout.js';
 import type { StripeCheckoutProvider } from '@donotdev/core/server';
 
+import {
+  assertCheckoutRedirects,
+  assertCheckoutSessionMetadata,
+} from '../checkoutValidation.js';
+import { createCheckoutAlgorithm } from '../createCheckout.js';
 import type { AuthCheckoutProvider, StripeSessionProvider } from '../createCheckout.js';
 
 const USER_ID = 'user_001';
@@ -84,6 +84,25 @@ const SHOP: CreateCheckoutSessionRequest = {
   lineItems: [{ productId: 'p', quantity: 1 }],
   ...URLS,
 };
+
+describe('REGRESSION: the redirects of a checkout stay on the app', () => {
+  beforeEach(() => void vi.stubEnv('FRONTEND_URL', 'https://app.example.com/'));
+  afterEach(() => void vi.unstubAllEnvs());
+
+  it('accepts any page of the app', () => {
+    expect(() => assertCheckoutRedirects(URLS)).not.toThrow();
+  });
+
+  it.each([
+    ['success', { ...URLS, successUrl: 'https://evil.example/ok' }],
+    ['success', { ...URLS, successUrl: 'https://app.example.com.evil.example/ok' }],
+    ['cancel', { ...URLS, cancelUrl: 'http://app.example.com/billing' }],
+  ])('refuses another site in the %s URL', (name, urls) => {
+    expect(() => assertCheckoutRedirects(urls)).toThrow(
+      `Invalid ${name} URL: must match frontend domain`
+    );
+  });
+});
 
 describe('Stripe metadata limits', () => {
   it.each([

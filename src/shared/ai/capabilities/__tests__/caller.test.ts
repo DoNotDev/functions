@@ -1,8 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/__tests__/caller.test.ts
-// The facts of one caller: can:<p> is the app's can() (the framework never decides it), an
-// agent's the same as its user's; facts resolved lazily once; a throwing or mistyped resolver is
-// UNRESOLVED and denies.
-
 import { describe, expect, it, vi } from 'vitest';
 
 import type { CallerIdentity } from '@donotdev/core/server';

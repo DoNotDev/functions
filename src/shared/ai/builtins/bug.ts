@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/builtins/bug.ts
-
 /**
  * @fileoverview The `bug` built-in: reporting something broken in the site or the app
  * @description A write (summary, [Envoyer], idempotency key): the visitor's text (the typed
@@ -17,11 +15,11 @@ import * as v from 'valibot';
 import { AI_LIMITS } from '@donotdev/core/server';
 import type { When } from '@donotdev/core/server';
 
-import { defineCapability } from '../capabilities/define.js';
-import type { Capability } from '../capabilities/define.js';
 import { RECEIVED, ReceivedOutputSchema, REPORT_WRITE } from './common.js';
 import { fileReport, ReportTextSchema } from './reportReply.js';
 import type { ReportMail } from './reportReply.js';
+import type { Capability } from '../capabilities/define.js';
+import { defineCapability } from '../capabilities/define.js';
 
 /** What `bug` needs from the app. */
 export interface BugOptions<P> {

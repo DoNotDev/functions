@@ -1,10 +1,3 @@
-// packages/functions/src/shared/ai/builtins/__tests__/faq.test.ts
-// faq: the app's live entries and the stored ones; an entry by button with its actions filtered by their targets' when; a typed question
-// matched by Jev against the entries this caller may read; no match completes with contact;
-// a members-only entry is never read by a guest (filtered in the store), by button or by Jev;
-// a button press costs only faq's cheap limit, a typed question also the caller's route budget;
-// the bot serves live stored entries only, never a draft or a deleted one (the CRUD's statuses).
-
 import * as v from 'valibot';
 import { beforeEach, describe, expect, it } from 'vitest';
 
@@ -101,10 +94,8 @@ describe('faq built-in', () => {
     };
     expect(await offered('start')).toEqual(['contact', 'delivery', 'returns', 'payment']);
     expect(await offered('returns')).toEqual(['contact', 'delivery', 'payment']);
-    // its own buttons follow (`secret`: admins only, dropped for a guest)
     expect(await offered('delivery')).toEqual(['contact', 'payment']);
     expect(await offered('payment')).toEqual(['contact']);
-    // another conversation starts the path over
     expect((await h.run(user, await h.open(user), 'faq', { entry: 'start' })).body).toMatchObject({ actions: [{ name: 'contact' }, {}, {}, {}] });
   });
 
@@ -188,7 +179,6 @@ describe('faq built-in', () => {
     h.answer(jevResult({ faq: choice('faq_1', 0.8) }));
     await h.run(user, ctx, 'faq', { question: 'returns?' });
     expect(h.spend).toHaveBeenCalledWith('ai-route', expect.objectContaining({ user: expect.any(Object) }));
-    // the turn logs the typed message and the answer
     expect(h.stores.log.at(-1)).toMatchObject({ capability: 'faq', text: 'returns?', reply: '30 days' });
     h.budget.left = 0;
     const limited = await h.run(user, ctx, 'faq', { question: 'returns?' });

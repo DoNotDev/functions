@@ -1,5 +1,3 @@
-// packages/functions/src/shared/index.d.ts
-
 /**
  * @fileoverview Shared Functions Utilities
  * @description Barrel exports for shared utilities used across Firebase and Vercel functions. Provides centralized access to common function utilities.

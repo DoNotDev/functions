@@ -1,5 +1,3 @@
-// packages/functions/src/shared/utils/internal/auth.ts
-
 /**
  * @fileoverview Authentication utility functions
  * @description Provider-agnostic functions for user authentication and authorization.
@@ -13,7 +11,14 @@
 import type { NextApiRequest } from 'next';
 import * as v from 'valibot';
 
-import { DoNotDevError, hasProvider, getProvider } from '@donotdev/core/server';
+import {
+  DoNotDevError,
+  USER_ROLES,
+  getProvider,
+  getRoleFromClaims,
+  hasProvider,
+  hasRoleAccess,
+} from '@donotdev/core/server';
 
 /**
  * Auth backends a server function can be explicitly configured with.
@@ -57,8 +62,6 @@ export function parseAuthBackend(backend: unknown): AuthProvider {
   return result.output;
 }
 
-// IMPORTANT: Don't call getAuth() at module load - breaks Firebase deployment
-
 /**
  * Firebase Admin Auth, loaded on first use. `firebase-admin` is an optional
  * peer: Supabase deployments never load it.
@@ -76,9 +79,8 @@ async function getFirebaseAuth() {
  * @author AMBROISE PARK Consulting
  */
 export function assertAuthenticated(uid: string | undefined): string {
-  // G62: Validate uid is a non-empty string — reject non-string values at runtime
   if (!uid || typeof uid !== 'string') {
-    throw new Error('Authentication required');
+    throw new DoNotDevError('Authentication required', 'unauthenticated');
   }
   return uid;
 }
@@ -101,34 +103,17 @@ export async function assertAdmin(uid: string): Promise<string> {
       const user = await getProvider('serverAuth').getUser(uid);
       claims = (user?.customClaims as Record<string, unknown>) ?? {};
     } else {
-      // Legacy Firebase path
       const user = await (await getFirebaseAuth()).getUser(uid);
       claims = user.customClaims ?? {};
     }
 
-    // W8: Unified role-check logic consistent with shared/utils.ts:assertAdmin.
-    // Check role string first (standard), then legacy boolean flags.
-    const role = claims.role;
-    const isAdmin =
-      role === 'admin' ||
-      role === 'super' ||
-      claims.isAdmin === true ||
-      claims.isSuper === true;
-
-    if (!isAdmin) {
-      throw new Error('Admin privileges required');
+    if (!hasRoleAccess(getRoleFromClaims(claims), USER_ROLES.ADMIN)) {
+      throw new DoNotDevError('Admin privileges required', 'permission-denied');
     }
 
     return uid;
   } catch (error) {
-    // C4: Re-throw permission-denied as-is so callers can distinguish it from
-    // infrastructure failures. Only wrap genuine unexpected errors.
-    if (
-      error instanceof Error &&
-      error.message === 'Admin privileges required'
-    ) {
-      throw error;
-    }
+    if (error instanceof DoNotDevError) throw error;
     throw new Error('Failed to verify admin status');
   }
 }
@@ -176,7 +161,6 @@ export async function verifyToken(
   provider?: AuthProvider
 ): Promise<{ uid: string }> {
   try {
-    // Explicit provider
     if (provider === 'supabase') {
       return await verifySupabaseToken(token);
     }
@@ -186,16 +170,14 @@ export async function verifyToken(
       return { uid: decodedToken.uid };
     }
 
-    // Auto-detect: provider registry first, then Firebase fallback
     if (hasProvider('serverAuth')) {
       const verified = await getProvider('serverAuth').verifyToken(token);
       return { uid: verified.uid };
     }
 
-    // Legacy Firebase path
     const decodedToken = await (await getFirebaseAuth()).verifyIdToken(token);
     return { uid: decodedToken.uid };
-  } catch (error) {
+  } catch {
     throw new Error('Invalid or expired token');
   }
 }

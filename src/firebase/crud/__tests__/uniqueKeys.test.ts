@@ -1,5 +1,3 @@
-// packages/functions/src/firebase/crud/__tests__/uniqueKeys.test.ts
-
 /**
  * @fileoverview Unique-key checks of the Firestore create / update logic
  * @description Same rule as the Supabase functions and the generated unique index: a
@@ -53,11 +51,11 @@ vi.mock('@donotdev/firebase/server', () => ({
   getFirebaseAdminFirestore: () => mockDb,
 }));
 
-// Import AFTER mocks are in place.
 import { createSchemas } from '@donotdev/core/server';
 
 import { createEntityLogicFactory } from '../create';
 import { updateEntityLogicFactory } from '../update';
+
 import { uniqueCodeEntity } from '@dndev/test-entities';
 
 const schemas = createSchemas(uniqueCodeEntity);

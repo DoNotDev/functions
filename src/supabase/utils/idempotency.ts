@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/utils/idempotency.ts
-
 /**
  * @fileoverview Idempotency keys of the Supabase functions
  * @description The keys table is a system table: its functions run with the service role

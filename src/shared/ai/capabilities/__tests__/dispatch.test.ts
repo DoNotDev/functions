@@ -1,12 +1,6 @@
-// packages/functions/src/shared/ai/capabilities/__tests__/dispatch.test.ts
-// The `ai` function's paths: sub-path parsing, the operation named before auth (rate-limit
-// operation id and limits per path, 404 unknown or browser capability, 405 wrong method, the MCP
-// path), GET describe / openapi.json, POST dispatch with the endpoints' status codes, and the
-// task expiry rule of tasks.ts. A capability kept out of the chat is a path and is described; called
-// directly, a missing field is a validation error and its manual approval opens a task.
+import { beforeEach, describe, expect, it } from 'vitest';
 
 import { AI_ROUTE } from '@donotdev/core/server';
-import { beforeEach, describe, expect, it } from 'vitest';
 
 import { aiOperation, aiSubpath, describeAI, dispatchAI } from '../dispatch';
 import type { AIOperation } from '../dispatch';
@@ -99,6 +93,7 @@ describe('describeAI / dispatchAI', () => {
     ]);
     const openapi = await get('openapi.json');
     expect(openapi.body).toMatchObject({ openapi: '3.1.0', paths: { '/ai/problem': { post: { operationId: 'problem' } } } });
+    expect(JSON.stringify(openapi.body)).not.toContain('orders');
     expect((await get('describe?language=../x')).status).toBe(400);
   });
 
@@ -119,7 +114,6 @@ describe('describeAI / dispatchAI', () => {
       post('problem', { contextId, language: 'en', arguments: args }, identity, key ? { 'idempotency-key': key } : {});
     expect((await call({ text: 'x' })).status).toBe(400);
     expect(await call({ text: 'x' }, 'k1')).toMatchObject({ status: 200, body: { resultType: 'complete', _meta: { seq: 1 } } });
-    // the replay carries the seq saved with the result, and logs nothing new
     expect(await call({ text: 'x' }, 'k1')).toMatchObject({
       status: 200,
       body: { structuredContent: { received: true }, _meta: { seq: 1 } },
@@ -168,7 +162,6 @@ describe('an api capability over HTTP', () => {
     expect(await call({ lineIds: ['not-a-uuid'], box: { length: 1, width: 1, height: 1 } }, 'k2')).toMatchObject({
       body: { isError: true },
     });
-    // approval.default manual: a person settles it (So Hee), the handler has not run
     expect(await call({ lineIds: [LINE], box: { length: 30, width: 20, height: 10 } }, 'k3')).toMatchObject({
       status: 200,
       body: { resultType: 'task' },

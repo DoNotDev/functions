@@ -21,7 +21,6 @@ vi.mock('firebase-functions/v2/https', () => {
       super(message);
     }
   }
-  // onCall returns the raw handler so the test calls it with a request
   return {
     onCall: (_config: unknown, handler: unknown) => handler,
     HttpsError,
@@ -73,8 +72,6 @@ describe('listAuthUsers (Firebase)', () => {
   it.each([undefined, 'user'])(
     'refuses a non-admin caller (role %s)',
     async (role) => {
-      // createBaseFunction's role refusal (plain "Access denied" Error) reaches the
-      // client through handleError, which classifies it as `internal` today.
       await expect(call(role)).rejects.toThrow();
       expect(listUsers).not.toHaveBeenCalled();
     }

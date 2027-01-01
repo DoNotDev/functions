@@ -1,8 +1,6 @@
-// packages/functions/src/shared/billing/checkoutPrice.ts
-
 /**
  * @fileoverview Single-price checkout (StripePayment / StripeSubscription)
- * @description 0.1.x pricing rules and the 0.1.x params → Stripe params mapping
+ * @description Pricing from the back config, and the 0.1.x params → Stripe params mapping
  * used by `createCheckoutAlgorithm`.
  *
  * @version 0.2.0
@@ -29,8 +27,8 @@ export interface PricePlan {
 }
 
 /**
- * 0.1.x pricing for StripePayment/StripeSubscription: a request priceId (must
- * match the config priceId when set), else the back-config priceId.
+ * Price and mode of a StripePayment / StripeSubscription item, from the back config only. A
+ * request may name the priceId its page showed: another one than the config's is refused.
  */
 export function resolvePricePlan(
   item: StripePaymentBackItem | StripeSubscriptionBackItem,
@@ -49,22 +47,18 @@ export function resolvePricePlan(
     );
   }
 
-  const mode: CheckoutMode =
-    request.mode ?? (item.type === 'StripeSubscription' ? 'subscription' : 'payment');
-
-  if (priceId) {
-    if (item.priceId && item.priceId !== priceId) {
-      throw new Error('Price ID mismatch with configuration');
-    }
-    return { priceId, mode };
-  }
-
   if (!item.priceId) {
     throw new Error(
-      `'${key}' has no priceId in the back config: set one, send a priceId, or use StripeOrder for server-priced lines`
+      `'${key}' has no priceId in the back config: set one, or use StripeOrder for server-priced lines`
     );
   }
-  return { priceId: item.priceId, mode };
+  if (priceId && priceId !== item.priceId) {
+    throw new Error('Price ID mismatch with configuration');
+  }
+  return {
+    priceId: item.priceId,
+    mode: item.type === 'StripeSubscription' ? 'subscription' : 'payment',
+  };
 }
 
 /** 0.1.x params → Stripe params (what the 0.1.x Firebase/Supabase providers sent). */
@@ -82,7 +76,6 @@ export function toStripeSessionParams(
     cancel_url: params.cancelUrl,
     customer_email: params.customerEmail,
     metadata: params.metadata,
-    // Renewal/cancellation events read the subscription's own metadata
     ...(mode === 'subscription' && {
       subscription_data: { metadata: params.metadata },
     }),

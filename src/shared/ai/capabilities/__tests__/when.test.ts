@@ -1,8 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/__tests__/when.test.ts
-// `when` fails closed: validation refuses undeclared facts, missing ops and type mismatches; at
-// run time a named fact that did not resolve makes the whole condition false, whatever the
-// operator (`not`, `neq`, `falsy` included).
-
 import { describe, expect, it } from 'vitest';
 
 import type { FactValue, When } from '@donotdev/core/server';
@@ -116,7 +111,6 @@ describe('whenHoldsFor (personas)', () => {
 
   it('a named fact the preset leaves out: null (it depends on the caller), never a guess', () => {
     expect(whenHoldsFor(ordersShown, { 'can:orders:view': true })).toBeNull();
-    // even where the set facts alone would decide: one rule, the caller's evaluation
     expect(whenHoldsFor(ordersShown, { 'can:orders:view': false })).toBeNull();
   });
 

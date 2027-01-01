@@ -1,5 +1,3 @@
-// packages/functions/src/shared/billing/checkoutValidation.ts
-
 /**
  * @fileoverview Checkout validation helpers
  * @description Fail-loud checks run by `createCheckoutAlgorithm` before calling
@@ -14,6 +12,9 @@
 import type Stripe from 'stripe';
 
 import type { ResolvedOrder, ResolvedOrderSession } from '@donotdev/core/server';
+
+import { requireEnv } from '../env.js';
+import { DoNotDevError } from '../errorHandling.js';
 
 /** Stripe `client_reference_id` maximum length (Checkout Session create API). */
 const MAX_CLIENT_REFERENCE_ID_LENGTH = 200;
@@ -47,6 +48,42 @@ export function validateCheckoutUrl(url: string, name: string): void {
       `Invalid ${name} URL: ${url}. ${error instanceof Error ? error.message : 'Invalid URL format'}`
     );
   }
+}
+
+/**
+ * Refuse a URL Stripe would send the user to that is not on the app's site (`FRONTEND_URL`).
+ *
+ * @param url - Absolute URL the browser sent
+ * @param name - What it is, for the message (`return`, `success`, `cancel`)
+ * @throws {DoNotDevError} `invalid-argument` on another origin; without `FRONTEND_URL`, as `requireEnv`
+ *
+ * @version 0.1.0
+ * @since 0.5.3
+ */
+export function assertAppUrl(url: string, name: string): void {
+  if (new URL(url).origin !== new URL(requireEnv('FRONTEND_URL')).origin) {
+    throw new DoNotDevError(
+      `Invalid ${name} URL: must match frontend domain`,
+      'invalid-argument'
+    );
+  }
+}
+
+/**
+ * {@link assertAppUrl} on both redirects of a checkout the browser asks for. Server code that
+ * calls `createCheckoutAlgorithm` itself writes its own URLs.
+ *
+ * @param request - The validated request
+ *
+ * @version 0.1.0
+ * @since 0.5.3
+ */
+export function assertCheckoutRedirects(request: {
+  successUrl: string;
+  cancelUrl: string;
+}): void {
+  assertAppUrl(request.successUrl, 'success');
+  assertAppUrl(request.cancelUrl, 'cancel');
 }
 
 /**
@@ -301,7 +338,6 @@ export async function assertExclusiveTaxRates(
     if (!inclusive) {
       inclusive = retrieveTaxRate(id).then((rate) => rate.inclusive);
       taxRateInclusiveCache.set(id, inclusive);
-      // Failures are not cached: the next checkout retries
       inclusive.catch(() => taxRateInclusiveCache.delete(id));
     }
     if (await inclusive) {

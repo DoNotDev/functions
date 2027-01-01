@@ -1,5 +1,3 @@
-// packages/functions/src/shared/billing/__tests__/createCheckout.test.ts
-
 /**
  * @fileoverview Tests for createCheckoutAlgorithm
  * @description Unit tests using dependency injection — no real Stripe or Firebase calls.
@@ -25,9 +23,6 @@ import type {
   AuthCheckoutProvider,
 } from '../createCheckout.js';
 
-// ---------------------------------------------------------------------------
-// Fixtures
-// ---------------------------------------------------------------------------
 
 const USER_ID = 'user_001';
 const URLS = {
@@ -103,9 +98,6 @@ const ORDER_REQUEST: CreateCheckoutSessionRequest = {
   ...URLS,
 };
 
-// ---------------------------------------------------------------------------
-// Mock factories
-// ---------------------------------------------------------------------------
 
 function makeStripeProvider() {
   const createStripeSession = vi.fn<
@@ -141,9 +133,6 @@ async function run(
   return { result, params, stripe, auth };
 }
 
-// ---------------------------------------------------------------------------
-// Single-price items (StripePayment / StripeSubscription)
-// ---------------------------------------------------------------------------
 
 describe('createCheckoutAlgorithm — single-price items', () => {
   it('returns sessionId and sessionUrl', async () => {
@@ -207,9 +196,6 @@ describe('createCheckoutAlgorithm — single-price items', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// StripeOrder
-// ---------------------------------------------------------------------------
 
 describe('createCheckoutAlgorithm — StripeOrder', () => {
   it('prices lines on the server and builds price_data excl. VAT with manual tax rates', async () => {
@@ -357,9 +343,6 @@ describe('createCheckoutAlgorithm — StripeOrder', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// StripeOrder per-order session options (ResolvedOrder.session)
-// ---------------------------------------------------------------------------
 
 describe('createCheckoutAlgorithm — StripeOrder session options', () => {
   const line = { productId: 'p', name: 'P', unitAmount: 1000, quantity: 1 };
@@ -464,7 +447,6 @@ describe('createCheckoutAlgorithm — StripeOrder session options', () => {
       ORDER_REQUEST,
       makeConfig(withSession({ customerId: 'cus_Pro123' }, { taxIdCollection: 'optional' }))
     );
-    // manual tax, no shipping: only the name is written back
     expect(params!.customer_update).toEqual({ name: 'auto' });
   });
 
@@ -532,9 +514,6 @@ describe('createCheckoutAlgorithm — StripeOrder session options', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// Common validation
-// ---------------------------------------------------------------------------
 
 describe('createCheckoutAlgorithm — validation', () => {
   it('throws on an unknown billing config key', async () => {
@@ -604,9 +583,6 @@ describe('createCheckoutAlgorithm — validation', () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// 0.1.x request compatibility (real schema)
-// ---------------------------------------------------------------------------
 
 describe('CreateCheckoutSessionRequestSchema — 0.1.x clients', () => {
   it('normalizes a 0.1.x request (key in metadata, priceId/mode kept) to the single line', async () => {
@@ -623,8 +599,8 @@ describe('CreateCheckoutSessionRequestSchema — 0.1.x clients', () => {
     expect(parsed.lineItems).toEqual([{ productId: 'pro_monthly', quantity: 1 }]);
     expect(parsed.priceId).toBe('price_pro');
     expect(parsed.mode).toBe('subscription');
+    expect(parsed).not.toHaveProperty('userId');
 
-    // userId argument wins over the client value
     const { params } = await run(parsed);
     expect(params?.line_items).toEqual([{ price: 'price_pro', quantity: 1 }]);
     expect(params?.metadata?.userId).toBe(USER_ID);
@@ -650,5 +626,27 @@ describe('CreateCheckoutSessionRequestSchema — 0.1.x clients', () => {
   it('keeps an explicit order request as sent', () => {
     const parsed = v.parse(CreateCheckoutSessionRequestSchema, ORDER_REQUEST);
     expect(parsed.lineItems).toEqual(ORDER_REQUEST.lineItems);
+  });
+});
+
+describe('createCheckoutAlgorithm back config', () => {
+  it('takes no payment when any item of the config is invalid', async () => {
+    const config = makeConfig();
+    const invalid = {
+      ...config,
+      yearly: { ...config.starter_once, duration: '12months' },
+    } as unknown as StripeBackConfig;
+    const createStripeSession = vi.fn();
+
+    await expect(
+      createCheckoutAlgorithm(
+        singleItemRequest('pro_monthly'),
+        'user_1',
+        { createStripeSession, retrieveTaxRate: vi.fn() },
+        { getUser: vi.fn() },
+        invalid
+      )
+    ).rejects.toThrow('Unknown subscription duration "12months"');
+    expect(createStripeSession).not.toHaveBeenCalled();
   });
 });

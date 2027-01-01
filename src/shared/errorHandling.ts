@@ -1,5 +1,3 @@
-// packages/functions/src/shared/errorHandling.ts
-
 /**
  * @fileoverview Shared Error Handling
  * @description Platform-agnostic error classification. Always throws DoNotDevError.
@@ -13,7 +11,6 @@
 import type { EntityHookError, ErrorCode } from '@donotdev/core/server';
 import { DoNotDevError, ERROR_CODE_HTTP_STATUS } from '@donotdev/core/server';
 
-// Re-export DoNotDevError so existing imports from this module continue to work
 export { DoNotDevError };
 
 /**
@@ -28,8 +25,6 @@ export { DoNotDevError };
  * @author AMBROISE PARK Consulting
  */
 export function handleError(error: unknown): never {
-  // W11: Log only in development to avoid double-logging with platform loggers.
-  // Known DoNotDevError, ValiError, and EntityHookError are handled by callers.
   if (
     process.env.NODE_ENV === 'development' &&
     !(error instanceof DoNotDevError) &&
@@ -39,7 +34,6 @@ export function handleError(error: unknown): never {
     console.error('Function error:', error);
   }
 
-  // Error classification logic (same for all platforms)
   let code: ErrorCode;
   let message: string;
   let details: unknown;
@@ -89,15 +83,10 @@ export function handleError(error: unknown): never {
     details = undefined;
   } else {
     code = 'internal';
-    // W10: Never expose error.message for internal errors — it may leak
-    // internal file paths, SQL queries, or implementation details to clients.
-    // Log server-side only; clients always get the generic message.
     message = 'An unexpected error occurred';
     details = undefined;
   }
 
-  // For internal errors, always use the generic message regardless of source.
-  // Other error codes may carry safe, developer-authored messages.
   if (code === 'internal') {
     message = 'An unexpected error occurred';
   }

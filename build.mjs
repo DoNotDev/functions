@@ -34,7 +34,6 @@ async function buildFunctions() {
     console.log('✅ Root functions built successfully!');
     console.log('📁 Output directory: lib/');
     
-    // Log bundle info if metafile is available
     if (result.metafile) {
       const { analyzeMetafile } = await import('esbuild');
       const analysis = await analyzeMetafile(result.metafile);
@@ -48,5 +47,4 @@ async function buildFunctions() {
   }
 }
 
-// Run the build
 buildFunctions();

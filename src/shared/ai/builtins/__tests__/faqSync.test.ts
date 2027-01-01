@@ -1,10 +1,3 @@
-// packages/functions/src/shared/ai/builtins/__tests__/faqSync.test.ts
-// faqSync (the admin function, not a capability): only when the app gives its sitemap; the crawl
-// replaces only its own rows (new inserted, same hash untouched, changed updated, vanished
-// deleted); the crawler reads FAQPage JSON-LD of the sitemap's pages of its origin, keyed by page
-// and question. An entry the admin deleted (the
-// CRUD's status) frees its key: the next crawl writes it again as a new live row.
-
 import { describe, expect, it, vi } from 'vitest';
 
 import { aiAdminOperations } from '../../admin/operations';
@@ -54,6 +47,21 @@ describe('faqSync (admin function)', () => {
     expect((await again.admin(staff, 'faqSync')).body).toMatchObject({
       structuredContent: { crawl: { written: 1, unchanged: 0, deleted: 1 } },
     });
+  });
+
+  it('a page that is not a sitemap fails the crawl and deletes nothing', async () => {
+    const pages: Record<string, string> = {
+      [SITEMAP]: '<urlset><url><loc>https://shop.test/faq</loc></url></urlset>',
+      'https://shop.test/faq': PAGE('en', [['Q a?', 'A a']]),
+    };
+    const h = crawling(site(pages));
+    await h.admin(staff, 'faqSync');
+    const before = structuredClone(h.stores.faqRows);
+    expect(before).toHaveLength(1);
+    pages[SITEMAP] = '<!doctype html><html><body>Shop</body></html>';
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect((await h.admin(staff, 'faqSync')).status).toBe(500);
+    expect(h.stores.faqRows).toEqual(before);
   });
 
   it("the crawl reads the sitemap's pages of its origin and never touches the editor's rows", async () => {

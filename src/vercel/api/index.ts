@@ -1,5 +1,3 @@
-// packages/functions/src/vercel/api/index.ts
-
 /**
  * @fileoverview Vercel API barrel exports
  * @description Centralized exports for Vercel API functions
@@ -12,5 +10,4 @@
 export * from './auth/index.js';
 export * from './billing/index.js';
 export * from './config/index.js';
-export * from './crud/index.js';
 export * from './oauth/index.js';

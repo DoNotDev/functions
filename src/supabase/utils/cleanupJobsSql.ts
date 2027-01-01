@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/utils/cleanupJobsSql.ts
-
 /**
  * @fileoverview Cleanup cron jobs SQL (Supabase)
  * @description The pg_cron jobs that purge the tables of the framework functions, alone in a module that imports nothing, so Node tooling loads it (`@donotdev/functions/supabase/sql`).

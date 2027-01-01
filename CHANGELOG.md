@@ -1,5 +1,123 @@
 # @donotdev/functions
 
+## 0.5.3
+
+### Breaking Changes
+
+- **`createCheckoutAlgorithm` (every `createCheckoutSession`) and the plan change validate the whole back config first,** as the Stripe webhook does: no payment is taken on a config the webhook would refuse. Migration: fix what `validateStripeBackConfig` reports (see `duration` in the `@donotdev/core` changelog).
+
+- **Security: the Vercel CRUD route follows `ENFORCE_APP_CHECK=true`,** as the callable functions do: a request without a valid App Check token is refused (401). Migration, only for an app with that variable on Vercel: send the token in the `X-Firebase-AppCheck` header (`getFirebaseSDK().getAppCheckToken()`).
+
+- **`grantGitHubAccessHelper` records the access in the `githubAccess` claim as `grantGitHubAccess` does:** `{ [owner]: { [repo]: { username, permission, grantedAt } } }`, where it stored `true`; `checkGitHubAccess` did not find it. The claims `githubUsername` and `githubRepoAccess` are no longer written. Migration: read the details in `githubAccess`; code testing `githubAccess === true` tests the repository instead (`claims.githubAccess?.[owner]?.[repo]`).
+
+- **Security: a checkout charges the price of the back config only.** A `StripePayment` or `StripeSubscription` item without `priceId` took the price the browser sent; it is refused now, and `mode` follows the item type. Migration: give every such item its `priceId` in `stripeBackConfig`. The browser may keep sending the same `priceId`; it is only compared.
+
+- **Security: `successUrl` and `cancelUrl` sent by the browser must be on the app's site.** `createCheckoutSession` (Firebase, Supabase, Vercel) accepted any site. Migration: set `FRONTEND_URL` on the server (the customer portal already asked for it); without it a checkout is refused. Server code calling `createCheckoutAlgorithm` itself is unchanged.
+
+- **Firebase functions read the role as the browser does (`getRoleFromClaims`):** a role of your own (`role: 'editor'`) stays `editor`, it was read as `user`; `isSuper: true` counts next to `role: 'admin'`; `overrideUserRoles` is followed, on Supabase and Vercel too. Migration, only for an app with roles of its own on Firebase: its users no longer pass a function asking for `user`; give them `user`, `admin` or `super`, or check your role in the function (`requiredRole: 'guest'`).
+
+- **Security: `grantGitHubAccess`, `revokeGitHubAccess` and `checkGitHubAccess` are for admins (Firebase and Vercel).** Any signed-in user could add any GitHub account, as admin, to any repository the app's GitHub token reaches, and write any claim, `role: 'admin'` included, through `customClaims`. The caller needs the role `admin`, and `customClaims` refuses the protected claims. Migration: call them as an admin; from a purchase, grant from the webhook (`grantGitHubAccessHelper`). Removed: `grantGitHubAccessWithSchema`, `revokeGitHubAccessWithSchema`, `checkGitHubAccessWithSchema`, and the third argument of the Vercel `revokeGitHubAccess`.
+
+- **Security: one list of protected claims for the six claim functions.** The Vercel `removeCustomClaims` protected none, and the other lists differed. `features` and `tenant_id` are now protected everywhere. Migration: remove them from `allowedClaimKeys`; set them from server code.
+
+- **Security: the Supabase subscription functions act on the caller.** `createCancelSubscription`, `createCustomerPortal` and `createRefreshSubscriptionStatus` took the user from the request body: any signed-in user could cancel another user's subscription or open their Stripe portal. A `userId` other than the caller's is now refused with `permission-denied` (403) unless the caller is an admin, as `createChangePlan` did. `userId` is optional. Redeploy the functions.
+
+- **Security: `createEmailFunction` (`send-email`) decides the sender and the recipient.** Any signed-in user could send a template of the app to any address, with any "from" and reply-to. The email now goes to the caller's own verified address, `to` (optional) names another one for an admin only, and a body with `from` or `replyTo` is refused: they come from the config (`defaultFrom`, `replyTo`). An app that writes to someone else for a user calls `handleEmailRequest` from its own function, unchanged.
+
+- **Security: `createCheckoutAlgorithm` takes the user as an argument only.** The 0.1.x call `(request, provider, authProvider, config)`, which read `request.userId`, is removed: call `(request, userId, provider, authProvider, config)` with the verified user. `CreateCheckoutSessionRequest` has no `userId` any more; one sent by an old client is dropped.
+
+- **Security: the Vercel CRUD handlers are replaced by one route, `createVercelCrudFunctions(entities)` (`@donotdev/functions/vercel/crud`).** `createEntity`, `getEntity`, `listEntities`, `updateEntity`, `deleteEntity` and `bulk` of `@donotdev/functions/vercel` took the collection and the schema from the request and checked no access rule: any signed-in user could read, change or delete any row. The new route runs the Firebase CRUD functions on the entities the server declares. `validateCollectionName` is removed. Migration: delete `functions/src/api/crud/*`, add `functions/src/api/crud.ts` (`guidelines/VERCEL.md`) and the dependency `firebase-functions`; the client posts `{ _functionName, ...data }` to `/api/crud`.
+
+- **OAuth token responses are checked (`parseTokenResponse`, Firebase, Supabase and Vercel, exchange and refresh):** a response without `access_token` is refused, with the provider's error code; it was stored as a connection without a token (GitHub and Slack answer 200 with an error). `expires_in` may be left out, or be digits in a string (read as a number; it was concatenated); any other value is refused. A list of scopes is read as a space-separated string. Migration: none.
+
+- **Public types that were `any` are `unknown` or the real type:** rows returned by the Firebase CRUD functions, custom claims, `transformFirestoreData`, `prepareForFirestore`, `safeJsonParse`. A `customSchema` outputs the function's request type; `createFirebaseCallable` takes `CallableOptions`. Migration: name the type (`transformFirestoreData<Row>(…)`) or narrow the value.
+
+- **`ai-admin/<tenantId>`: `botTexts`, `botScript` and `faqSync` need the role `admin` in the tenant** (or an admin of the app); any member keeps the review. `ai-admin` (one bot) stays its admins' whole. `botSettingsPublish` and `botSettingsRestore` need the app's `super` role there. The rule is `AI_TENANT_ACCESS` (`@donotdev/core`), evaluated by `admitsAudience`. Migration: set `dndev_memberships.role` to `admin` for the members who change the bot's words, and give the `super` role to who publishes the tenants' bots.
+
+### Minor Changes
+
+- **`createDisconnect(providers)` (`@donotdev/functions/firebase`):** the `disconnect` callable with `{PROVIDER}_CLIENT_SECRET` bound for the listed providers, needed to revoke at GitHub, Discord, Reddit, Spotify, Notion, X and Vercel. Export it instead of `disconnect` (`export const disconnect = createDisconnect(['github'])`).
+
+- **`ai-admin`: `botTextsSave` and `botTextsPublish`:** the text edits merged into the draft, and the draft's texts published alone over the settings live now (a version, with its note). For a tenant's `admin`, who has no right on the rest of the settings.
+
+- **The model call reads pictures and PDFs:** `AnswerLLMRequest.files` (`AnswerFile`: media type and base64), sent before the text by `anthropicChatLLM`. For an app's own capability (a plan, a photo); `answer` sends none.
+
+### Patch Changes
+
+- **OAuth `disconnect` (Firebase and Supabase) revokes the token as each provider asks:** GitHub tokens stayed valid (wrong URL and method), Supabase never revoked at any provider, and Spotify was sent to its token endpoint. LinkedIn and Medium document no revocation endpoint: nothing is called. The connection is deleted even when revocation fails, and the answer then carries `revocationFailed: true`.
+
+- **Fix:** the end of a subscription the user has replaced (by another one, or by a one-time purchase) no longer puts them back on the free tier; `onSubscriptionCancelled` does not run for it.
+
+- **Fix:** `validateMetadata`, `validateUrl` and `calculateSubscriptionEndDate` are those of `@donotdev/core/server`: metadata containing HTML is refused instead of being silently changed.
+
+- **Trial:** a `trialing` subscription gives its tier in the server functions, as in the database.
+
+- **A custom `rateLimitBackend` of `@donotdev/security` counts reads and writes apart:** its key is `read:<key>` or `write:<key>`. Migration: only for a backend that parses the key.
+
+- **The Vercel claims routes answer an HTTP status when they refuse** (400, 401, 403) instead of a bare 500. Migration: none.
+
+- **`prepareForFirestore` keeps `FieldValue`, `Timestamp` and references** instead of turning them into plain maps, and gives a single date its ISO string. Migration: none.
+
+- **An approved AI task ran with the approver's rights and failed when it had files:** it runs with the rights of the person who asked, and gets the stored files.
+
+- **An AI write could run twice on a retry:** when its turn could not be logged, or when a guest called again through MCP with the same idempotency key.
+
+- **A long conversation history was cut without a word** at the row cap of the Supabase data API: every message is read now.
+
+- **`openapi.json` listed the capabilities the editor turned off:** they are left out, as in `describe`.
+
+- **The reply to a report had its subject in the admin's language:** it is in the language of the report now.
+
+- **An FAQ sync could delete every crawled entry:** a site answering its HTML page at the sitemap's URL was read as an empty sitemap. The sync now fails and changes nothing.
+
+- **An AI provider connection error could be reported as an internal error, not to retry:** `ECONNREFUSED`, `ECONNRESET`, `ETIMEDOUT`, "Connection error" and "timed out" are network errors now.
+
+- **The Supabase metric queries (`getFailureRate`, `getOperationCounts`, `getSlowOperations`) were wrong above 1000 calls:** they counted the rows of one capped read. The database counts and averages; a failed query is logged.
+
+- **A `min` or `max` of a date or a text gives that date or text:** Supabase answered 0 and Firebase `null`. Without any row Supabase answers `null`, as Firebase does, no longer 0; an encrypted field is refused. Migration: the answer of a `min` or `max` is typed `number | string | null`.
+
+- **`createEntityStore` stored the fields of `security.piiFields` in clear, and an update or removal stopped at the API's 1000 rows.** Such an entity needs the app's security context, as the CRUD functions do. Migration: `createEntityStore(client, entity, { security })` for an entity with `piiFields`; nothing changes for the others.
+
+- **`createGetUserAuthStatus` (Supabase) reported an account as disabled after its ban had ended.**
+
+- **The Firebase `disconnect` never revoked the token at the provider:** it looked for `revokeUrl` in the wrong place.
+
+- **`refreshToken` wrote the new token on the wrong connection.** With one connection per purpose, Firebase updated the first one and Supabase all of them. The connection holding the sent refresh token is updated; a token none of the caller's connections holds answers `not-found` before the provider is asked. On Supabase, a new token that cannot be stored is an error; it was only logged.
+
+- **Security: Supabase functions could show a database message to the caller.** An error whose words looked safe ("permission denied for table …") was sent as it was. Only a `DoNotDevError` or a plain `Error` written by the function's code keeps its message; an error raised by a library is hidden, with the same status as before.
+
+- **Security: the Firebase callables logged what users sent.** The first 200 characters of every request, and the whole of a refused one, went to the logs; they now hold field names only. A caller who is signed out, lacks the role or is over the limit gets `unauthenticated`, `permission-denied` or `resource-exhausted`; it was `internal`, with no reason.
+
+- **Security: the Vercel `exchangeToken` sent the Mastodon client secret to the instance the request named.** The server names it now, with `MASTODON_INSTANCE_URL`; a request naming another one is refused. Migration: an app with Mastodon sign-in on Vercel sets `MASTODON_INSTANCE_URL=https://its.instance`.
+
+- **The Firebase aggregate answers right on dates, averages and large collections:** a `dateRange` compared a `Date` with the text the framework stores and matched nothing; an average counted the rows without a value; past 10,000 documents the totals were partial without a word. The range now compares as the field stores it (the end of a `date` range covers its whole day), empty values are left out of an average, and `meta.truncated` says when the totals are partial.
+
+- **Security: a Firebase list refuses a filter, a sort or a search on a field the caller does not see:** the rows it kept, or their order, disclosed the hidden value. Refused as on Supabase (`permission-denied`); the base fields (`createdAt`, `status`…) stay allowed, and owner fields in the caller's own list.
+
+- **A multiselect in a list keeps all its values (Firebase and Supabase):** the picture shortening of lists took any list of texts for pictures and sent only the first one. One rule for both backends, by the field's type.
+
+- **A Firebase bulk respects the entity's unique keys:** it stored them as sent and never checked them, so a bulk could create the duplicates `create_` and `update_` refuse. Now checked against the collection and between the rows of the bulk (`already-exists`, nothing written), and stored lowercased. A row changed since the bulk read it rejects the bulk (`unavailable`) instead of being overwritten.
+
+- **A Supabase bulk delete follows the single delete:** on an entity with owners or a tenant scope it asked for a hard delete, where `delete_` soft-deletes. It now writes `status: 'deleted'` and keeps the files; the ids still come back in `deletedIds`. Unique keys of a bulk are stored lowercased, as `create_` and `update_` do.
+
+- **The Supabase rate limit ends when it says:** a block shorter than its window let one call through, then blocked again, until the window ended; a window ending during a block cut the block short. An ended block now starts a fresh window. `dn deploy` applies the function again.
+
+- **Security: a GitHub access that GitHub refused to remove is no longer recorded as removed.** `GitHubApiService` answered `false` on any failure and read GitHub's empty 204 answer as an error; the callers then went on. A refused call now throws a `DoNotDevError`, 204 is a success, and only a 404 means "not a member". `setCustomClaimsHelper` with `merge` no longer erases a user's other claims when they cannot be read: it throws. Migration: code that tested a `false` from `addCollaborator`, `removeCollaborator`, `addTeamMember` or `removeTeamMember` catches the error instead.
+
+- **Security: the Firebase OAuth callables send no internal error text.** `getConnections`, `disconnect`, `exchangeToken` and `refreshToken` answered with the raw message of any failure (database, network).
+
+- **Cancel, plan change, portal and refresh answer without `userId` on Firebase and Vercel:** the hooks of `@donotdev/billing` send none, and the functions refused the call. They act on the verified caller, as before; a `userId` in the body is accepted and not read. `RefreshSubscriptionRequest.userId` is optional.
+
+- **Vercel `refreshSubscriptionStatus` works:** it looked for the subscription in the wrong claim, never sent its answer and reset the tier. It now does what the Firebase and Supabase ones do: the tier is kept, the answer is `{ success, userId, status, currentPeriodEnd, cancelAtPeriodEnd }`.
+
+- **`onPaymentFailed` runs when a renewal fails:** the user and the plan are read from the subscription when the invoice's own metadata does not name them, as the successful renewal already did.
+
+- **Billing errors say what is wrong:** no subscription or no Stripe customer is `not-found`, an unknown plan, a price that does not match or a refused return URL is `invalid-argument`; all were « An unexpected error occurred ».
+
+- **The billing health check no longer asks for `STRIPE_API_VERSION`:** the version has a pinned default.
+
+- **The rate limit is one rule for memory and Firestore:** `checkRateLimit` and `checkRateLimitWithFirestore` count and block the same way. The Firestore one refuses the call when the count cannot be read, as before (its documentation said the opposite).
+
 ## 0.5.2
 
 ### Minor Changes
@@ -21,11 +139,11 @@
 
 ### Breaking Changes
 
-- **`offeredOn` says where a capability is offered** (owner 2026-12-17: the greetings were published in llms.txt, the API and MCP): a list of `chat` (typed text), `button`, `api` (`describe`, OpenAPI) and `mcp` (any agent), checked with `when` in one gate. Each built-in has its default, so an app writes only its exceptions: `greeting`, `goodbye`, `thanks` and `joke` are `chat` (no longer in OpenAPI, MCP or llms.txt, refused to an agent, no longer a button); the `contact` form, `rate` and `history` are `button`; browser capabilities are `chat` and `button`; entity `get` and `update` are `api` and `mcp`; the rest is offered everywhere. Migration: `api: true` → `offeredOn: ['api', 'mcp']`; `chatOnly: true` → `offeredOn: ['button']`; `personOnly: true` → `offeredOn: ['chat', 'button', 'api']`; in `defineCapability({ tables })`, `chat: true` → nothing, `chat: false` → `offeredOn: ['api', 'mcp']`. `entityCapabilities` options do not change.
+- **`startedBy` says what starts a capability** (owner 2026-12-17: the greetings were published in llms.txt, the API and MCP; owner 2026-12-29: which module offers it is the app's to say, not the capability's): a list of `text` (typed text), `button` and `call` (a program or an agent: `describe`, OpenAPI, MCP, llms.txt), checked with `when` in one gate. Each built-in has its default, so an app writes only its exceptions: `greeting`, `goodbye`, `thanks` and `joke` are `text` (no longer in OpenAPI, MCP or llms.txt, refused to an agent, no longer a button); the `contact` form, `rate` and `history` are `button`; browser capabilities are `text` and `button`; entity `get` and `update` are `call`; the rest is started by all three. Migration: `api: true` → `startedBy: ['call']`; `chatOnly: true` → `startedBy: ['button']`; `personOnly: true` → `startedBy: ['text', 'button']` (never `call`, which opens it to agents); in `defineCapability({ tables })`, `chat: true` → nothing, `chat: false` → `startedBy: ['call']`. `entityCapabilities` options do not change.
 
 - **An agent calling a capability not offered on `mcp`** gets « Unknown tool » on MCP and 403 on HTTP, in place of the `capability.personOnly.refused` issue. The admin operations `approve` and `refuse` keep it.
 
-- **`describeTools(ai, caller, texts, place, disabled?)`, `unitAllowed` and `capabilityAllowed(…, places, settings, facts)`** take the place they answer for. `botCapabilities` rows carry `offeredOn` in place of `api` and `chatOnly`; a broken button of `botScript` is `button` in place of `api`. Migration: deploy the `ai` and `ai-admin` functions with the console, on the same version.
+- **`unitAllowed` and `capabilityAllowed(…, starts, settings, facts)`** take the starts they answer for; `describeTools` lists what `call` starts. `botCapabilities` rows carry `startedBy` in place of `api` and `chatOnly`; a broken button of `botScript` is `button` in place of `api`. Migration: deploy the `ai` and `ai-admin` functions with the console, on the same version.
 
 ## 0.5.0
 

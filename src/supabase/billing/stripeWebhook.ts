@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/billing/stripeWebhook.ts
-
 /**
  * @fileoverview Stripe webhook Supabase Edge Function
  * @description Verifies and routes Stripe webhook events through the shared
@@ -13,23 +11,13 @@
 import type { StripeBackConfig } from '@donotdev/core/server';
 
 import { updateUserSubscription } from '../../shared/billing/helpers/updateUserSubscription.js';
+import { initStripe, stripe } from '../../shared/billing/stripeClient.js';
 import { createSupabaseIdempotencyStore } from '../../shared/billing/supabaseIdempotency.js';
 import { processWebhook } from '../../shared/billing/webhookHandler.js';
-import { initStripe, stripe } from '../../shared/billing/stripeClient.js';
+import { requireEnv } from '../../shared/env.js';
 import { createEdgeFunction } from '../edgeFunction.js';
 import { createSupabaseAuthProvider } from '../helpers/authProvider.js';
 import { createAdminClient } from '../serviceClient.js';
-
-declare const Deno:
-  | { env: { get(key: string): string | undefined } }
-  | undefined;
-
-function getEnvOrThrow(key: string): string {
-  const value =
-    typeof Deno !== 'undefined' ? Deno.env.get(key) : process.env[key];
-  if (!value) throw new Error(`Missing ${key} environment variable`);
-  return value;
-}
 
 /**
  * Create a Supabase Edge Function handler for Stripe webhooks.
@@ -60,13 +48,13 @@ export function createStripeWebhook(billingConfig: StripeBackConfig) {
       const signature = req.headers.get('stripe-signature');
       if (!signature) return ctx.error('Missing Stripe signature', 400);
 
-      initStripe(getEnvOrThrow('STRIPE_SECRET_KEY'));
+      initStripe(requireEnv('STRIPE_SECRET_KEY'));
       const supabaseAdmin = createAdminClient();
 
       const result = await processWebhook(
         await req.text(),
         signature,
-        getEnvOrThrow('STRIPE_WEBHOOK_SECRET'),
+        requireEnv('STRIPE_WEBHOOK_SECRET'),
         stripe,
         billingConfig,
         updateUserSubscription,

@@ -1,5 +1,3 @@
-// packages/functions/src/shared/billing/webhookHandler.ts
-
 /**
  * @fileoverview Stripe webhook handler
  * @description Verifies, deduplicates and routes Stripe webhook events for
@@ -79,13 +77,9 @@ export async function processWebhook(
   idempotencyStore: IdempotencyStore
 ): Promise<{ success: boolean; message: string }> {
   try {
-    // Validate data fields only. Valibot strips unknown keys (the hooks) from its
-    // output, so routing must use the original config object, never the parse result.
     validateStripeBackConfig(billingConfig);
     const config = billingConfig;
 
-    // Verify webhook signature
-    // Async variant: works on Node and on Web Crypto runtimes (Deno, Workers)
     const event = await stripe.webhooks.constructEventAsync(
       rawBody,
       signature,
@@ -117,7 +111,6 @@ export async function processWebhook(
     }
     const { ownerToken } = reservation;
 
-    // G59: Warn when authProvider is null — subscription update events will fail
     if (!authProvider) {
       logger.warn(
         '[Webhook] authProvider is null — subscription-related events will fail',
@@ -128,7 +121,6 @@ export async function processWebhook(
       );
     }
 
-    // Route to handler. On failure, release the reservation so the retry runs.
     try {
       await routeEvent(event, config, updateSubscription, stripe, authProvider);
     } catch (routingError) {
@@ -276,7 +268,11 @@ async function routeEvent(
       break;
 
     case 'invoice.payment_failed':
-      await handlePaymentFailed(event.data.object as Stripe.Invoice, config);
+      await handlePaymentFailed(
+        event.data.object as Stripe.Invoice,
+        config,
+        stripe
+      );
       break;
 
     case 'customer.tax_id.updated':
@@ -299,7 +295,6 @@ async function routeEvent(
       break;
 
     default:
-      // W23: Use structured logger instead of console.log in production
       logger.debug('[Webhook] Unhandled event type', { type: event.type });
   }
 }

@@ -1,5 +1,3 @@
-// packages/functions/src/shared/utils/internal/validation.ts
-
 /**
  * @fileoverview Validation utility functions
  * @description Functions for validating environment and data
@@ -20,38 +18,11 @@ import { DoNotDevError } from '@donotdev/core/server';
  * @since 0.0.1
  * @author AMBROISE PARK Consulting
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-export function safeJsonParse<T = any>(json: string): T | null {
+export function safeJsonParse<T = unknown>(json: string): T | null {
   try {
     return JSON.parse(json);
   } catch {
     return null;
-  }
-}
-
-/**
- * Validates a Firestore collection name from client-supplied schema.
- *
- * W22: Vercel CRUD handlers accept `schema` (including collection name) from
- * the client. This is a known design limitation. As a defense-in-depth measure,
- * reject collection names that could be used for path traversal or access to
- * internal collections.
- *
- * @param name - Collection name to validate
- * @throws Error if the name is unsafe
- *
- * @version 0.1.0
- * @since 0.0.1
- * @author AMBROISE PARK Consulting
- */
-export function validateCollectionName(name: string): void {
-  if (!name || typeof name !== 'string') {
-    throw new Error('Collection name is required');
-  }
-  if (name.includes('/') || name.includes('..') || name.startsWith('_')) {
-    throw new Error(
-      'Invalid collection name: must not contain "/", "..", or start with "_"'
-    );
   }
 }
 
@@ -65,9 +36,10 @@ export function validateCollectionName(name: string): void {
  * @since 0.0.1
  * @author AMBROISE PARK Consulting
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-export function validateDocument(data: any, schema?: any): void {
-  // G63: Throw DoNotDevError instead of plain Error for consistent error handling
+export function validateDocument(
+  data: unknown,
+  schema?: v.BaseSchema<unknown, unknown, v.BaseIssue<unknown>>
+): void {
   if (!data || typeof data !== 'object') {
     throw new DoNotDevError('Invalid document data', 'invalid-argument');
   }
@@ -79,14 +51,13 @@ export function validateDocument(data: any, schema?: any): void {
     );
   }
 
-  // W1: Perform schema validation when a Valibot schema is supplied.
   if (schema) {
     const result = v.safeParse(schema, data);
     if (!result.success) {
       const messages = result.issues
         .map(
           (issue) =>
-            `${issue.path?.map((p: { key: string }) => p.key).join('.') || 'root'}: ${issue.message}`
+            `${issue.path?.map((item) => String(item.key)).join('.') || 'root'}: ${issue.message}`
         )
         .join('; ');
       throw new DoNotDevError(

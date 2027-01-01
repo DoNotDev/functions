@@ -1,10 +1,8 @@
-// packages/functions/src/shared/billing/createCheckout.ts
-
 /**
  * @fileoverview Create Checkout Session Algorithm
  * @description Platform-agnostic algorithm for creating Stripe checkout sessions.
- * StripePayment/StripeSubscription items keep the 0.1.x behaviour (request or
- * back-config priceId). StripeOrder items are priced on
+ * StripePayment/StripeSubscription items charge the back-config priceId, never a price
+ * the request names. StripeOrder items are priced on
  * the server (`resolveLineItems`) and need a {@link StripeSessionProvider}.
  *
  * @version 0.2.0
@@ -14,6 +12,7 @@
 
 import type Stripe from 'stripe';
 
+import { validateStripeBackConfig } from '@donotdev/core/server';
 import type {
   BeforeCheckoutOptions,
   CheckoutSessionParams,
@@ -88,8 +87,7 @@ export type CheckoutProvider = StripeCheckoutProvider | StripeSessionProvider;
  */
 export interface AuthCheckoutProvider {
   getUser(userId: string): Promise<{
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any -- why: exported signature; narrowing it is a breaking change for importers (deferred to a major, any-audit 2026-11-11)
-    customClaims?: Record<string, any>;
+    customClaims?: Record<string, unknown>;
   }>;
 }
 
@@ -155,8 +153,6 @@ function buildOrderSessionParams(
   const taxIdCollectionEnabled = item.taxIdCollection !== 'disabled';
   const update = customerUpdate(item, taxIdCollectionEnabled);
 
-  // Existing Customer: Stripe applies customer_email / customer_creation only when it
-  // creates a Customer, so they are replaced by customer + customer_update.
   const customerParams: Pick<
     Stripe.Checkout.SessionCreateParams,
     'customer' | 'customer_update' | 'customer_email' | 'customer_creation'
@@ -199,7 +195,6 @@ function buildOrderSessionParams(
     billing_address_collection: item.billingAddressCollection,
     ...(item.shipping && {
       shipping_address_collection: {
-        // Config validated as uppercase ISO 3166-1 alpha-2; stripe@20 types the param as a closed enum
         allowed_countries: item.shipping
           .allowedCountries as Stripe.Checkout.SessionCreateParams.ShippingAddressCollection.AllowedCountry[],
       },
@@ -220,14 +215,12 @@ function buildOrderSessionParams(
         },
       }),
     },
-    // Per-order methods replace the configuration (Stripe accepts one or the other)
     ...(options.paymentMethodTypes
       ? { payment_method_types: options.paymentMethodTypes }
       : item.paymentMethodConfiguration && {
           payment_method_configuration: item.paymentMethodConfiguration,
         }),
     ...(options.expiresAt !== undefined && { expires_at: options.expiresAt }),
-    // Orders: merchant policy from the back config only
     allow_promotion_codes: item.allowPromotionCodes === true,
     success_url: base.successUrl,
     cancel_url: base.cancelUrl,
@@ -236,15 +229,11 @@ function buildOrderSessionParams(
   };
 }
 
-type CheckoutArgs =
-  | [CheckoutProvider, AuthCheckoutProvider, StripeBackConfig]
-  | [string, CheckoutProvider, AuthCheckoutProvider, StripeBackConfig];
-
 /**
  * Create checkout session algorithm
  *
  * 1. Resolve the billing config item and verify the user
- * 2. Single-price items: 0.1.x pricing (request/back-config priceId)
+ * 2. Single-price items: price and mode of the back config
  * 3. `beforeCheckout` hook (block/allow)
  * 4. StripeOrder: reject inclusive manual Tax Rates, `resolveLineItems` prices every line
  *    and may set per-order session options (`ResolvedOrder.session`: tax rates,
@@ -254,11 +243,7 @@ type CheckoutArgs =
  * Server-owned metadata (`userId`, `billingConfigKey`, `orderId`) is written after
  * the client metadata and cannot be overwritten by it.
  *
- * Two call shapes:
- * - `(request, userId, stripeProvider, authProvider, billingConfig)`: userId from
- *   the provider's auth context (framework providers use this).
- * - 0.1.x `(request, stripeProvider, authProvider, billingConfig)`: userId read from
- *   `request.userId` (the caller must set it from its auth context).
+ * The user is the `userId` argument, from the verified auth context; the request names none.
  *
  * @example
  * ```typescript
@@ -271,8 +256,8 @@ type CheckoutArgs =
  * );
  * ```
  *
- * @param request - Validated client request (0.1.x shape accepted)
- * @param userId - Authenticated user ID (omit in the 0.1.x call shape)
+ * @param input - Validated client request (0.1.x shape accepted)
+ * @param userId - Authenticated user ID
  * @param stripeProvider - {@link StripeSessionProvider}, or 0.1.x {@link StripeCheckoutProvider} (single-price items only)
  * @param authProvider - Verifies the user exists
  * @param billingConfig - App back config
@@ -282,30 +267,16 @@ type CheckoutArgs =
  * @author AMBROISE PARK Consulting
  */
 export async function createCheckoutAlgorithm(
-  request: CreateCheckoutSessionRequestInput,
+  input: CreateCheckoutSessionRequestInput,
   userId: string,
   stripeProvider: CheckoutProvider,
   authProvider: AuthCheckoutProvider,
   billingConfig: StripeBackConfig
-): Promise<CreateCheckoutSessionResponse>;
-export async function createCheckoutAlgorithm(
-  request: CreateCheckoutSessionRequestInput,
-  stripeProvider: CheckoutProvider,
-  authProvider: AuthCheckoutProvider,
-  billingConfig: StripeBackConfig
-): Promise<CreateCheckoutSessionResponse>;
-export async function createCheckoutAlgorithm(
-  input: CreateCheckoutSessionRequestInput,
-  ...args: CheckoutArgs
 ): Promise<CreateCheckoutSessionResponse> {
-  const legacyCall = args.length === 3;
-  const [userId, stripeProvider, authProvider, billingConfig] =
-    args.length === 3 ? [input.userId, ...args] : args;
   if (!userId) {
-    throw new Error(
-      legacyCall ? 'Missing userId in request' : 'Missing authenticated userId'
-    );
+    throw new Error('Missing authenticated userId');
   }
+  validateStripeBackConfig(billingConfig);
 
   const billingConfigKey =
     input.billingConfigKey || input.metadata?.billingConfigKey;
@@ -326,13 +297,10 @@ export async function createCheckoutAlgorithm(
   const isOrder = billingItem.type === 'StripeOrder';
   const plan = isOrder ? undefined : resolvePricePlan(billingItem, request);
 
-  // Verify user exists
   await authProvider.getUser(userId);
 
   const clientMetadata = sanitizeMetadata(request.metadata ?? {});
-  // Server values AFTER spread — cannot be overwritten by client
   const metadata = { ...clientMetadata, userId, billingConfigKey };
-  // Fail before any hook side effect (StripeOrder creates a pending order)
   assertStripeMetadata(
     isOrder ? { ...metadata, [ORDER_ID_METADATA_KEY]: '' } : metadata,
     'metadata'

@@ -1,8 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/__tests__/agents.test.ts
-// GET ai/agents (decision 2026-12-14-agent-access, D1): the public summary of the MCP server the
-// site's llms.txt shows. Only what a signed-in, non-admin account may have an agent do: never an
-// admin-only capability, one not offered on mcp (a browser button) or one the editor turned off.
-
 import * as v from 'valibot';
 import { beforeEach, describe, expect, it } from 'vitest';
 
@@ -30,7 +25,7 @@ const approve = defineCapability({
   inputSchema: v.object({}),
   outputSchema: v.object({}),
   annotations: { readOnlyHint: false, destructiveHint: false },
-  offeredOn: ['chat', 'button', 'api'],
+  startedBy: ['text', 'button'],
   handler: async () => ({ resultType: 'complete', structuredContent: {} }),
 });
 
@@ -86,8 +81,6 @@ describe('GET ai/agents', () => {
     const body = answer.body as Summary;
     expect(body.resource).toBe(RESOURCE);
     expect(body.accounts).toEqual([]);
-    // problem needs can:orders:view, no preset fixes: left out; secret is admin-only; openCart a
-    // browser button; contact turned off by the editor
     expect(body.capabilities).toEqual([
       { title: 'faq title', description: 'A general question about the service', audiences: [] },
       { title: 'orders title', audiences: [] },
@@ -105,20 +98,16 @@ describe('GET ai/agents', () => {
       { title: 'faq title', audiences: ['Member', 'Buyer'] },
       { title: 'problem title', audiences: ['Buyer'] },
       { title: 'orders title', audiences: ['Member', 'Buyer'] },
-      // the write kept out of the chat is an MCP tool: listed for whom it holds
       { title: 'parcelLabel title', audiences: ['Buyer'] },
     ]);
-    // each account an agent may act for, with how a person gets it (none for Member)
     expect(body.accounts).toEqual([
       { label: 'Member' },
       { label: 'Buyer', access: 'Ask for buyer access in My account' },
     ]);
     const published = JSON.stringify(body);
-    // the admin-only capability and the admin persona never reach the public summary
     expect(published).not.toContain('secret');
     expect(published).not.toContain('Admin');
     expect(published).not.toContain('Secret admin way in');
-    // nor the one not offered on mcp: an agent cannot call it
     expect(published).not.toContain('approve');
   });
 

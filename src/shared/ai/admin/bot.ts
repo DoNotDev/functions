@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/admin/bot.ts
-
 /**
  * @fileoverview The bot as the code and the settings make it: default texts, faq entries, buttons
  * @description What the admin function's operations read alike (`./operations.ts`: the publish
@@ -15,7 +13,7 @@
 import { FAQ_CAPABILITY } from '@donotdev/core/server';
 import type { Action, BotSettings, BrokenTarget, EntryFeeder, KeysetCursor } from '@donotdev/core/server';
 
-import { isOffered, unitOf } from '../capabilities/define.js';
+import { startsBy, unitOf } from '../capabilities/define.js';
 import type { AIAdminContext } from '../capabilities/define.js';
 import { PAGE_MAX } from '../capabilities/paging.js';
 import { AI_TEXT_FALLBACK, textKeyBase } from '../capabilities/translate.js';
@@ -147,7 +145,7 @@ export function entryOf(action: Action): string | null {
 }
 
 /**
- * Where buttons may lead: the app's capabilities offered on `button` (`offeredOn`; an
+ * Where buttons may lead: the app's capabilities a `button` starts (`startedBy`; an
  * entity verb on one of its tables, `arguments.table`) and, when the app lists the
  * `faq` built-in, its entries (live or stored, any language). `broken` says why a button leads
  * nowhere.
@@ -169,10 +167,9 @@ export async function buttonTargets<P>(
     broken: (action) => {
       const target = ctx.ai.get(action.name);
       if (!target) return 'capability';
-      // an entity verb's button names one of its tables (`arguments.table`)
       const unit = unitOf(target, action.arguments);
       if (!unit) return 'capability';
-      if (!isOffered(unit, ['button'])) return 'button';
+      if (!startsBy(unit, ['button'])) return 'button';
       if (!faqBuiltin || action.name !== FAQ_CAPABILITY) return null;
       const entry = entryOf(action);
       return entry !== null && keys.has(entry) ? null : 'entry';

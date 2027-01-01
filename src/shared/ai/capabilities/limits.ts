@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/limits.ts
-
 /**
  * @fileoverview Rate limits of the `ai` endpoints
  * @description The limits of each POST path (`list`, `route`, a capability), the same for its MCP

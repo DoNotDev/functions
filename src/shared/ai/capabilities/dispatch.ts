@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/capabilities/dispatch.ts
-
 /**
  * @fileoverview The `ai` function's paths, provider-free: one operation per path, then dispatch
  * @description One deployed function `ai`, one path per endpoint: `POST ai/list`, `ai/route`,
@@ -27,8 +25,6 @@ import * as v from 'valibot';
 import { AI_ROUTE, ERROR_CODES, IDEMPOTENCY_KEY_HEADER } from '@donotdev/core/server';
 import type { CallerIdentity, RequestHeaderReader } from '@donotdev/core/server';
 
-import { DoNotDevError, httpErrorOf } from '../../errorHandling.js';
-import { readIdempotencyKey } from '../../idempotency/index.js';
 import { agentsSummary } from './agents.js';
 import type { AIRegistry } from './define.js';
 import { describeTools, toOpenApi } from './describe.js';
@@ -41,6 +37,8 @@ import type { RouteDeps } from './route.js';
 import { aiError, AILanguageSchema, runCapability, textsFor } from './run.js';
 import { settingsFor } from './stores.js';
 import { AI_TEXT_FALLBACK } from './translate.js';
+import { DoNotDevError, httpErrorOf } from '../../errorHandling.js';
+import { readIdempotencyKey } from '../../idempotency/index.js';
 
 /** A request as any adapter reads it. `path` is what follows the function name (`list`, `describe?language=fr`). */
 export interface AIHttpRequest {
@@ -163,9 +161,9 @@ export async function describeAI<P>(
   const texts = await textsFor(ai, language.output, settings, deps.frameworkTexts);
   switch (op.name) {
     case 'describe':
-      return { status: 200, body: { tools: describeTools(ai, null, texts, 'api', settings.disabled) } };
+      return { status: 200, body: { tools: describeTools(ai, null, texts, settings.disabled) } };
     case 'openapi':
-      return { status: 200, body: toOpenApi(ai, { serverUrl: deps.serverUrl, basePath: deps.basePath, texts }) };
+      return { status: 200, body: toOpenApi(ai, { serverUrl: deps.serverUrl, basePath: deps.basePath, texts, disabled: settings.disabled }) };
     case 'agents':
       if (deps.mcpResource === null) return aiError(ERROR_CODES.NOT_FOUND, 'Unknown path');
       return { status: 200, body: agentsSummary(ai, texts, settings.disabled, deps.mcpResource) };

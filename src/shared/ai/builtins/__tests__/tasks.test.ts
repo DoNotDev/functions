@@ -1,18 +1,10 @@
-// packages/functions/src/shared/ai/builtins/__tests__/tasks.test.ts
-// Approval: a manual-approval call returns a task; expiry ends a task as failed, on read;
-// the admin function's approve (its admin role checked by the adapter) runs the stored input as
-// the requester, once (compare-and-set); refuse settles it failed and nothing runs; a settled or
-// expired task cannot be approved. Approval needs a person (D14): approve and refuse are refused
-// to an agent (`act`), the task staying open; a person may settle their own request. They are not
-// capabilities: the `ai` function knows no such path. The mode: the editor's setting, else the
-// code's default (D9).
-
 import * as v from 'valibot';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { defineCapability } from '../../capabilities/define';
-import { readTask } from '../../capabilities/tasks';
 import { clock, harness, staff, t, user } from './builtinsFixture';
+import { defineCapability } from '../../capabilities/define';
+import { aiFile } from '../../capabilities/files';
+import { readTask } from '../../capabilities/tasks';
 
 const HOUR = 3_600_000;
 const refundHandler = vi.fn(async (input: { amount: number }, ctx: { caller: { sub: string | null }; idempotencyKey: string | null }) => ({
@@ -99,7 +91,6 @@ describe('approve and refuse', () => {
 
   it("a requester no longer allowed: the approved run is refused, the task fails", async () => {
     const task = (await h.stores.tasks.get(taskId))!;
-    // the requester's account lost its permission since the request
     Object.assign(task, { requester: { sub: 'gone' } });
     expect((await h.admin(staff, 'approve', { taskId })).body).toMatchObject({
       structuredContent: { status: 'failed' },
@@ -116,6 +107,60 @@ describe('approve and refuse', () => {
   });
 });
 
+describe('what an approved run gets', () => {
+  it("runs with the requester's platform, never the approver's", async () => {
+    const platformOf = vi.fn(async (identity: { sub: string | null }) => ({ of: identity.sub }));
+    await h.admin(staff, 'approve', { taskId }, { platformOf });
+    expect(platformOf).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sub: 'u1' }));
+    expect(refundHandler.mock.calls[0]![1]).toMatchObject({ platform: { of: 'u1' } });
+  });
+
+  it('gets the stored files of the request', async () => {
+    const seen = vi.fn();
+    const snap = defineCapability({
+      name: 'snap',
+      inputSchema: v.object({ photo: aiFile({ accept: ['image/jpeg'], maxSize: 100 }) }),
+      outputSchema: v.object({}),
+      annotations: { readOnlyHint: false, destructiveHint: false },
+      files: 'ai_reports',
+      approval: { ttlMs: 48 * HOUR },
+      handler: async (input) => {
+        seen(input);
+        return { resultType: 'complete', structuredContent: {} };
+      },
+    });
+    const s = harness([snap], {}, { disabled: [], approval: { snap: 'manual' }, texts: {}, retentionDays: null });
+    const ctx = await s.open(user);
+    const args = { photo: { id: 'p1', name: 'a.jpg', mimeType: 'image/jpeg', size: 5 } };
+    const first = (await s.run(user, ctx, 'snap', args, { key: 'k' })).body as unknown as {
+      uploads: { url: string }[];
+      requestState: string;
+    };
+    const path = first.uploads[0]!.url.replace('memory://upload/', '');
+    s.stores.fileRows.set(path, { mimeType: 'image/jpeg', bytes: new Uint8Array(5) });
+    const asked = await s.run(user, ctx, 'snap', args, { key: 'k', requestState: first.requestState });
+    const { task } = asked.body as unknown as { task: { taskId: string } };
+    expect((await s.admin(staff, 'approve', { taskId: task.taskId })).body).toMatchObject({
+      structuredContent: { status: 'completed' },
+    });
+    expect(seen).toHaveBeenCalledExactlyOnceWith({ photo: expect.objectContaining({ private: true, path, size: 5 }) });
+  });
+});
+
+describe('a turn that could not be logged', () => {
+  it('still answers, and the retry replays the answer', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const auto = harness([refund]);
+    const ctx = await auto.open(user);
+    vi.spyOn(auto.stores.turns, 'append').mockRejectedValueOnce(new Error('down'));
+    for (let i = 0; i < 2; i += 1)
+      expect((await auto.run(user, ctx, 'refund', { amount: 3 }, { key: 'same' })).body).toMatchObject({
+        structuredContent: { refunded: 3 },
+      });
+    expect(refundHandler).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('approval needs a person', () => {
   it('approve and refuse are refused to an agent (act); the task stays working', async () => {
     const agent = { sub: 'a1', act: { sub: 'agent-1' } };
@@ -126,7 +171,6 @@ describe('approval needs a person', () => {
       });
     expect((await h.stores.tasks.get(taskId))!.status).toBe('working');
     expect(refundHandler).not.toHaveBeenCalled();
-    // a person then settles it
     expect((await h.admin(staff, 'approve', { taskId })).body).toMatchObject({
       structuredContent: { taskId, status: 'completed' },
     });

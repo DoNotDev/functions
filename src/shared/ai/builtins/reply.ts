@@ -1,5 +1,3 @@
-// packages/functions/src/shared/ai/builtins/reply.ts
-
 /**
  * @fileoverview Text replies: greeting, goodbye, thanks, joke
  * @description The small talk a visitor types. Each is a read-only capability without input whose
@@ -17,9 +15,9 @@ import * as v from 'valibot';
 
 import type { When } from '@donotdev/core/server';
 
+import { READ_ONLY, TextOutputSchema } from './common.js';
 import { defineCapability } from '../capabilities/define.js';
 import type { Capability } from '../capabilities/define.js';
-import { READ_ONLY, TextOutputSchema } from './common.js';
 
 /** Options of a text reply: who may get it (absent: everyone). */
 export interface ReplyOptions {
@@ -30,7 +28,7 @@ function textReply<P>(name: string, o: ReplyOptions): Capability<P> {
   return defineCapability({
     framework: true,
     name,
-    offeredOn: ['chat'],
+    startedBy: ['text'],
     when: o.when,
     inputSchema: v.object({}),
     outputSchema: TextOutputSchema,

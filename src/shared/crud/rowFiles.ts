@@ -1,5 +1,3 @@
-// packages/functions/src/shared/crud/rowFiles.ts
-
 /**
  * @fileoverview The files of hard-deleted rows
  * @description An entity file is keyed by what is known before its row exists
@@ -91,11 +89,9 @@ function refsOf(value: unknown): { url?: string; path?: string }[] {
   if (typeof value === 'string') return value ? [{ url: value }] : [];
   if (typeof value !== 'object' || value === null) return [];
   const asset = value as Record<string, unknown>;
-  // Picture (image fields): full image and thumbnail
   if (typeof asset.fullUrl === 'string' || typeof asset.thumbUrl === 'string') {
     return [asset.fullUrl, asset.thumbUrl].filter((url): url is string => typeof url === 'string' && url !== '').map((url) => ({ url }));
   }
-  // FileAsset: private `path`, public `url`
   if (asset.private === true && typeof asset.path === 'string') return [{ path: asset.path }];
   if (typeof asset.url === 'string') return [{ url: asset.url }];
   return [];

@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/crud/entityStore.ts
-
 /**
  * @fileoverview In-process, entity-aware CRUD for server code (Edge Functions, jobs).
  * @description The HTTP CRUD handlers serve clients. Server code that already holds
@@ -31,7 +29,6 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 
 import {
   assertNotView,
-  createSchemas,
   describeEntity,
   prepareCreate,
   prepareRemove,
@@ -41,12 +38,15 @@ import {
 import type {
   AnyEntity,
   CreateInput,
+  CrudOperator,
   DraftInput,
   InferEntityRow,
+  SecurityContext,
   UpdatePatch,
 } from '@donotdev/core/server';
-import { applyWhereClause, createEntityAwareMapper } from '@donotdev/supabase/server';
+import { applyWhereClause } from '@donotdev/supabase/server';
 
+import { crudTargetOf } from './rows.js';
 import { writtenOf } from '../../shared/crud/written.js';
 import { DoNotDevError } from '../../shared/utils.js';
 
@@ -55,18 +55,7 @@ import { DoNotDevError } from '../../shared/utils.js';
  * text column holds the value, any case (`ILIKE '%value%'`, its `\`, `%` and `_` escaped:
  * `applyWhereClause` of `@donotdev/supabase`).
  */
-export type EntityStoreOperator =
-  | '=='
-  | '!='
-  | '>'
-  | '>='
-  | '<'
-  | '<='
-  | 'in'
-  | 'not-in'
-  | 'array-contains'
-  | 'array-contains-any'
-  | 'contains';
+export type EntityStoreOperator = CrudOperator;
 
 /** `[field, operator, value]`; field is an entity field name. */
 export type EntityStoreCondition = readonly [string, EntityStoreOperator, unknown];
@@ -142,6 +131,7 @@ export interface Filterable {
   lt(column: string, value: unknown): this;
   lte(column: string, value: unknown): this;
   in(column: string, values: readonly unknown[]): this;
+  is(column: string, value: null): this;
   not(column: string, operator: string, value: unknown): this;
   contains(column: string, value: unknown): this;
   or(filters: string): this;
@@ -170,13 +160,28 @@ interface Table {
   update(values: Record<string, unknown>): Query;
 }
 
+/** Rows read per request: the row limit of the data API. */
+const READ_PAGE = 1000;
+
+/** Ids per write request: they travel in the URL. */
+const WRITE_PAGE = 200;
+
+/** Options of {@link createEntityStore}. */
+export interface EntityStoreOptions {
+  /** The app's security context; required for an entity with `security.piiFields` */
+  security?: SecurityContext;
+}
+
 /**
- * Creates an entity-aware CRUD store for server code.
+ * Creates an entity-aware CRUD store for server code. The fields of `security.piiFields` are
+ * encrypted on write and decrypted on read, as in the CRUD functions. An update or a removal
+ * reaches every matching row, 200 per request: above that it is not one transaction.
  *
  * @param client - Supabase client the store runs with: a caller's (`asCaller`), or the service role in a system module
  * @param entity - Entity from `defineEntity()`; its collection is the table
+ * @param options - The app's security context
  * @returns Store whose rows use the entity field names; writes validated per status
- * @throws DoNotDevError `invalid-argument` on an unknown field or a write that fails its schema
+ * @throws DoNotDevError `invalid-argument` on an unknown field or a write that fails its schema; `internal` at creation for an entity with PII fields and no security context
  *
  * @example
  * ```typescript
@@ -188,19 +193,19 @@ interface Table {
  * const rows = await products.list({ where: [['id', 'in', ids]], select: ['name', 'sku'] });
  * ```
  *
- * @version 0.2.0
+ * @version 0.3.0
  * @since 0.5.0
  */
 export function createEntityStore<E extends AnyEntity>(
   client: SupabaseClient,
-  entity: E
+  entity: E,
+  options: EntityStoreOptions = {}
 ): EntityStore<InferEntityRow<E>, EntityStoreInsert<E>, EntityStorePatch<E>> {
   type Row = InferEntityRow<E>;
-  const schemas = createSchemas(entity);
+  const { schemas, mapper, piiFields, security } = crudTargetOf(entity, options.security);
   const descriptor = describeEntity(entity);
   const fieldNames = Object.keys(entity.fields);
   const known = new Set(fieldNames);
-  const mapper = createEntityAwareMapper(fieldNames);
   const table = entity.collection;
   const from = (): Table => client.from(table) as unknown as Table;
 
@@ -211,7 +216,8 @@ export function createEntityStore<E extends AnyEntity>(
     return mapper.toBackendField(field);
   };
 
-  const toColumns = (values: Record<string, unknown>): Record<string, unknown> => {
+  const toColumns = (written: Record<string, unknown>): Record<string, unknown> => {
+    const values = security && piiFields.length > 0 ? security.encryptPii(written, [...piiFields]) : written;
     const out: Record<string, unknown> = {};
     for (const [field, value] of Object.entries(values)) {
       if (value === undefined) continue;
@@ -223,7 +229,6 @@ export function createEntityStore<E extends AnyEntity>(
   const insertRow = (row: object): Record<string, unknown> => {
     const values = row as Record<string, unknown>;
     const written = writtenOf(prepareCreate(writeSchemasFor(schemas, descriptor, { op: 'create', values }), values), table, 'insert');
-    // The rules never write `id`: a caller-chosen id is kept.
     return toColumns(typeof values.id === 'string' ? { ...written, id: values.id } : written);
   };
 
@@ -235,7 +240,10 @@ export function createEntityStore<E extends AnyEntity>(
       'update'
     );
 
-  const fromRows = (data: unknown): Row[] => ((data ?? []) as Record<string, unknown>[]).map((row) => mapper.fromBackendRow(row) as Row);
+  const fromRows = (data: unknown): Row[] => ((data ?? []) as Record<string, unknown>[]).map((stored) => {
+    const row = mapper.fromBackendRow(stored) as Record<string, unknown>;
+    return (security && piiFields.length > 0 ? security.decryptPii(row, [...piiFields]) : row) as Row;
+  });
 
   const fail = (operation: string, error: { message: string }): never => {
     throw new DoNotDevError(`${operation} ${table}: ${error.message}`, 'internal');
@@ -265,6 +273,39 @@ export function createEntityStore<E extends AnyEntity>(
     return rows[0] ?? null;
   };
 
+  /** Every row matching `where`, read by pages in id order. */
+  const matching = async (where: readonly EntityStoreCondition[], select?: readonly string[]): Promise<Record<string, unknown>[]> => {
+    const rows: Record<string, unknown>[] = [];
+    for (;;) {
+      const last = rows.at(-1);
+      const page = (await list({
+        where: last ? [...where, ['id', '>', last.id]] : where,
+        select,
+        orderBy: [['id', 'asc']],
+        limit: READ_PAGE,
+      })) as Record<string, unknown>[];
+      rows.push(...page);
+      if (page.length < READ_PAGE) return rows;
+    }
+  };
+
+  /** Writes the columns to the rows still matching `where`; returns them as stored. */
+  const writeTo = async (
+    operation: 'update' | 'remove',
+    where: readonly EntityStoreCondition[],
+    targets: readonly Record<string, unknown>[],
+    columns: Record<string, unknown>
+  ): Promise<unknown[]> => {
+    const written: unknown[] = [];
+    for (let start = 0; start < targets.length; start += WRITE_PAGE) {
+      const ids = targets.slice(start, start + WRITE_PAGE).map((row) => row.id);
+      const { data, error } = await filtered(from().update(columns), [...where, ['id', 'in', ids]]).select(operation === 'remove' ? 'id' : '*');
+      if (error) fail(operation, error);
+      written.push(...((data ?? []) as unknown[]));
+    }
+    return written;
+  };
+
   return {
     list,
     find,
@@ -284,29 +325,21 @@ export function createEntityStore<E extends AnyEntity>(
       assertNotView(entity, 'update');
       if (where.length === 0) throw new DoNotDevError(`${entity.name}: update without a condition`, 'invalid-argument');
       const values = patch as Record<string, unknown>;
-      // Each stored row gives the patch its status and a published draft its record.
-      const targets = await list({ where });
+      const targets = await matching(where);
       if (targets.length === 0) return [];
       let written: Record<string, unknown> = {};
-      for (const row of targets) written = patchFor(values, row as Record<string, unknown>);
-      // Only the validated rows: `where` again (concurrency guards) and their ids.
-      const ids = targets.map((row) => (row as Record<string, unknown>).id);
-      const { data, error } = await filtered(from().update(toColumns(written)), [...where, ['id', 'in', ids]]).select('*');
-      if (error) fail('update', error);
-      return fromRows(data);
+      for (const row of targets) written = patchFor(values, row);
+      return fromRows(await writeTo('update', where, targets, toColumns(written)));
     },
 
     async remove(where) {
       assertNotView(entity, 'delete');
       if (where.length === 0) throw new DoNotDevError(`${entity.name}: remove without a condition`, 'invalid-argument');
-      const targets = await list({ where, select: ['id'] });
-      const first = targets[0] as Record<string, unknown> | undefined;
+      const targets = await matching(where, ['id']);
+      const first = targets[0];
       if (!first) return;
-      // CRUD rule 3 (core/schemas crud/update `prepareRemove`): the same patch for every row.
       const written = writtenOf(prepareRemove(schemas, String(first.id)), table, 'remove');
-      const ids = targets.map((row) => (row as Record<string, unknown>).id);
-      const { error } = await filtered(from().update(toColumns(written)), [...where, ['id', 'in', ids]]).select('id');
-      if (error) fail('remove', error);
+      await writeTo('remove', where, targets, toColumns(written));
     },
   };
 }

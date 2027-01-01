@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/crud/list.ts
-
 /**
  * @fileoverview Supabase function listing entity rows as their caller
  * @description The list runs with the caller's client (`asCaller`): the database's policies
@@ -25,6 +23,7 @@ import type { CrudFunctionOptions } from './handler.js';
 import { crudTargetOf, databaseError, rowOf, selectOf } from './rows.js';
 import type { CrudTarget } from './rows.js';
 import type { WriteActor } from './write.js';
+import { listPicture } from '../../shared/crud/listPicture.js';
 
 /** Request payload for listing entities with filtering, sorting, and pagination. */
 export interface ListEntityRequest {
@@ -54,18 +53,6 @@ function columnOf(target: CrudTarget, field: string, use: string): string {
     throw new DoNotDevError(`${use} field '${field}' is not allowed`, 'invalid-argument');
   }
   return target.mapper.toBackendField(field);
-}
-
-/** A picture field of a list: the first picture's thumbnail (lists show one); any other value as it is. */
-function listPicture(value: unknown, type: string | undefined): unknown {
-  const first = Array.isArray(value) ? value[0] : value;
-  // why: only `images` stores pictures as plain URLs; a multiselect is a list of strings too
-  if (typeof first === 'string' && type === 'images') return first;
-  if (typeof first === 'object' && first !== null && 'thumbUrl' in first && 'fullUrl' in first) {
-    const picture = first as { thumbUrl?: unknown; fullUrl?: unknown };
-    return picture.thumbUrl || picture.fullUrl || null;
-  }
-  return value;
 }
 
 /**
@@ -100,7 +87,6 @@ export async function listEntities(
   for (const [field, operator, value] of where) {
     query = applyWhereClause(query, columnOf(target, field, 'Where'), operator, value);
   }
-  // The order: the request's fields, then the id ascending (the keyset tie-break)
   const order: KeysetOrder[] = orderBy.map(([field, direction]) => ({
     column: columnOf(target, field, 'Order'),
     key: field,
@@ -129,7 +115,6 @@ export async function listEntities(
   const last = items[items.length - 1];
   let lastVisible: string | null = null;
   if (hasMore && last) {
-    // a keyset page continues with a cursor; an offset page (the first included) with the next offset
     lastVisible = startAfterCursor
       ? encodeKeysetCursor({
           id: last.id,

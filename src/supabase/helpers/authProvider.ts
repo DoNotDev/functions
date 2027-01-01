@@ -1,5 +1,3 @@
-// packages/functions/src/supabase/helpers/authProvider.ts
-
 /**
  * @fileoverview Supabase Auth Provider for shared billing logic
  * @description Maps Supabase Admin auth to the core `BillingAuthProvider` interface,
@@ -13,10 +11,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 
 import type { BillingAuthProvider } from '@donotdev/core/server';
-
-// =============================================================================
-// Factory
-// =============================================================================
 
 /**
  * Create a BillingAuthProvider backed by Supabase Admin.
